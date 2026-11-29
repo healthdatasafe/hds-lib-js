@@ -11,6 +11,7 @@ export type localizableText = {
   it?: string;
   pt?: string;
   'pt-BR'?: string;
+  de?: string;
 };
 
 /**
@@ -20,7 +21,7 @@ export type localizableText = {
  */
 export type Localizable = localizableText | Readonly<Record<string, string | undefined>>;
 
-const supportedLocales = ['en', 'fr', 'es', 'it', 'pt', 'pt-BR'] as const;
+const supportedLocales = ['en', 'fr', 'es', 'it', 'pt', 'pt-BR', 'de'] as const;
 Object.freeze(supportedLocales);
 
 /** Read next when a text is missing in the key's locale: the two Portuguese stand in for each other before another language does. */

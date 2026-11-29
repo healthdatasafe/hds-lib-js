@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.86.4] - 2026-11-29
+
+### Fixed
+
+- German (`de`) is a supported locale (B-2026-11-28-12): data-model 4.56+ carries German texts, and an app asking for
+  German got another language for item and stream labels. `getSupportedLocales()` now ends with `de`, `matchLocale('de-CH')`
+  gives `de`, and `localizableText` accepts a `de` entry (test `[LOSD]`).
+- Tests: the shared test service `init()` retries its `service.info()` call on a network blip (B-2026-11-28-16, the
+  `[HDSP]` before hook failed once that way).
+
 ## [2.86.3] - 2026-11-28
 
 ### Fixed

@@ -48,8 +48,16 @@ async function init () {
   if (!config.serviceInfoURL) throw new Error('Cannot find serviceInfoURL in config');
   setServiceInfoURL(config.serviceInfoURL);
   serviceSingleton = new HDSService(config.serviceInfoURL);
-  infosSingleton = await serviceSingleton.info();
-  return infosSingleton;
+  // a GET, safe to repeat: retry when the network blips (B-2026-11-28-16, the [HDSP] before hook failed once that way)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      infosSingleton = await serviceSingleton.info();
+      return infosSingleton;
+    } catch (e) {
+      if (attempt >= 2) throw e;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
 }
 
 /**

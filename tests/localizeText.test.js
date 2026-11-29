@@ -54,7 +54,7 @@ describe('[LOCX] Localization', () => {
   describe('[LOSX] Localization settings', () => {
     it('[LOSG] getSupportedLocales', () => {
       const defaultLocales = getSupportedLocales();
-      assert.deepEqual(defaultLocales, ['en', 'fr', 'es', 'it', 'pt', 'pt-BR']);
+      assert.deepEqual(defaultLocales, ['en', 'fr', 'es', 'it', 'pt', 'pt-BR', 'de']);
     });
 
     it('[LOSS] setPreferredLocales, resetPrefferedLocales', () => {
@@ -68,27 +68,37 @@ describe('[LOCX] Localization', () => {
       setPreferredLocales(['fr', 'es']);
       assert.equal(localizeText(text), text.fr);
       const prefferedLocales = getPreferredLocales();
-      assert.deepEqual(prefferedLocales, ['fr', 'es', 'en', 'it', 'pt', 'pt-BR']);
+      assert.deepEqual(prefferedLocales, ['fr', 'es', 'en', 'it', 'pt', 'pt-BR', 'de']);
       resetPreferredLocales();
       assert.deepEqual(getPreferredLocales(), defaultLocales);
     });
 
     it('[LOSE] setPreferredLocales ignores unsupported codes and keeps the supported ones', () => {
       setPreferredLocales(['ex', 'fr', 'ut', 'es']);
-      assert.deepEqual(getPreferredLocales(), ['fr', 'es', 'en', 'it', 'pt', 'pt-BR']);
+      assert.deepEqual(getPreferredLocales(), ['fr', 'es', 'en', 'it', 'pt', 'pt-BR', 'de']);
       // nothing supported: no change, no listener call
       let calls = 0;
       const off = onPreferredLocalesChange(() => { calls++; });
       for (const none of [['ex'], [], [null, 3]]) setPreferredLocales(none);
       off();
       assert.equal(calls, 0);
-      assert.deepEqual(getPreferredLocales(), ['fr', 'es', 'en', 'it', 'pt', 'pt-BR']);
+      assert.deepEqual(getPreferredLocales(), ['fr', 'es', 'en', 'it', 'pt', 'pt-BR', 'de']);
     });
 
     it('[LOSM] matchLocale gives the supported locale of a tag', () => {
-      const cases = { fr: 'fr', 'fr-CH': 'fr', FR: 'fr', 'pt-BR': 'pt-BR', 'pt-br': 'pt-BR', pt_BR: 'pt-BR', pt: 'pt', 'pt-PT': 'pt', 'it-CH': 'it', de: null, 'de-CH': null, '': null };
+      const cases = { fr: 'fr', 'fr-CH': 'fr', FR: 'fr', 'pt-BR': 'pt-BR', 'pt-br': 'pt-BR', pt_BR: 'pt-BR', pt: 'pt', 'pt-PT': 'pt', 'it-CH': 'it', de: 'de', 'de-CH': 'de', 'nl-BE': null, '': null };
       for (const [tag, locale] of Object.entries(cases)) assert.equal(matchLocale(tag), locale, tag);
       assert.equal(matchLocale(null), null);
+    });
+
+    it('[LOSD] German is a supported locale: a German reader gets the German text, not another language (B-2026-11-28-12)', () => {
+      setPreferredLocales(['de-CH']);
+      assert.equal(getPreferredLocales()[0], 'de');
+      assert.equal(localizeText({ en: 'Weight', fr: 'Poids', de: 'Gewicht' }), 'Gewicht');
+      assert.equal(localizeText({ en: 'Weight', fr: 'Poids' }), 'Weight');
+      assert.deepEqual(validateLocalizableText('k', { en: 'a', de: 'b' }), { en: 'a', de: 'b' });
+      assert.throws(() => validateLocalizableText('k', { en: 'a', de: 3 }), /languagecode: de/);
+      resetPreferredLocales();
     });
 
     it('[LOSP] the two Portuguese stand in for each other before another language', () => {
