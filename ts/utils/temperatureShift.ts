@@ -9,7 +9,7 @@
  * method specification of model-cervical-fluid, `references/rules/coverline-rules.json` (version 2026-10-28), copied
  * in `TEMPERATURE_RULES` below. Days are calendar days of the patient's time zone, as in `cyclePhaseAt`.
  */
-import { eventDayNumber, localDayNumber, startOfLocalDay } from './calendarDay.ts';
+import { eventDayNumber, startOfLocalDay } from './calendarDay.ts';
 import type { CycleEventLike } from './cyclePhase.ts';
 import type { MethodDef } from '../converters/types.ts';
 
@@ -126,6 +126,8 @@ export function shiftOf (values: number[], rule: TemperatureRule): TemperatureSh
 export interface TemperaturePoint {
   time: number;
   value: number;
+  /** Read for `hdsTimePrecision`: a reading known only to the day is on its UTC date (B-2026-11-27-56). */
+  clientData?: { [key: string]: unknown } | null;
 }
 
 /**
@@ -187,7 +189,7 @@ function dailyPoints (points: TemperaturePoint[], from: number, to: number, dist
   const out: TemperaturePoint[] = [];
   for (const p of [...points].sort((a, b) => a.time - b.time)) {
     if (p.time < from || p.time >= to || !Number.isFinite(p.value)) continue;
-    const day = localDayNumber(p.time, timeZone);
+    const day = eventDayNumber(p, timeZone);
     if (days.has(day) || disturbed.has(day)) continue;
     days.add(day);
     out.push(p);
