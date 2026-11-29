@@ -1,0 +1,120 @@
+import { assert } from './test-utils/deps-node.js';
+import { curation } from '../ts/index.ts';
+
+// A third party's curation of a value (data-model 4.59.0, PROVENANCE.md § clientData.hdsCuration).
+
+const CLIENT_DATA = { related: { doc1: true }, hdsTimePrecision: 'day', sourceKey: 'hds-reader:document:doc1:c-1' };
+const EVENT = { id: 'ev1', streamIds: ['body-vulva-bleeding'], type: 'ratio/proportion', content: 0.5, time: 1773316800, modified: 1773320000.5, modifiedBy: 'her', clientData: CLIENT_DATA };
+
+/** A fake connection: events.getOne / events.update on one event, with or without history. */
+function fakeConnection ({ keepsHistory = true, accessId = 'acc-curator' } = {}) {
+  let head = structuredClone(EVENT);
+  const history = [];
+  const calls = [];
+  return {
+    calls,
+    get head () { return head; },
+    async accessInfo () { return { id: accessId }; },
+    async apiOne (method, params, key) {
+      calls.push({ method, params: structuredClone(params) });
+      if (method === 'events.getOne') {
+        if (params.includeHistory) return { event: head, history: keepsHistory ? history : [] };
+        return key ? head : { event: head };
+      }
+      if (method === 'events.update') {
+        history.push(structuredClone(head));
+        const { clientData, ...fields } = params.update;
+        head = { ...head, ...fields, modified: head.modified + 10, modifiedBy: accessId };
+        if (clientData) {
+          head.clientData = { ...head.clientData };
+          for (const [k, v] of Object.entries(clientData)) { if (v === null) delete head.clientData[k]; else head.clientData[k] = v; }
+        }
+        return head;
+      }
+      throw new Error('unexpected ' + method);
+    }
+  };
+}
+
+describe('[CURA] curation of a value (data-model 4.59.0)', () => {
+  it('[CURA1] curationOf reads tolerantly: unknown role and reason are other, unknown fields dropped, none without activity or appliedBy', () => {
+    assert.equal(curation.curationOf(EVENT), null);
+    assert.equal(curation.curationOf({ clientData: { hdsCuration: { appliedBy: 'curator' } } }), null);
+    assert.equal(curation.curationOf({ clientData: { hdsCuration: { activity: 'correct', appliedBy: 'delegate' } } }), null);
+    const c = curation.curationOf({ clientData: { hdsCuration: { activity: 'correct', role: 'researcher', appliedBy: 'curator', accessId: 'a', recorded: 5, reason: 'typo', changed: ['content', 3], note: 'x' } } });
+    assert.deepEqual(c, { activity: 'correct', role: 'other', appliedBy: 'curator', accessId: 'a', recorded: 5, reason: 'other', changed: ['content'] });
+  });
+
+  it('[CURA2] the badge: correct is corrected; an unknown activity is changed when a field changed, else checked', () => {
+    assert.equal(curation.curationBadgeOf({ activity: 'correct', changed: ['content'] }), 'corrected');
+    assert.equal(curation.curationBadgeOf({ activity: 'amend', changed: ['content'] }), 'changed');
+    assert.equal(curation.curationBadgeOf({ activity: 'verify', changed: [] }), 'checked');
+  });
+
+  it('[CURA3] curationUpdateOf writes the changed fields and the key, replacesModified the event\'s modified', () => {
+    const { update, curation: c } = curation.curationUpdateOf(EVENT, { content: 0, time: EVENT.time }, { role: 'health-educator', reason: 'misread', accessId: 'acc-curator', now: 1773400000 });
+    assert.deepEqual(update, { content: 0, clientData: { hdsCuration: c } });
+    assert.deepEqual(c, { activity: 'correct', role: 'health-educator', appliedBy: 'curator', accessId: 'acc-curator', recorded: 1773400000, reason: 'misread', changed: ['content'], replacesModified: 1773320000.5 });
+    const withKey = curation.curationUpdateOf(EVENT, { time: 1773403200, clientData: { hdsTimePrecision: 'day', hdsComparator: '<' } }, { role: 'other', reason: 'date-misplaced', accessId: 'a' });
+    assert.deepEqual(withKey.curation.changed, ['time', 'clientData']);
+    assert.equal(withKey.update.clientData.hdsComparator, '<');
+  });
+
+  it('[CURA4] curationUpdateOf refuses nothing changed, a trashed event, a field or key a curation does not change, an unknown role or reason', () => {
+    const p = { role: 'nurse', reason: 'misread', accessId: 'a' };
+    const reasonOf = (fn) => { try { fn(); } catch (e) { return e.innerObject?.reason; } return null; };
+    assert.equal(reasonOf(() => curation.curationUpdateOf(EVENT, { content: 0.5 }, p)), 'nothing-changed');
+    assert.equal(reasonOf(() => curation.curationUpdateOf({ ...EVENT, trashed: true }, { content: 0 }, p)), 'trashed');
+    assert.equal(reasonOf(() => curation.curationUpdateOf(EVENT, { trashed: true }, p)), 'invalid-change');
+    assert.equal(reasonOf(() => curation.curationUpdateOf(EVENT, { clientData: { sourceKey: 'x' } }, p)), 'invalid-change');
+    assert.equal(reasonOf(() => curation.curationUpdateOf(EVENT, { content: 0 }, { ...p, role: 'researcher' })), 'invalid-role');
+    assert.equal(reasonOf(() => curation.curationUpdateOf(EVENT, { content: 0 }, { ...p, reason: 'typo' })), 'invalid-reason');
+  });
+
+  it('[CURA5] curateValue writes the version and the key, reads the history once, the access from accessInfo', async () => {
+    const conn = fakeConnection();
+    const { event, curation: c } = await curation.curateValue(conn, 'ev1', { content: 0 }, { role: 'health-educator', reason: 'misread' });
+    assert.equal(event.content, 0);
+    assert.equal(c.accessId, 'acc-curator');
+    assert.deepEqual(curation.curationOf(conn.head), c);
+    assert.equal(conn.head.clientData.sourceKey, EVENT.clientData.sourceKey, 'other keys untouched');
+    assert.deepEqual(conn.calls.map(x => x.method), ['events.getOne', 'events.update', 'events.getOne']);
+    assert.ok(curation.isCurationTrusted(conn.head));
+  });
+
+  it('[CURA6] curateValue on a platform without history writes the value back and throws no-history', async () => {
+    const conn = fakeConnection({ keepsHistory: false });
+    await assert.rejects(curation.curateValue(conn, 'ev1', { content: 0 }, { role: 'other', reason: 'other' }), (e) => e.innerObject?.reason === 'no-history');
+    assert.equal(conn.head.content, 0.5);
+    assert.equal(conn.head.clientData.hdsCuration, undefined);
+  });
+
+  it('[CURA7] originalVersionOf walks replacesModified back to her version, through two curations', async () => {
+    const conn = fakeConnection();
+    await curation.curateValue(conn, 'ev1', { content: 0 }, { role: 'nurse', reason: 'misread' });
+    await curation.curateValue(conn, 'ev1', { content: 0.25 }, { role: 'midwife', reason: 'method-rule', accessId: 'acc-other' });
+    const { history } = await conn.apiOne('events.getOne', { id: 'ev1', includeHistory: true });
+    const original = curation.originalVersionOf(conn.head, history);
+    assert.equal(original.content, 0.5);
+    assert.equal(curation.originalVersionOf(EVENT, history), null, 'not curated');
+    assert.equal(curation.originalVersionOf(conn.head, []), null, 'a version missing');
+  });
+
+  it('[CURA8] trust: a curator\'s key is trusted when its access wrote that version, also after an index write; a person\'s when its correction is related', () => {
+    const c = { activity: 'correct', role: 'nurse', appliedBy: 'curator', accessId: 'acc', recorded: 7, reason: 'misread', changed: ['content'], replacesModified: 1 };
+    assert.ok(curation.isCurationTrusted({ modifiedBy: 'acc', clientData: { hdsCuration: c } }));
+    assert.ok(!curation.isCurationTrusted({ modifiedBy: 'someone', clientData: { hdsCuration: c } }));
+    const history = [{ modified: 2, modifiedBy: 'acc', clientData: { hdsCuration: c } }];
+    assert.ok(curation.isCurationTrusted({ modifiedBy: 'her', clientData: { hdsCuration: c } }, history));
+    const p = { ...c, appliedBy: 'person', accessId: undefined, basedOn: 'corr1' };
+    assert.ok(curation.isCurationTrusted({ clientData: { hdsCuration: p, related: { corr1: true } } }));
+    assert.ok(!curation.isCurationTrusted({ clientData: { hdsCuration: p } }));
+  });
+
+  it('[CURA9] plainEditClientData nulls the key when a plain edit changes a value field, never on an index write', () => {
+    const curated = { ...EVENT, clientData: { ...EVENT.clientData, hdsCuration: { activity: 'correct' } } };
+    assert.deepEqual(curation.plainEditClientData(curated, { content: 1 }), { hdsCuration: null });
+    assert.deepEqual(curation.plainEditClientData(curated, { content: 0.5, clientData: { hdsPrintedIn: { d: true } } }), {});
+    assert.deepEqual(curation.plainEditClientData(EVENT, { content: 1 }), {});
+  });
+});

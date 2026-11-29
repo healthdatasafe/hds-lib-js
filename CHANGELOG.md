@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.87.0] - 2026-11-29
+
+### Added
+
+- **`curation`**: a third party's curation of a value (data-model 4.59.0, PROVENANCE.md § `clientData.hdsCuration`;
+  plan 128 SUB-F, D66). `curateValue(connection, eventId, change, { role, reason })` writes the corrected version with
+  `hdsCuration` (`appliedBy: curator`, `replacesModified`), reads the history once and, on a platform that keeps none,
+  writes the value back and throws `no-history`; never trashes. `curationOf` reads the key tolerantly,
+  `curationBadgeOf` (`corrected` / `changed` / `checked`), `isCurationTrusted` (the access that wrote it, or the
+  correction in `related`), `originalVersionOf` (her value before any curation, through the history),
+  `plainEditClientData` (`hdsCuration: null` on a plain edit of a curated value), `curationUpdateOf`,
+  `changedFieldsOf`. Tests `[CURA1..9]`.
+
 ## [2.86.4] - 2026-11-29
 
 ### Fixed

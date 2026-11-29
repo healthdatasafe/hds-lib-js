@@ -38,6 +38,7 @@ import * as cmcScope from './cmc/scope.ts';
 import * as cmcDocuments from './cmc/documents.ts';
 import * as cmcItemReminders from './cmc/itemReminders.ts';
 import * as cmcConversation from './cmc/conversation.ts';
+import * as curation from './cmc/curation.ts';
 import * as correctionsHelpers from './HDSModel/corrections.ts';
 import * as correctionIds from './cmc/correctionIds.ts';
 import * as correctionStreams from './cmc/correctionStreams.ts';
@@ -73,6 +74,9 @@ export const getHDSModel = HDSModelInitAndSingleton.getModel;
 export const initHDSModel = HDSModelInitAndSingleton.initHDSModel;
 /** A professional's correction of one entry (data-model 4.43.0 CORRECTIONS.md), and `hdsTextFormat` (markdown text). */
 const corrections = { ...correctionsHelpers, ...correctionIds, ...correctionStreams };
+export type { Curation, CurationChange, CurationBadge, CurationReason, CurationField, CurateParams } from './cmc/curation.ts';
+/** A third party's curation of a value, the earlier value in the event history (data-model 4.59.0, PROVENANCE.md § clientData.hdsCuration). */
+export { curation };
 export { corrections, pryv, cmc, encryption, delegation, settings, HDSService, HDSModel, appTemplates, localizeText, localizeText as l, toolkit, logger, durationToSeconds, durationToLabel, formatDuration, cycleDayAt, eventDayNumber, cyclePhaseAt, shiftOf, shiftInCycle, coverlinesOf, temperatureRuleOf, isManualTemperatureRule, TEMPERATURE_RULES, computeReminders, eventToShortText, eventToShortTextWithOrigin, formatEventDate, compositeParts, LAB_RESULT_CODED, LAB_COMPARATORS, labComparatorOf, isExactLabValue, labNumberOf, labUnitText, labResultCodedText, labValueToFhir, labLoincOf, labSeriesKey, isValidLoincCode, checkLabResultCoded, ENCOUNTER_VISIT, PROVIDER_PRACTITIONER, PROVIDER_ORGANIZATION, IDENTIFIER_SYSTEM_GLN, IDENTIFIER_SYSTEM_ZSR, IDENTIFIER_SYSTEM_URI, DOCUMENT_UNIQUE_ID_KEY, contentEventIds, withRelatedMirror, checkRelatedMirror, normalizeDocumentUniqueId, documentUniqueIdKey, GENETIC_VARIANT_CODED, geneticVariantText, MEDICATION_INTAKE_TYPES, MEDICATION_PRESCRIPTION_TYPES, medicationIntakeKind, isSkipped, isCodedDrug, ENTERABLE_ITEM_TYPES, MonitorScope, HDSSettings, SETTING_TYPES, HDSProfile, PROFILE_FIELDS, resolveAccountPreference, hasAccountPreference, saveLanguage, HDSModelConversions, HDSModelConverters, HDSModelPreferred, getPreferredInput, getPreferredDisplay, CERVICAL_FLUID_METHOD_KEY, CERVICAL_FLUID_METHOD_LEGACY_KEY, HDSModelAppStreams, EuclidianDistanceEngine, HDSLibError, extractOverloadAsDefinitions, cmcFormSpec, cmcAppScope, cmcConstants, cmcDataExport, cmcScope, cmcDocuments, cmcItemReminders, cmcConversation, cmcText, appDescription, researchEligibility, researchRelationship };
 export type { AppManifest, AppOpenLinks, CatalogueEntryLike, OAuthClientLike, AppTrust, AppDescription, DescribeAppInput, LocalizedMap } from './appDescription.ts';
 export type { EligibilityRequest, EligibilityCriterion, EligibilityRule, EligibilityQuestion, EligibilityAnswerDef, EligibilityAnswers, EligibilityOutcome, EligibilityOutcomes, EligibilityResult, EligibilityBand, EligibilityIssue } from './research/eligibility.ts';
@@ -123,6 +127,7 @@ const HDSLib = {
   getHDSModel,
   initHDSModel,
   corrections,
+  curation,
   pryv,
   cmc,
   encryption,

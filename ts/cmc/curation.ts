@@ -1,0 +1,196 @@
+/**
+ * A third party's curation of a value (data-model 4.59.0, PROVENANCE.md § clientData.hdsCuration): the corrected value
+ * is a new version of the event, her earlier value is the version the event history keeps, and `clientData.hdsCuration`
+ * describes the current version (activity, role, reason, when, who by access id).
+ */
+import { pryv } from '../patchedPryv.ts';
+import { HDSLibError } from '../errors.ts';
+import { PROFESSIONAL_ROLES } from '../HDSModel/corrections.ts';
+import type { ProfessionalRole } from '../HDSModel/corrections.ts';
+
+export const CURATION_KEY = 'hdsCuration';
+export const CURATION_ACTIVITIES = ['correct'] as const;
+export const CURATION_REASONS = ['misread', 'entry-error', 'method-rule', 'date-misplaced', 'other'] as const;
+export const CURATION_FIELDS = ['type', 'content', 'time', 'duration', 'streamIds', 'clientData'] as const;
+/** The clientData keys a curation may change (as a correction's `corrected.clientData`, CORRECTIONS.md). */
+export const CURATION_CLIENT_DATA_KEYS = ['hdsTimePrecision', 'hdsBasis', 'hdsComparator'] as const;
+
+export type CurationReason = typeof CURATION_REASONS[number];
+export type CurationField = typeof CURATION_FIELDS[number];
+
+export interface Curation {
+  activity: string;
+  role: ProfessionalRole;
+  appliedBy: 'curator' | 'person';
+  accessId?: string;
+  recorded: number;
+  reason: CurationReason;
+  changed: string[];
+  replacesModified?: number;
+  basedOn?: string;
+}
+
+/** What a curator changes: any of the value's fields, and the clientData keys a correction may change. */
+export interface CurationChange {
+  type?: string;
+  content?: unknown;
+  time?: number;
+  duration?: number | null;
+  streamIds?: string[];
+  clientData?: Partial<Record<typeof CURATION_CLIENT_DATA_KEYS[number], unknown>>;
+}
+
+/** How the badge reads: `corrected` ("Corrected by {role}"), `changed` or `checked` for an activity this version does not know. */
+export type CurationBadge = 'corrected' | 'changed' | 'checked';
+
+const VALUE_FIELDS = ['type', 'content', 'time', 'duration', 'streamIds'] as const;
+
+/**
+ * The curation of a value event, read tolerantly (readers never validate the key on read): null when there is none, or
+ * no activity or `appliedBy`; a role or a reason this version does not know reads as `other`; unknown fields are dropped.
+ */
+export function curationOf (event: { clientData?: Record<string, any> } | null | undefined): Curation | null {
+  const c = event?.clientData?.[CURATION_KEY];
+  if (c == null || typeof c !== 'object' || Array.isArray(c)) return null;
+  if (typeof c.activity !== 'string' || (c.appliedBy !== 'curator' && c.appliedBy !== 'person')) return null;
+  const out: Curation = {
+    activity: c.activity,
+    role: (PROFESSIONAL_ROLES as readonly string[]).includes(c.role) ? c.role : 'other',
+    appliedBy: c.appliedBy,
+    recorded: typeof c.recorded === 'number' ? c.recorded : 0,
+    reason: (CURATION_REASONS as readonly string[]).includes(c.reason) ? c.reason : 'other',
+    changed: Array.isArray(c.changed) ? c.changed.filter((f: unknown) => typeof f === 'string') : []
+  };
+  if (typeof c.accessId === 'string') out.accessId = c.accessId;
+  if (typeof c.replacesModified === 'number') out.replacesModified = c.replacesModified;
+  if (typeof c.basedOn === 'string') out.basedOn = c.basedOn;
+  return out;
+}
+
+/** The badge a reader shows: an activity this version does not know reads as `changed` when `changed` lists a field, else `checked`. */
+export function curationBadgeOf (curation: Curation): CurationBadge {
+  if (curation.activity === 'correct') return 'corrected';
+  return curation.changed.length > 0 ? 'changed' : 'checked';
+}
+
+/**
+ * Whether a reader names the curator's role (PROVENANCE.md § Trusted only when it matches): with `curator`, the version
+ * the key describes was written by `accessId`: the event itself, or, after her app's index writes, the history version
+ * that first carries this key. With `person`, the correction it is based on is in `related`. Otherwise "Changed by an app".
+ */
+export function isCurationTrusted (event: { modifiedBy?: string; clientData?: Record<string, any> }, history: Array<{ modifiedBy?: string; clientData?: Record<string, any> }> = []): boolean {
+  const c = curationOf(event);
+  if (c == null) return false;
+  if (c.appliedBy === 'person') return c.basedOn != null && event.clientData?.related?.[c.basedOn] === true;
+  if (c.accessId == null) return false;
+  if (event.modifiedBy === c.accessId) return true;
+  const same = (v: { clientData?: Record<string, any> }): boolean => curationOf(v)?.recorded === c.recorded && curationOf(v)?.accessId === c.accessId;
+  const first = [...history].filter(same).sort((a: any, b: any) => (a.modified ?? 0) - (b.modified ?? 0))[0];
+  return first?.modifiedBy === c.accessId;
+}
+
+/**
+ * Her value before any curation (PROVENANCE.md § Restore my value): walk `replacesModified` back through the history to
+ * the latest version that carries no `hdsCuration`. Null when the event is not curated, or a version is missing.
+ */
+export function originalVersionOf<T extends { modified?: number; clientData?: Record<string, any> }> (event: T, history: T[]): T | null {
+  let current: T | null = event;
+  for (let hops = 0; current != null && hops <= history.length; hops++) {
+    const c = curationOf(current);
+    if (c == null) return current === event ? null : current;
+    if (c.replacesModified == null) return null;
+    current = history.find(h => h.modified === c.replacesModified) ?? null;
+  }
+  return null;
+}
+
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * The fields a change alters on the event, in CURATION_FIELDS order (`clientData` when one of the keys it may change
+ * differs). Fields the change does not name are not compared.
+ */
+export function changedFieldsOf (event: Record<string, any>, change: CurationChange): CurationField[] {
+  const out: CurationField[] = [];
+  for (const f of VALUE_FIELDS) if (Object.hasOwn(change, f) && !same(event[f], (change as any)[f])) out.push(f);
+  if (change.clientData != null && Object.entries(change.clientData).some(([k, v]) => !same(event.clientData?.[k], v))) out.push('clientData');
+  return CURATION_FIELDS.filter(f => out.includes(f));
+}
+
+export interface CurateParams {
+  role: ProfessionalRole;
+  reason: CurationReason;
+  /** The writing access's id; read from `accessInfo` when left out. */
+  accessId?: string;
+  /** Unix seconds; now when left out. */
+  now?: number;
+}
+
+/**
+ * The `events.update` of a curator's correction (`appliedBy: curator`): the changed fields and `hdsCuration`, with
+ * `replacesModified` = the event's `modified`. Refuses a trashed event, a field or clientData key a curation does not
+ * change, and a change that changes nothing.
+ */
+export function curationUpdateOf (event: Record<string, any>, change: CurationChange, params: CurateParams & { accessId: string }): { update: Record<string, any>; curation: Curation } {
+  if (event.trashed === true) throw new HDSLibError('curateValue: the event is trashed', { reason: 'trashed' });
+  if (typeof event.modified !== 'number') throw new HDSLibError('curateValue: the event has no modified', { reason: 'invalid-event' });
+  const unknown = Object.keys(change).filter(k => !(CURATION_FIELDS as readonly string[]).includes(k));
+  const unknownKeys = Object.keys(change.clientData ?? {}).filter(k => !(CURATION_CLIENT_DATA_KEYS as readonly string[]).includes(k));
+  if (unknown.length > 0 || unknownKeys.length > 0) throw new HDSLibError('curateValue: a curation changes ' + [...unknown, ...unknownKeys].join(', '), { reason: 'invalid-change' });
+  if (!(PROFESSIONAL_ROLES as readonly string[]).includes(params.role)) throw new HDSLibError(`curateValue: unknown role ${params.role}`, { reason: 'invalid-role' });
+  if (!(CURATION_REASONS as readonly string[]).includes(params.reason)) throw new HDSLibError(`curateValue: unknown reason ${params.reason}`, { reason: 'invalid-reason' });
+  const changed = changedFieldsOf(event, change);
+  if (changed.length === 0) throw new HDSLibError('curateValue: the change changes nothing', { reason: 'nothing-changed' });
+  const curation: Curation = {
+    activity: 'correct',
+    role: params.role,
+    appliedBy: 'curator',
+    accessId: params.accessId,
+    recorded: params.now ?? Math.round(Date.now() / 1000),
+    reason: params.reason,
+    changed,
+    replacesModified: event.modified
+  };
+  const update: Record<string, any> = {};
+  for (const f of VALUE_FIELDS) if (changed.includes(f)) update[f] = (change as any)[f];
+  update.clientData = { ...(changed.includes('clientData') ? change.clientData : {}), [CURATION_KEY]: curation };
+  return { update, curation };
+}
+
+/** The update that writes the replaced version's fields back (a refused curation's rollback, or her "Restore my value"). */
+function writeBackOf (version: Record<string, any>, changed: string[], curationValue: unknown): Record<string, any> {
+  const update: Record<string, any> = {};
+  for (const f of VALUE_FIELDS) if (changed.includes(f)) update[f] = version[f] ?? null;
+  update.clientData = { [CURATION_KEY]: curationValue ?? null };
+  if (changed.includes('clientData')) for (const k of CURATION_CLIENT_DATA_KEYS) update.clientData[k] = version.clientData?.[k] ?? null;
+  return update;
+}
+
+/**
+ * A curator corrects a value (PROVENANCE.md § clientData.hdsCuration, `appliedBy: curator`): reads the event, writes the
+ * new version and the key in one `events.update`, then reads the history once and checks that the replaced version is
+ * there. On a platform that keeps no history the value is written back as it was and the call throws `no-history`.
+ * Never trashes or deletes. For an account delegate only: an app never asks for `contribute` on a clinical stream to curate.
+ */
+export async function curateValue (connection: pryv.Connection, eventId: string, change: CurationChange, params: CurateParams): Promise<{ event: Record<string, any>; curation: Curation }> {
+  const before = await connection.apiOne('events.getOne', { id: eventId } as any, 'event') as Record<string, any>;
+  const accessId = params.accessId ?? (await connection.accessInfo() as { id?: string }).id;
+  if (typeof accessId !== 'string') throw new HDSLibError('curateValue: the writing access has no id', { reason: 'no-access-id' });
+  const { update, curation } = curationUpdateOf(before, change, { ...params, accessId });
+  const after = await connection.apiOne('events.update', { id: eventId, update } as any, 'event') as Record<string, any>;
+  const read = await connection.apiOne('events.getOne', { id: eventId, includeHistory: true } as any) as { history?: Array<{ modified?: number }> };
+  if (!(read?.history ?? []).some(h => h.modified === before.modified)) {
+    await connection.apiOne('events.update', { id: eventId, update: writeBackOf(before, curation.changed, before.clientData?.[CURATION_KEY]) } as any, 'event');
+    throw new HDSLibError('curateValue: the platform keeps no event history; the value was written back', { reason: 'no-history' });
+  }
+  return { event: after, curation };
+}
+
+/**
+ * The clientData to add to a plain edit of a value (PROVENANCE.md § It describes the current version): `hdsCuration: null`
+ * when the edit changes a value field of a curated event, else nothing (an index write leaves the key).
+ */
+export function plainEditClientData (event: { clientData?: Record<string, any> } & Record<string, any>, update: Record<string, any>): Record<string, null> {
+  if (event.clientData?.[CURATION_KEY] == null) return {};
+  return VALUE_FIELDS.some(f => Object.hasOwn(update, f) && !same(event[f], update[f])) ? { [CURATION_KEY]: null } : {};
+}
