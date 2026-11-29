@@ -359,5 +359,26 @@ describe('[REMX] Reminders', () => {
       const lh = computeReminders(lhSetup(), events, {}, at('2026-01-08T07:00:00Z'), ZRH).find(r => r.itemKey === 'lh');
       assert.equal(lh.status, 'due');
     });
+
+    it('[CDA7] a start known to the day is on its UTC date, also at UTC+13 (B-2026-11-27-56)', () => {
+      // Start 2026-01-05 (12:00 UTC, day precision = 01:00 on 6 Jan in Auckland); 08:00 on 7 Jan in Auckland is day 3
+      const AKL = 'Pacific/Auckland';
+      const events = [{ streamId: 's', type: 'activity/plain', time: at('2026-01-05T12:00:00Z'), clientData: { hdsTimePrecision: 'day' } }];
+      const lh = computeReminders(lhSetup(), events, {}, at('2026-01-06T19:00:00Z'), AKL).find(r => r.itemKey === 'lh');
+      assert.equal(lh.status, 'due');
+      assert.equal(lh.dueDate, at('2026-01-06T11:00:00Z'));
+    });
+
+    it('[CDA8] an entry known to the day counts on its UTC date for the cooldown', () => {
+      const AKL = 'Pacific/Auckland';
+      const DAYP = { clientData: { hdsTimePrecision: 'day' } };
+      const events = [
+        { streamId: 's', type: 'activity/plain', time: at('2026-01-05T12:00:00Z'), ...DAYP },
+        { streamId: 'lh', type: 'concentration/mg-l', time: at('2026-01-07T12:00:00Z'), ...DAYP }
+      ];
+      // 08:00 on 7 Jan in Auckland: the 7 Jan entry is today
+      const lh = computeReminders(lhSetup(), events, {}, at('2026-01-06T19:00:00Z'), AKL).find(r => r.itemKey === 'lh');
+      assert.equal(lh.status, 'cooldown');
+    });
   });
 });

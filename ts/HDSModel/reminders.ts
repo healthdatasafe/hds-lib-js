@@ -1,5 +1,5 @@
 import { durationToSeconds } from '../utils/duration.ts';
-import { localDayNumber, startOfLocalDay } from '../utils/calendarDay.ts';
+import { eventDayNumber, localDayNumber, startOfLocalDay } from '../utils/calendarDay.ts';
 import type { ReminderConfig } from './HDSItemDef.ts';
 
 export interface ReminderSource {
@@ -34,6 +34,7 @@ interface EventLike {
   streamIds?: string[];
   time: number;
   content?: any;
+  clientData?: { [key: string]: unknown } | null;
 }
 
 const IMPORTANCE_ORDER: Record<string, number> = { may: 0, should: 1, must: 2 };
@@ -140,9 +141,10 @@ export function computeReminders (
         status = 'ok';
       } else {
         // Cycle day in calendar days (day 1 = the calendar day of the reference event), not
-        // 24-hour steps from its time (B-2026-10-15-3)
-        const refDay = localDayNumber(refEvent.time, timeZone);
+        // 24-hour steps from its time (B-2026-10-15-3); a day-precision event is on its UTC date (B-2026-11-27-56)
+        const refDay = eventDayNumber(refEvent, timeZone);
         const today = localDayNumber(nowSec, timeZone);
+        const lastDay = lastEvent != null ? eventDayNumber(lastEvent, timeZone) : null;
         const cycleDay = today - refDay + 1;
         const days = config.relativeDays;
         const minDay = Math.min(...days);
@@ -150,7 +152,7 @@ export function computeReminders (
 
         if (days.includes(cycleDay)) {
           // Check cooldown: if already entered today, suppress
-          if (lastEntry != null && localDayNumber(lastEntry, timeZone) === today) {
+          if (lastDay === today) {
             status = 'cooldown';
           } else {
             status = 'due';
@@ -161,7 +163,7 @@ export function computeReminders (
           dueDate = startOfLocalDay(refDay + minDay - 1, timeZone);
         } else if (cycleDay > maxDay) {
           // Past the target window — if never entered this cycle, overdue
-          if (!lastEntry || lastEntry < refEvent.time) {
+          if (lastDay == null || lastDay < refDay) {
             status = 'overdue';
           } else {
             status = 'ok';
