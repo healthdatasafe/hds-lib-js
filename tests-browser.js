@@ -34072,7 +34072,7 @@ exports.localizeText = localizeText;
 exports.setPreferredLocales = setPreferredLocales;
 exports.validateLocalizableText = validateLocalizableText;
 const errors_ts_1 = __webpack_require__(/*! ./errors.js */ "./ts/errors.ts");
-const supportedLocales = ['en', 'fr', 'es', 'it', 'pt', 'pt-BR'];
+const supportedLocales = ['en', 'fr', 'es', 'it', 'pt', 'pt-BR', 'de'];
 Object.freeze(supportedLocales);
 /** Read next when a text is missing in the key's locale: the two Portuguese stand in for each other before another language does. */
 const closeLocales = { pt: ['pt-BR'], 'pt-BR': ['pt'] };
@@ -64495,7 +64495,7 @@ describe('[LOCX] Localization', () => {
   describe('[LOSX] Localization settings', () => {
     it('[LOSG] getSupportedLocales', () => {
       const defaultLocales = (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.getSupportedLocales)();
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(defaultLocales, ['en', 'fr', 'es', 'it', 'pt', 'pt-BR']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(defaultLocales, ['en', 'fr', 'es', 'it', 'pt', 'pt-BR', 'de']);
     });
 
     it('[LOSS] setPreferredLocales, resetPrefferedLocales', () => {
@@ -64509,27 +64509,37 @@ describe('[LOCX] Localization', () => {
       (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.setPreferredLocales)(['fr', 'es']);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.localizeText)(text), text.fr);
       const prefferedLocales = (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.getPreferredLocales)();
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(prefferedLocales, ['fr', 'es', 'en', 'it', 'pt', 'pt-BR']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(prefferedLocales, ['fr', 'es', 'en', 'it', 'pt', 'pt-BR', 'de']);
       (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.resetPreferredLocales)();
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.getPreferredLocales)(), defaultLocales);
     });
 
     it('[LOSE] setPreferredLocales ignores unsupported codes and keeps the supported ones', () => {
       (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.setPreferredLocales)(['ex', 'fr', 'ut', 'es']);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.getPreferredLocales)(), ['fr', 'es', 'en', 'it', 'pt', 'pt-BR']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.getPreferredLocales)(), ['fr', 'es', 'en', 'it', 'pt', 'pt-BR', 'de']);
       // nothing supported: no change, no listener call
       let calls = 0;
       const off = (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.onPreferredLocalesChange)(() => { calls++; });
       for (const none of [['ex'], [], [null, 3]]) (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.setPreferredLocales)(none);
       off();
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(calls, 0);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.getPreferredLocales)(), ['fr', 'es', 'en', 'it', 'pt', 'pt-BR']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.getPreferredLocales)(), ['fr', 'es', 'en', 'it', 'pt', 'pt-BR', 'de']);
     });
 
     it('[LOSM] matchLocale gives the supported locale of a tag', () => {
-      const cases = { fr: 'fr', 'fr-CH': 'fr', FR: 'fr', 'pt-BR': 'pt-BR', 'pt-br': 'pt-BR', pt_BR: 'pt-BR', pt: 'pt', 'pt-PT': 'pt', 'it-CH': 'it', de: null, 'de-CH': null, '': null };
+      const cases = { fr: 'fr', 'fr-CH': 'fr', FR: 'fr', 'pt-BR': 'pt-BR', 'pt-br': 'pt-BR', pt_BR: 'pt-BR', pt: 'pt', 'pt-PT': 'pt', 'it-CH': 'it', de: 'de', 'de-CH': 'de', 'nl-BE': null, '': null };
       for (const [tag, locale] of Object.entries(cases)) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.matchLocale)(tag), locale, tag);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.matchLocale)(null), null);
+    });
+
+    it('[LOSD] German is a supported locale: a German reader gets the German text, not another language (B-2026-11-28-12)', () => {
+      (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.setPreferredLocales)(['de-CH']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.getPreferredLocales)()[0], 'de');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.localizeText)({ en: 'Weight', fr: 'Poids', de: 'Gewicht' }), 'Gewicht');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.localizeText)({ en: 'Weight', fr: 'Poids' }), 'Weight');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.validateLocalizableText)('k', { en: 'a', de: 'b' }), { en: 'a', de: 'b' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.validateLocalizableText)('k', { en: 'a', de: 3 }), /languagecode: de/);
+      (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_1__.resetPreferredLocales)();
     });
 
     it('[LOSP] the two Portuguese stand in for each other before another language', () => {
@@ -67449,8 +67459,16 @@ async function init () {
   if (!_config_js__WEBPACK_IMPORTED_MODULE_3__["default"].serviceInfoURL) throw new Error('Cannot find serviceInfoURL in config');
   (0,_ts_settings_ts__WEBPACK_IMPORTED_MODULE_4__.setServiceInfoURL)(_config_js__WEBPACK_IMPORTED_MODULE_3__["default"].serviceInfoURL);
   serviceSingleton = new HDSService(_config_js__WEBPACK_IMPORTED_MODULE_3__["default"].serviceInfoURL);
-  infosSingleton = await serviceSingleton.info();
-  return infosSingleton;
+  // a GET, safe to repeat: retry when the network blips (B-2026-11-28-16, the [HDSP] before hook failed once that way)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      infosSingleton = await serviceSingleton.info();
+      return infosSingleton;
+    } catch (e) {
+      if (attempt >= 2) throw e;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
 }
 
 /**
