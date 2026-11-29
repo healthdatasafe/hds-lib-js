@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.86.5] - 2026-11-29
+
+### Fixed
+
+- `computeReminders` reads a day-precision event (`hdsTimePrecision` `day`, 12:00 UTC) on its UTC date, like the cycle
+  helpers since 2.86.0: the reference event of a cycle-relative reminder, the cooldown's last entry, and the
+  "never entered this cycle" test (now by day). From UTC+12 eastward a Mira, FEMM, RYB or Cyclefem cycle start read
+  as the next day, so cycle-day reminders fired a day late. `shiftInCycle` / `coverlinesOf` do the same for a
+  temperature reading that carries `clientData` (`TemperaturePoint.clientData`, optional). Tests `[CDA7]`, `[CDA8]`,
+  `[TSHI5]` (B-2026-11-27-56).
+
 ## [2.86.4] - 2026-11-29
 
 ### Fixed
