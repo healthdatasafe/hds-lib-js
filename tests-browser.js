@@ -22611,16 +22611,17 @@ function computeReminders(itemDefs, events, overrides, now, timeZone) {
             }
             else {
                 // Cycle day in calendar days (day 1 = the calendar day of the reference event), not
-                // 24-hour steps from its time (B-2026-10-15-3)
-                const refDay = (0, calendarDay_ts_1.localDayNumber)(refEvent.time, timeZone);
+                // 24-hour steps from its time (B-2026-10-15-3); a day-precision event is on its UTC date (B-2026-11-27-56)
+                const refDay = (0, calendarDay_ts_1.eventDayNumber)(refEvent, timeZone);
                 const today = (0, calendarDay_ts_1.localDayNumber)(nowSec, timeZone);
+                const lastDay = lastEvent != null ? (0, calendarDay_ts_1.eventDayNumber)(lastEvent, timeZone) : null;
                 const cycleDay = today - refDay + 1;
                 const days = config.relativeDays;
                 const minDay = Math.min(...days);
                 const maxDay = Math.max(...days);
                 if (days.includes(cycleDay)) {
                     // Check cooldown: if already entered today, suppress
-                    if (lastEntry != null && (0, calendarDay_ts_1.localDayNumber)(lastEntry, timeZone) === today) {
+                    if (lastDay === today) {
                         status = 'cooldown';
                     }
                     else {
@@ -22634,7 +22635,7 @@ function computeReminders(itemDefs, events, overrides, now, timeZone) {
                 }
                 else if (cycleDay > maxDay) {
                     // Past the target window — if never entered this cycle, overdue
-                    if (!lastEntry || lastEntry < refEvent.time) {
+                    if (lastDay == null || lastDay < refDay) {
                         status = 'overdue';
                     }
                     else {
@@ -37209,7 +37210,7 @@ function dailyPoints(points, from, to, disturbed, timeZone) {
     for (const p of [...points].sort((a, b) => a.time - b.time)) {
         if (p.time < from || p.time >= to || !Number.isFinite(p.value))
             continue;
-        const day = (0, calendarDay_ts_1.localDayNumber)(p.time, timeZone);
+        const day = (0, calendarDay_ts_1.eventDayNumber)(p, timeZone);
         if (days.has(day) || disturbed.has(day))
             continue;
         days.add(day);
@@ -66431,6 +66432,27 @@ describe('[REMX] Reminders', () => {
       const lh = (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.computeReminders)(lhSetup(), events, {}, at('2026-01-08T07:00:00Z'), ZRH).find(r => r.itemKey === 'lh');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(lh.status, 'due');
     });
+
+    it('[CDA7] a start known to the day is on its UTC date, also at UTC+13 (B-2026-11-27-56)', () => {
+      // Start 2026-01-05 (12:00 UTC, day precision = 01:00 on 6 Jan in Auckland); 08:00 on 7 Jan in Auckland is day 3
+      const AKL = 'Pacific/Auckland';
+      const events = [{ streamId: 's', type: 'activity/plain', time: at('2026-01-05T12:00:00Z'), clientData: { hdsTimePrecision: 'day' } }];
+      const lh = (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.computeReminders)(lhSetup(), events, {}, at('2026-01-06T19:00:00Z'), AKL).find(r => r.itemKey === 'lh');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(lh.status, 'due');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(lh.dueDate, at('2026-01-06T11:00:00Z'));
+    });
+
+    it('[CDA8] an entry known to the day counts on its UTC date for the cooldown', () => {
+      const AKL = 'Pacific/Auckland';
+      const DAYP = { clientData: { hdsTimePrecision: 'day' } };
+      const events = [
+        { streamId: 's', type: 'activity/plain', time: at('2026-01-05T12:00:00Z'), ...DAYP },
+        { streamId: 'lh', type: 'concentration/mg-l', time: at('2026-01-07T12:00:00Z'), ...DAYP }
+      ];
+      // 08:00 on 7 Jan in Auckland: the 7 Jan entry is today
+      const lh = (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.computeReminders)(lhSetup(), events, {}, at('2026-01-06T19:00:00Z'), AKL).find(r => r.itemKey === 'lh');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(lh.status, 'cooldown');
+    });
   });
 });
 
@@ -67549,6 +67571,16 @@ describe('[TSHX] temperatureShift', () => {
       // trashed or another stream: not a disturbance
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.shiftInCycle)([fever], day(1, 0), day(20, 0), sensiplan, { timeZone: ZRH, events: [disturbance(4, { trashed: true })] }), null);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.shiftInCycle)([fever], day(1, 0), day(20, 0), sensiplan, { timeZone: ZRH, events: [{ ...disturbance(4), streamIds: ['body-temperature-basal'] }] }), null);
+    });
+
+    it('[TSHI5] readings and disturbances known to the day are on their UTC date, also at UTC+14 (B-2026-11-27-56)', () => {
+      const KIR = 'Pacific/Kiritimati';
+      const DAYP = { clientData: { hdsTimePrecision: 'day' } };
+      const noon = (n) => Date.parse('2026-09-01T12:00:00Z') / 1000 + (n - 1) * DAY;
+      const values = [...lows.slice(0, 3), 39, ...lows.slice(3), 36.4, 36.6, 36.65, 36.75];
+      const fever = { source: 'T', points: values.map((value, i) => ({ time: noon(i + 1), value, ...DAYP })) };
+      const sick = { ...disturbance(4), time: noon(4), ...DAYP };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.shiftInCycle)([fever], noon(1) - DAY / 2, noon(20), sensiplan, { timeZone: KIR, events: [sick] })?.line, 36.5);
     });
 
     it('[TSHI4] never mixes devices: the one with the most readings', () => {
