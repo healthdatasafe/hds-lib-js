@@ -165,6 +165,16 @@ describe('[TSHX] temperatureShift', () => {
       assert.equal(shiftInCycle([fever], day(1, 0), day(20, 0), sensiplan, { timeZone: ZRH, events: [{ ...disturbance(4), streamIds: ['body-temperature-basal'] }] }), null);
     });
 
+    it('[TSHI5] readings and disturbances known to the day are on their UTC date, also at UTC+14 (B-2026-11-27-56)', () => {
+      const KIR = 'Pacific/Kiritimati';
+      const DAYP = { clientData: { hdsTimePrecision: 'day' } };
+      const noon = (n) => Date.parse('2026-09-01T12:00:00Z') / 1000 + (n - 1) * DAY;
+      const values = [...lows.slice(0, 3), 39, ...lows.slice(3), 36.4, 36.6, 36.65, 36.75];
+      const fever = { source: 'T', points: values.map((value, i) => ({ time: noon(i + 1), value, ...DAYP })) };
+      const sick = { ...disturbance(4), time: noon(4), ...DAYP };
+      assert.equal(shiftInCycle([fever], noon(1) - DAY / 2, noon(20), sensiplan, { timeZone: KIR, events: [sick] })?.line, 36.5);
+    });
+
     it('[TSHI4] never mixes devices: the one with the most readings', () => {
       const ring = series('Ring', [36.9, 36.95, 36.8]);
       const thermometer = series('Thermometer', [...lows, 36.6, 36.65, 36.75]);
