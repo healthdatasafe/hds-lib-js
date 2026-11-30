@@ -19718,6 +19718,8 @@ function loadModelStreamsById(streams, map) {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.HDSModelVocabularies = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ../localizeText.js */ "./ts/localizeText.ts");
+/** The code of a vocabulary value in a coding system, by the systems the pack carries codes for */
+const CODE_FIELD_OF_SYSTEM = { 'http://snomed.info/sct': 'snomed' };
 /**
  * Vocabularies - Extension of HDSModel
  *
@@ -19749,6 +19751,33 @@ class HDSModelVocabularies {
     label(key, value) {
         const label = this.#raw()[key]?.values?.[value]?.label;
         return label ? (0, localizeText_ts_1.localizeText)(label) : null;
+    }
+    /** The vocabulary whose codings an eventType field holds (`codings`, e.g. "lab-result/coded-v1", "valueCodes"), or null */
+    forCoding(eventType, path) {
+        for (const [key, v] of Object.entries(this.#raw())) {
+            if (v.codings?.some((c) => c.eventType === eventType && c.path === path))
+                return { key, ...v };
+        }
+        return null;
+    }
+    /**
+     * The value key a Coding stands for in a vocabulary (its code in the Coding's system, e.g. SNOMED CT `260385009` →
+     * `negative`), or null: an unknown vocabulary, a system the vocabulary does not code, or a code it does not hold.
+     */
+    keyOfCoding(key, coding) {
+        const field = coding?.system != null ? CODE_FIELD_OF_SYSTEM[coding.system] : undefined;
+        if (field == null || typeof coding?.code !== 'string')
+            return null;
+        const values = this.#raw()[key]?.values ?? {};
+        for (const [value, def] of Object.entries(values))
+            if (def?.[field] === coding.code)
+                return value;
+        return null;
+    }
+    /** A named scale of a vocabulary (e.g. `crosses` of `lab-result`), or null */
+    scale(key, name) {
+        const s = this.#raw()[key]?.scales?.[name];
+        return s != null && Array.isArray(s.values) ? { values: [...s.values], ...(s.ranked === true ? { ranked: true } : {}) } : null;
     }
 }
 exports.HDSModelVocabularies = HDSModelVocabularies;
@@ -27902,7 +27931,8 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
+exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
+exports.holdCodeOf = holdCodeOf;
 exports.vouchedEnginesFor = vouchedEnginesFor;
 exports.checkConversationAlertHds = checkConversationAlertHds;
 exports.buildConversationAlertContent = buildConversationAlertContent;
@@ -28050,6 +28080,25 @@ exports.NOTICE_CODES = {
     PAGES_NOT_READ: 'pages-not-read'
 };
 exports.ERROR_CODES = { NO_ATTACHMENT: 'no-attachment', WRITE_FAILED: 'write-failed', READING_FAILED: 'reading-failed' };
+/**
+ * Why a document is on hold (data-model 4.60.0, `task-status.holdCode`, with `on-hold` only). `DAILY_LIMIT`: a reading
+ * limit (hers or everyone's) that resets at least once per 24 h, no day or hour promised; `BUSY`: the reading service is
+ * busy or briefly unavailable; `PAUSED`: reading paused, no time promised. Several reasons: the longest wins
+ * (`HOLD_CODE_ORDER`). A document that needs more than a whole limit is never `DAILY_LIMIT`.
+ */
+exports.HOLD_CODES = { DAILY_LIMIT: 'daily-limit', BUSY: 'busy', PAUSED: 'paused' };
+/** The hold codes from the longest wait to the shortest: a document waiting for several reasons gives the first */
+exports.HOLD_CODE_ORDER = [exports.HOLD_CODES.PAUSED, exports.HOLD_CODES.DAILY_LIMIT, exports.HOLD_CODES.BUSY];
+/**
+ * The hold code of a `task-status` alert, read tolerantly (4.60.0): null unless its status is `on-hold` and it carries a
+ * code; a code this version does not know is returned as it is (her app shows its generic on-hold text for it).
+ */
+function holdCodeOf(alert) {
+    const h = alert?.hds;
+    if (h?.kind !== 'task-status' || h.status !== 'on-hold' || typeof h.holdCode !== 'string')
+        return null;
+    return h.holdCode;
+}
 /** `proposed-value.status` values her app may offer to confirm; any other (or unknown, R8) is shown, not confirmable. */
 exports.CONFIRMABLE_STATUSES = ['clear', 'check'];
 /**
@@ -28081,7 +28130,8 @@ exports.CONVERSATION_ALERT_HDS_SCHEMA = {
             status: { type: 'string', enum: [...exports.TASK_STATUSES] },
             attempt: { type: 'integer', minimum: 1 },
             counts: { type: 'object', additionalProperties: false, properties: { proposed: COUNT, questions: COUNT, keptAside: COUNT, dropped: COUNT, notRead: COUNT } },
-            errorCode: CODE
+            errorCode: CODE,
+            holdCode: CODE
         }),
         alertBranch('notice', ['code'], { code: CODE, about: ID }),
         alertBranch('question', ['eventId', 'about'], { eventId: ID, about: ID }),
@@ -28095,6 +28145,8 @@ function checkConversationAlertHds(hds) {
     const h = hds;
     if (h?.kind === 'task-status' && h.status === 'error' && h.errorCode == null)
         issues.push('hds: errorCode is required with status error');
+    if (h?.kind === 'task-status' && h.holdCode != null && h.status !== 'on-hold')
+        issues.push('hds: holdCode only with status on-hold');
     return issues;
 }
 /**
@@ -30880,6 +30932,9 @@ exports.changedFieldsOf = changedFieldsOf;
 exports.curationUpdateOf = curationUpdateOf;
 exports.curateValue = curateValue;
 exports.plainEditClientData = plainEditClientData;
+exports.curationHistoryOf = curationHistoryOf;
+exports.restoreUpdateOf = restoreUpdateOf;
+exports.restoreValue = restoreValue;
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
 exports.CURATION_KEY = 'hdsCuration';
@@ -31048,6 +31103,44 @@ function plainEditClientData(event, update) {
     if (event.clientData?.[exports.CURATION_KEY] == null)
         return {};
     return VALUE_FIELDS.some(f => Object.hasOwn(update, f) && !same(event[f], update[f])) ? { [exports.CURATION_KEY]: null } : {};
+}
+/**
+ * A curated value with its history (one `events.getOne` with `includeHistory`), and her value before any curation
+ * (`originalVersionOf`): null when the event is not curated, or the platform kept no version to walk back to.
+ */
+async function curationHistoryOf(connection, eventId) {
+    const read = await connection.apiOne('events.getOne', { id: eventId, includeHistory: true });
+    const history = read?.history ?? [];
+    return { event: read.event, history, original: originalVersionOf(read.event, history) };
+}
+/**
+ * The `events.update` of her "Restore my value" (PROVENANCE.md § Restore my value): the value fields and the clientData
+ * keys a curation may change, back as in `original`, and `hdsCuration: null`. Only what differs is written; the other
+ * clientData keys are left as they are (an index written meanwhile stays).
+ */
+function restoreUpdateOf(event, original) {
+    const update = {};
+    for (const f of VALUE_FIELDS)
+        if (!same(event[f], original[f]))
+            update[f] = original[f] ?? null;
+    update.clientData = { [exports.CURATION_KEY]: null };
+    for (const k of exports.CURATION_CLIENT_DATA_KEYS)
+        if (!same(event.clientData?.[k], original.clientData?.[k]))
+            update.clientData[k] = original.clientData?.[k] ?? null;
+    return update;
+}
+/**
+ * Her "Restore my value": reads the history, writes her value before any curation back with `hdsCuration: null`; the
+ * curated versions stay in the history. Refuses (`not-curated`) an event with no `hdsCuration`, and (`no-original`) one
+ * whose history no longer holds her version. Her app does it with her own token, never a delegate's.
+ */
+async function restoreValue(connection, eventId) {
+    const { event, original } = await curationHistoryOf(connection, eventId);
+    if (curationOf(event) == null)
+        throw new errors_ts_1.HDSLibError('restoreValue: the value is not curated', { reason: 'not-curated' });
+    if (original == null)
+        throw new errors_ts_1.HDSLibError('restoreValue: her version is not in the history', { reason: 'no-original' });
+    return await connection.apiOne('events.update', { id: eventId, update: restoreUpdateOf(event, original) }, 'event');
 }
 
 
@@ -35782,6 +35875,8 @@ exports.SETTING_TYPES = {
 const DYNAMIC_PREFIXES = {
     'preferred-display-': { eventType: 'settings/preferred-display', contentKey: 'itemKey', contentValue: 'value' },
     'preferred-input-': { eventType: 'settings/preferred-input', contentKey: 'itemKey', contentValue: 'value' },
+    // the instrument an item is measured with by default: an instrument id (data-model 4.62.0, PROVENANCE.md)
+    'preferred-instrument-': { eventType: 'settings/preferred-instrument', contentKey: 'itemKey', contentValue: 'value' },
 };
 const DEFAULTS = {
     preferredLocales: ['en'],
@@ -50585,6 +50680,22 @@ describe('[HDSD] HDSSettings dynamic settings', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(createCall.params.content.value, 'billings');
   });
 
+  it('[HDSD6b] preferred-instrument-: written as settings/preferred-instrument, read back on load (data-model 4.62.0)', async () => {
+    const conn = createMockConnection({
+      'events.get': () => ({
+        events: [{ id: 'ev-bt', type: 'settings/preferred-instrument', content: { itemKey: 'body-weight', value: 'i-scale-1' } }]
+      })
+    });
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.hookToConnection(conn, 'test-stream');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.get('preferred-instrument-body-weight'), 'i-scale-1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.getDynamic('preferred-instrument-'), { 'body-weight': 'i-scale-1' });
+
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.setDynamic('preferred-instrument-body-temperature-basal', 'i-lz4k1q-8f3a');
+    const createCall = conn.apiCalls.find(c => c.method === 'events.create' && c.params.type === 'settings/preferred-instrument');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(createCall, 'Should have called events.create');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(createCall.params.content, { itemKey: 'body-temperature-basal', value: 'i-lz4k1q-8f3a' });
+  });
+
   it('[HDSD7] setDynamic updates existing event', async () => {
     const conn = createMockConnection({
       'events.get': () => ({
@@ -50691,7 +50802,7 @@ describe('[HDSD] HDSSettings dynamic settings', function () {
     const conn = createMockConnection();
     await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.hookToConnection(conn, 'test-stream');
     const before = conn.apiCalls.length;
-    for (const prefix of ['preferred-display-', 'preferred-input-']) {
+    for (const prefix of ['preferred-display-', 'preferred-input-', 'preferred-instrument-']) {
       for (const value of ['billings', null]) {
         await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.setDynamic(prefix, value), /nothing after its prefix/);
       }
@@ -53179,6 +53290,20 @@ describe('[CNV] cmcConversation', function () {
             ? Object.fromEntries(Object.entries(o).filter(([k]) => !['description', 'title', '$id', '$schema'].includes(k)).map(([k, v]) => [k, strip(v)]))
             : o;
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(strip(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.CONVERSATION_ALERT_HDS_SCHEMA), strip(published));
+    });
+
+    it('[CNV10h] holdCode on on-hold only (4.60.0); holdCodeOf reads it tolerantly', () => {
+      const hold = { kind: 'task-status', about: DOC, status: 'on-hold', attempt: 1, holdCode: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.HOLD_CODES.DAILY_LIMIT };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds(hold), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.buildConversationAlertContent(hold).hds, hold);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ ...hold, status: 'reading' }), ['hds: holdCode only with status on-hold']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ ...hold, holdCode: 'Daily limit' }).length > 0, 'a code, never a message');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf({ hds: hold }), 'daily-limit');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf({ hds: { ...hold, holdCode: 'x-acme-queue' } }), 'x-acme-queue');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf({ hds: { ...hold, status: 'reading' } }), null, 'ignored on any other status');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf({ hds: { kind: 'task-status', about: DOC, status: 'on-hold', attempt: 1 } }), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf(null), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.HOLD_CODE_ORDER], ['paused', 'daily-limit', 'busy']);
     });
 
     it('[CNV10c] notRead is a count a contact may post (4.36.0)', () => {
@@ -59717,6 +59842,28 @@ describe('[CURA] curation of a value (data-model 4.59.0)', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.plainEditClientData(curated, { content: 1 }), { hdsCuration: null });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.plainEditClientData(curated, { content: 0.5, clientData: { hdsPrintedIn: { d: true } } }), {});
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.plainEditClientData(EVENT, { content: 1 }), {});
+  });
+
+  it('[CURA10] restoreValue writes her value back through two curations, the key off, an index kept; refuses the not curated', async () => {
+    const conn = fakeConnection();
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curateValue(conn, 'ev1', { content: 0 }, { role: 'nurse', reason: 'misread' });
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curateValue(conn, 'ev1', { content: 0.25, time: EVENT.time + 86400 }, { role: 'midwife', reason: 'date-misplaced', accessId: 'acc-other' });
+    const { original } = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationHistoryOf(conn, 'ev1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(original.content, 0.5);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreUpdateOf(conn.head, original), { content: 0.5, time: EVENT.time, clientData: { hdsCuration: null } });
+    const restored = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreValue(conn, 'ev1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(restored.content, 0.5);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(restored.time, EVENT.time);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(restored.clientData.hdsCuration, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(restored.clientData.sourceKey, EVENT.clientData.sourceKey);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'not-curated');
+  });
+
+  it('[CURA11] restoreValue refuses when the history no longer holds her version', async () => {
+    const conn = fakeConnection({ keepsHistory: false });
+    const head = conn.head;
+    head.clientData = { ...head.clientData, hdsCuration: { activity: 'correct', appliedBy: 'curator', accessId: 'a', replacesModified: 1, changed: ['content'] } };
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'no-original');
   });
 });
 
@@ -67858,7 +68005,24 @@ async function createUser (username, password, email) {
   }
 }
 
+/**
+ * The suite registers throwaway accounts on demo.datasafe.dev. Outside clones of this public repo ran it there by the
+ * hundreds (B-2026-11-28-1), so creating an account needs an opt-in: HDS_TEST_DEMO=1, or a `.hds-test-demo` file at the
+ * repo root (gitignored, created by `scripts/setup.sh`). CI sets the variable. The browser suite is run by hand.
+ */
+function assertDemoOptIn () {
+  const proc = globalThis.process;
+  if (proc?.versions?.node == null) return;
+  if (proc.env.HDS_TEST_DEMO === '1') return;
+  // mocha runs from the repo root; a `new URL(…, import.meta.url)` here would make webpack bundle the file
+  const fs = proc.getBuiltinModule('node:fs');
+  if (fs.existsSync(proc.cwd() + '/.hds-test-demo')) return;
+  throw new Error('These tests create accounts on demo.datasafe.dev, the Health Data Safe test platform. ' +
+    'To run them, set HDS_TEST_DEMO=1 or create an empty .hds-test-demo file at the repo root (scripts/setup.sh does).');
+}
+
 async function createUserOnce (username, password, email) {
+  assertDemoOptIn();
   const host = await getHost();
   password = password || passwordGenerator.rnd();
   username = username || getNewUserId('u');
@@ -68437,6 +68601,62 @@ describe('[TWIN] satisfyingEventTypes / satisfiedByEvent', () => {
 
 /***/ },
 
+/***/ "./tests/vocabularies.test.js"
+/*!************************************!*\
+  !*** ./tests/vocabularies.test.js ***!
+  \************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+
+
+
+// The vocabularies of the pack (data-model 3.46.0), and those bound by codings with named scales (lab-result, 4.50.0).
+describe('[VOCB] vocabularies: binds, codings, scales', () => {
+  let model;
+  before(async () => {
+    model = (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.getHDSModel)();
+    if (!model.isLoaded) await model.load('https://model.datasafe.dev/pack.json');
+  });
+
+  it('[VOCB1] a vocabulary bound by codings has no binds; forCoding finds it, forField does not', () => {
+    const lr = model.vocabularies.forKey('lab-result');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(lr, 'lab-result in the pack');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(lr.binds, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(lr.codings.map((c) => c.system), ['http://snomed.info/sct']);
+    const { eventType, path } = lr.codings[0];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.vocabularies.forCoding(eventType, path).key, 'lab-result');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.vocabularies.forField(eventType, path), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.vocabularies.forCoding('x/y', 'z'), null);
+  });
+
+  it('[VOCB2] keyOfCoding: a SNOMED CT Coding to its value key; null for another system, an unknown code or vocabulary', () => {
+    const v = model.vocabularies;
+    const negative = v.forKey('lab-result').values.negative.snomed;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(v.keyOfCoding('lab-result', { system: 'http://snomed.info/sct', code: negative }), 'negative');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(v.keyOfCoding('lab-result', { system: 'http://loinc.org', code: negative }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(v.keyOfCoding('lab-result', { system: 'http://snomed.info/sct', code: '0' }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(v.keyOfCoding('no-such', { system: 'http://snomed.info/sct', code: negative }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(v.keyOfCoding('lab-result', null), null);
+  });
+
+  it('[VOCB3] scale: the named scales, ranked when the pack says so', () => {
+    const crosses = model.vocabularies.scale('lab-result', 'crosses');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(crosses.ranked, true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(crosses.values.includes('plus-1'));
+    const presence = model.vocabularies.scale('lab-result', 'presence');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(presence.ranked, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.vocabularies.scale('lab-result', 'none'), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.vocabularies.scale('medication-when', 'presence'), null);
+  });
+});
+
+
+/***/ },
+
 /***/ "./ts/appTemplates/schemas/appTemplate.validator.js"
 /*!**********************************************************!*\
   !*** ./ts/appTemplates/schemas/appTemplate.validator.js ***!
@@ -68644,26 +68864,28 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
 /* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
 /* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
