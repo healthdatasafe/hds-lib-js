@@ -50,7 +50,7 @@ export type { FormatEventDateOptions, EventDateSource, ShortTextOrigin, ShortTex
 export type { LabComparator, LabFhirValue, LabResultCodedIssue } from './HDSModel/labResults.ts';
 export type { ContentEventIdField, ContentEventId, RelatedMirrorIssue } from './HDSModel/encounters.ts';
 export type { MedicationIntakeKind } from './HDSModel/medication.ts';
-export type { VocabularyDef, VocabularyValue } from './HDSModel/HDSModel-Vocabularies.ts';
+export type { VocabularyDef, VocabularyValue, VocabularyScale } from './HDSModel/HDSModel-Vocabularies.ts';
 export type { DocumentKindDef, DocumentKindCoding } from './HDSModel/HDSModel-DocumentKinds.ts';
 export type { MonitorScopeConfig, MonitorScopeCallbacks } from './MonitorScope.ts';
 export type { ReminderConfig } from './HDSModel/HDSItemDef.ts';

@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.90.0] - 2026-11-30
+
+### Added
+
+- **Vocabularies bound by codings, with scales** (data-model 4.50.0 `lab-result`; plan 128 SUB-F, D68):
+  `VocabularyDef.codings` (`eventType`, `path`, `system`) and `scales` (`VocabularyScale`: `values`, `ranked?`) are
+  typed; `vocabularies.forCoding(eventType, path)`, `keyOfCoding(key, coding)` (a SNOMED CT Coding to its value key) and
+  `scale(key, name)`. Test `[VOCB1..3]`.
+
+### Changed
+
+- `VocabularyDef.binds` is optional: a vocabulary bound by codings only has none (it was typed required).
+
 ## [2.89.0] - 2026-11-30
 
 ### Added
