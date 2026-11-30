@@ -194,6 +194,23 @@ export interface ConversationItem {
   created: number;
   modified: number;
   content: Record<string, any>;
+  /**
+   * The access that wrote the item (the event's `createdBy`), when the platform gave it: on her side, her app's own
+   * access, or her account delegate's (data-model 4.63.0: a delegate answers in a managed session). `delegateOfAccess`
+   * tells which.
+   */
+  createdBy?: string;
+}
+
+/**
+ * The account delegate an access of hers stands for (data-model 4.63.0, CONVERSATION.md § A delegate in the
+ * conversation), from her `accesses.get`: the token the platform mints for a delegation carries
+ * `clientData.delegation { kind: 'delegate-pat', delegate: { username } }`. Null for any other access.
+ */
+export function delegateOfAccess (access: { clientData?: Record<string, any> | null } | null | undefined): { username: string } | null {
+  const d = access?.clientData?.delegation;
+  if (d == null || typeof d !== 'object' || d.kind !== 'delegate-pat' || typeof d.delegate?.username !== 'string') return null;
+  return { username: d.delegate.username };
 }
 
 /** A conversation alert, one per alert event once duplicates are dropped. */
@@ -521,7 +538,8 @@ export function parseConversationItems (events: any[], streams: ConversationStre
       time: e.time ?? 0,
       created: e.created ?? e.time ?? 0,
       modified: e.modified ?? e.created ?? e.time ?? 0,
-      content: c
+      content: c,
+      ...(typeof e.createdBy === 'string' ? { createdBy: e.createdBy } : {})
     });
   }
   return out.sort((a, b) => a.created - b.created || a.time - b.time);

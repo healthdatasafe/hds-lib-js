@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.93.0] - 2026-11-30
+
+### Added
+
+- **Who wrote a conversation item** (plan 128 D69): `ConversationItem.createdBy` (the event's `createdBy`, when the
+  platform gives it) and `cmcConversation.delegateOfAccess(access)`, the account delegate an access of hers stands for
+  (`clientData.delegation.kind: 'delegate-pat'`, from her `accesses.get`), so her app can say "Your delegate … confirmed"
+  instead of "You confirmed" for a delegate's answer. `[CNV-DLG6]`.
+
 ## [2.92.1] - 2026-11-30
 
 ### Fixed
