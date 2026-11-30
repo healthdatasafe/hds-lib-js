@@ -88,8 +88,9 @@ function assertDemoOptIn () {
   const proc = globalThis.process;
   if (proc?.versions?.node == null) return;
   if (proc.env.HDS_TEST_DEMO === '1') return;
+  // mocha runs from the repo root; a `new URL(…, import.meta.url)` here would make webpack bundle the file
   const fs = proc.getBuiltinModule('node:fs');
-  if (fs.existsSync(new URL('../../.hds-test-demo', import.meta.url))) return;
+  if (fs.existsSync(proc.cwd() + '/.hds-test-demo')) return;
   throw new Error('These tests create accounts on demo.datasafe.dev, the Health Data Safe test platform. ' +
     'To run them, set HDS_TEST_DEMO=1 or create an empty .hds-test-demo file at the repo root (scripts/setup.sh does).');
 }
