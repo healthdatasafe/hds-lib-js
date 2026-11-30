@@ -174,6 +174,20 @@ describe('[CNV] cmcConversation', function () {
       assert.deepStrictEqual(strip(cv.CONVERSATION_ALERT_HDS_SCHEMA), strip(published));
     });
 
+    it('[CNV10h] holdCode on on-hold only (4.60.0); holdCodeOf reads it tolerantly', () => {
+      const hold = { kind: 'task-status', about: DOC, status: 'on-hold', attempt: 1, holdCode: cv.HOLD_CODES.DAILY_LIMIT };
+      assert.deepStrictEqual(cv.checkConversationAlertHds(hold), []);
+      assert.deepStrictEqual(cv.buildConversationAlertContent(hold).hds, hold);
+      assert.deepStrictEqual(cv.checkConversationAlertHds({ ...hold, status: 'reading' }), ['hds: holdCode only with status on-hold']);
+      assert.ok(cv.checkConversationAlertHds({ ...hold, holdCode: 'Daily limit' }).length > 0, 'a code, never a message');
+      assert.equal(cv.holdCodeOf({ hds: hold }), 'daily-limit');
+      assert.equal(cv.holdCodeOf({ hds: { ...hold, holdCode: 'x-acme-queue' } }), 'x-acme-queue');
+      assert.equal(cv.holdCodeOf({ hds: { ...hold, status: 'reading' } }), null, 'ignored on any other status');
+      assert.equal(cv.holdCodeOf({ hds: { kind: 'task-status', about: DOC, status: 'on-hold', attempt: 1 } }), null);
+      assert.equal(cv.holdCodeOf(null), null);
+      assert.deepStrictEqual([...cv.HOLD_CODE_ORDER], ['paused', 'daily-limit', 'busy']);
+    });
+
     it('[CNV10c] notRead is a count a contact may post (4.36.0)', () => {
       const hds = { kind: 'task-status', about: DOC, status: 'awaiting-answers', attempt: 1, counts: { proposed: 140, questions: 6, notRead: 11 } };
       assert.deepStrictEqual(cv.buildConversationAlertContent(hds).hds, hds);
