@@ -119,6 +119,9 @@ let _dynamicCache: Record<string, any> = {};
 /** @internal */
 let _hooked = false;
 
+/** How many settings events `load()` asks for at a time */
+const SETTINGS_PAGE = 200;
+
 async function load (): Promise<void> {
   if (!_connection || !_streamId) return;
 
@@ -133,11 +136,18 @@ async function load (): Promise<void> {
   const dynamicEventTypes = Object.values(DYNAMIC_PREFIXES).map(c => c.eventType);
   const allTypes = [...typedEventTypes, ...dynamicEventTypes];
 
-  const settingsEvents: any[] = await _connection.apiOne(
-    'events.get',
-    { streams: [_streamId], types: allTypes, limit: 200 },
-    'events'
-  );
+  // every settings event, page by page, newest first: one fixed limit dropped the oldest settings once the account held
+  // more (each dynamic prefix adds one event per item)
+  const settingsEvents: any[] = [];
+  for (let skip = 0; ; skip += SETTINGS_PAGE) {
+    const page: any[] = await _connection.apiOne(
+      'events.get',
+      { streams: [_streamId], types: allTypes, limit: SETTINGS_PAGE, skip },
+      'events'
+    );
+    settingsEvents.push(...(page ?? []));
+    if (!page || page.length < SETTINGS_PAGE) break;
+  }
 
   for (const event of settingsEvents) {
     // Try typed settings first

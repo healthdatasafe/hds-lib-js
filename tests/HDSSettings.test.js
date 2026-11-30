@@ -309,6 +309,19 @@ describe('[HDSD] HDSSettings dynamic settings', function () {
     assert.strictEqual(createCall.params.content.value, 'billings');
   });
 
+  it('[HDSD6c] load reads every settings event, page by page (more than one page of 200)', async () => {
+    const all = Array.from({ length: 450 }, (_, i) => ({ id: 'ev-' + i, type: 'settings/preferred-input', content: { itemKey: 'item-' + i, value: 'v' + i } }));
+    const conn = createMockConnection({
+      'events.get': ({ limit, skip = 0 }) => ({ events: all.slice(skip, skip + limit) })
+    });
+    await HDSSettings.hookToConnection(conn, 'test-stream');
+    const gets = conn.apiCalls.filter(c => c.method === 'events.get');
+    assert.deepStrictEqual(gets.map(c => c.params.skip), [0, 200, 400]);
+    assert.strictEqual(HDSSettings.get('preferred-input-item-0'), 'v0');
+    assert.strictEqual(HDSSettings.get('preferred-input-item-449'), 'v449');
+    assert.strictEqual(Object.keys(HDSSettings.getDynamic('preferred-input-')).length, 450);
+  });
+
   it('[HDSD6b] preferred-instrument-: written as settings/preferred-instrument, read back on load (data-model 4.62.0)', async () => {
     const conn = createMockConnection({
       'events.get': () => ({

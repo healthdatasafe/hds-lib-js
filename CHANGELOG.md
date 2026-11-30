@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.92.1] - 2026-11-30
+
+### Fixed
+
+- **`HDSSettings` loads every settings event**, page by page (200 at a time, `skip`), instead of the first 200 only: past
+  that, the oldest settings were silently not loaded, and each dynamic prefix adds one event per item (found by the
+  Fable review of B-2026-11-21-12). `[HDSD6c]`.
+
 ## [2.92.0] - 2026-11-30
 
 ### Added: a delegate confirms in the Reader's conversation (data-model 4.63.0; plan 128, D69)
