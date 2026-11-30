@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.88.0] - 2026-11-30
+
+### Added
+
+- **Why a document is on hold** (data-model 4.60.0 `task-status.holdCode`, B-2026-11-30-12, plan 128 SUB-F):
+  `cmcConversation.HOLD_CODES` (`daily-limit`, `busy`, `paused`), `HOLD_CODE_ORDER` (the longest wait first),
+  `holdCodeOf(alert)` (null unless `on-hold` with a code; an unknown code returned as it is). The alert schema copy
+  carries `holdCode`; `checkConversationAlertHds` refuses it on any other status. Test `[CNV10h]`.
+
 ## [2.87.1] - 2026-11-29
 
 ### Fixed

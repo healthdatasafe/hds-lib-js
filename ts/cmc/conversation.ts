@@ -127,6 +127,25 @@ export const NOTICE_CODES = {
   PAGES_NOT_READ: 'pages-not-read'
 } as const;
 export const ERROR_CODES = { NO_ATTACHMENT: 'no-attachment', WRITE_FAILED: 'write-failed', READING_FAILED: 'reading-failed' } as const;
+/**
+ * Why a document is on hold (data-model 4.60.0, `task-status.holdCode`, with `on-hold` only). `DAILY_LIMIT`: a reading
+ * limit (hers or everyone's) that resets at least once per 24 h, no day or hour promised; `BUSY`: the reading service is
+ * busy or briefly unavailable; `PAUSED`: reading paused, no time promised. Several reasons: the longest wins
+ * (`HOLD_CODE_ORDER`). A document that needs more than a whole limit is never `DAILY_LIMIT`.
+ */
+export const HOLD_CODES = { DAILY_LIMIT: 'daily-limit', BUSY: 'busy', PAUSED: 'paused' } as const;
+/** The hold codes from the longest wait to the shortest: a document waiting for several reasons gives the first */
+export const HOLD_CODE_ORDER: readonly string[] = [HOLD_CODES.PAUSED, HOLD_CODES.DAILY_LIMIT, HOLD_CODES.BUSY];
+
+/**
+ * The hold code of a `task-status` alert, read tolerantly (4.60.0): null unless its status is `on-hold` and it carries a
+ * code; a code this version does not know is returned as it is (her app shows its generic on-hold text for it).
+ */
+export function holdCodeOf (alert: { hds?: Record<string, any> } | null | undefined): string | null {
+  const h = alert?.hds;
+  if (h?.kind !== 'task-status' || h.status !== 'on-hold' || typeof h.holdCode !== 'string') return null;
+  return h.holdCode;
+}
 
 /** `proposed-value.status` values her app may offer to confirm; any other (or unknown, R8) is shown, not confirmable. */
 export const CONFIRMABLE_STATUSES: readonly string[] = ['clear', 'check'];
@@ -207,7 +226,8 @@ export const CONVERSATION_ALERT_HDS_SCHEMA = {
       status: { type: 'string', enum: [...TASK_STATUSES] },
       attempt: { type: 'integer', minimum: 1 },
       counts: { type: 'object', additionalProperties: false, properties: { proposed: COUNT, questions: COUNT, keptAside: COUNT, dropped: COUNT, notRead: COUNT } },
-      errorCode: CODE
+      errorCode: CODE,
+      holdCode: CODE
     }),
     alertBranch('notice', ['code'], { code: CODE, about: ID }),
     alertBranch('question', ['eventId', 'about'], { eventId: ID, about: ID }),
@@ -221,6 +241,7 @@ export function checkConversationAlertHds (hds: unknown): string[] {
   const issues = schemaIssues(CONVERSATION_ALERT_HDS_SCHEMA, hds, 'hds');
   const h = hds as Record<string, any> | null;
   if (h?.kind === 'task-status' && h.status === 'error' && h.errorCode == null) issues.push('hds: errorCode is required with status error');
+  if (h?.kind === 'task-status' && h.holdCode != null && h.status !== 'on-hold') issues.push('hds: holdCode only with status on-hold');
   return issues;
 }
 
