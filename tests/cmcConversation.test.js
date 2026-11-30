@@ -898,6 +898,20 @@ describe('[CNV] cmcConversation', function () {
       assert.equal(again.scopeUpdate, null);
     });
 
+    it('[CNV-DLG6] an item keeps who wrote it; delegateOfAccess tells a delegate\'s access from any other', () => {
+      const S = { received: 'r', sent: 's' };
+      const [withBy, without] = cv.parseConversationItems([
+        { id: 'a1', type: cv.ET_CONVERSATION, streamIds: ['s'], time: 1, createdBy: 'acc-dlg', content: { kind: 'answer', about: DOC, inReplyTo: 'q', action: 'confirm' } },
+        { id: 'a2', type: cv.ET_CONVERSATION, streamIds: ['s'], time: 2, content: { kind: 'answer', about: DOC, inReplyTo: 'q', action: 'confirm' } }
+      ], S);
+      assert.equal(withBy.createdBy, 'acc-dlg');
+      assert.ok(!('createdBy' in without));
+      assert.deepEqual(cv.delegateOfAccess({ clientData: { delegation: { kind: 'delegate-pat', relId: 'x', delegate: { hostSlug: 'h', username: 'dlg' } } } }), { username: 'dlg' });
+      for (const a of [null, {}, { clientData: null }, { clientData: { delegation: { kind: 'other', delegate: { username: 'dlg' } } } }, { clientData: { delegation: { kind: 'delegate-pat' } } }]) {
+        assert.equal(cv.delegateOfAccess(a), null);
+      }
+    });
+
     it('[CNV-DLG5] a grant the platform refuses to a delegated token is owner-grant-required', async () => {
       const person = account();
       const apiOne = person.apiOne;
