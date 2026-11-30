@@ -816,6 +816,103 @@ describe('[CNV] cmcConversation', function () {
     });
   });
 
+  describe('[CNV-DLG] a delegate in the conversation (data-model 4.63.0)', () => {
+    const asDelegate = (conn) => { conn.accessInfo = async () => ({ type: 'personal', id: 'acc-dlg', delegation: { isDelegatedAccess: true, controlledUsername: 'her', delegate: { username: 'dlg' } } }); return conn; };
+    const ready = async () => {
+      const s = await setup();
+      await cv.writeProposedValues(s.person, s.streams, DOC, [pv('c1'), pv('c2'), pv('c3')]);
+      const qId = await cv.writeQuestion(s.person, s.streams, identityQuestion);
+      return { ...s, qId };
+    };
+
+    it('[CNV-DLG1] a delegate confirms only with a declared role: delegate and hdsCuration confirm on each value, corrected kept', async () => {
+      const { person, rel: r, qId } = await ready();
+      asDelegate(person);
+      await cv.answerQuestion(person, r, { questionId: qId, action: 'confirm', shownAt: person.clock });
+      const before = person.events.size;
+      await assert.rejects(cv.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES }),
+        (e) => e.innerObject?.reason === 'managed-session');
+      await assert.rejects(cv.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES, actingAs: { role: 'researcher' } }),
+        (e) => e.innerObject?.reason === 'invalid-role');
+      assert.equal(person.events.size, before, 'nothing written');
+      const res = await cv.acceptProposedValues(person, r, {
+        about: DOC,
+        decisions: [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 49 } }],
+        shownAt: person.clock,
+        engines: ENGINES,
+        actingAs: { role: 'health-educator' }
+      });
+      const values = res.answers.flatMap(a => a.written).map(w => person.events.get(w.eventId));
+      assert.equal(values.length, 2);
+      for (const v of values) {
+        assert.equal(v.clientData.hdsExtraction.confirmedBy, 'delegate');
+        const c = v.clientData.hdsCuration;
+        assert.deepEqual({ ...c, recorded: 0 }, { activity: 'confirm', role: 'health-educator', appliedBy: 'curator', accessId: 'acc-dlg', recorded: 0, changed: [] });
+        assert.equal(typeof c.recorded, 'number');
+      }
+      assert.equal(values.find(v => v.content === 49).clientData.hdsExtraction.corrected, true);
+    });
+
+    it('[CNV-DLG2] her own access: actingAs is refused (not-delegated), and without it she is person with no curation', async () => {
+      const { person, rel: r, qId } = await ready();
+      await cv.answerQuestion(person, r, { questionId: qId, action: 'confirm', shownAt: person.clock });
+      await assert.rejects(cv.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES, actingAs: { role: 'other' } }),
+        (e) => e.innerObject?.reason === 'not-delegated');
+      const res = await cv.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES });
+      const v = person.events.get(res.answers[0].written[0].eventId);
+      assert.equal(v.clientData.hdsExtraction.confirmedBy, 'person');
+      assert.equal(v.clientData.hdsCuration, undefined);
+    });
+
+    it('[CNV-DLG3] a delegate\'s not-mine: allowed before a value is written, refused after (nothing deleted, nothing answered)', async () => {
+      const { person, rel: r, qId } = await ready();
+      await cv.answerQuestion(person, r, { questionId: qId, action: 'confirm', shownAt: person.clock });
+      const res = await cv.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES });
+      const valueId = res.answers[0].written[0].eventId;
+      asDelegate(person);
+      const answers = [...person.events.values()].filter(e => e.type === 'message/hds-conversation-v1').length;
+      await assert.rejects(cv.answerQuestion(person, r, { questionId: qId, action: 'not-mine', shownAt: person.clock }), (e) => e.innerObject?.reason === 'delegate-not-mine');
+      assert.ok(person.events.has(valueId));
+      assert.equal([...person.events.values()].filter(e => e.type === 'message/hds-conversation-v1').length, answers);
+
+      const fresh = await ready();
+      asDelegate(fresh.person);
+      const no = await cv.answerQuestion(fresh.person, fresh.rel, { questionId: fresh.qId, action: 'not-mine', shownAt: fresh.person.clock });
+      assert.deepStrictEqual(no.deletedValueIds, []);
+    });
+
+    it('[CNV-DLG4] prepareForDelegates: hers only, grants the children and a shared child in one update; then delegatesReady', async () => {
+      const person = account();
+      const r = rel();
+      assert.equal(cv.delegatesReady(r), false);
+      asDelegate(person);
+      await assert.rejects(cv.prepareForDelegates(person, r), (e) => e.innerObject?.reason === 'owner-grant-required');
+      person.accessInfo = async () => ({ type: 'personal', id: 'acc-her' });
+      const out = await cv.prepareForDelegates(person, r);
+      assert.ok(out.scopeUpdate?.applied);
+      assert.equal(person.calls.filter(c => c.method === 'events.create' && c.params.type === 'consent/scope-update-cmc').length, 1);
+      const after = { ...r, grantedPermissions: person.grant.concat(CHANNEL) };
+      assert.equal(cv.delegatesReady(after), true);
+      assert.ok(person.grant.some(p => p.streamId === out.shareStreamId && p.level === 'read'));
+      const again = await cv.prepareForDelegates(person, after);
+      assert.equal(again.scopeUpdate, null);
+    });
+
+    it('[CNV-DLG5] a grant the platform refuses to a delegated token is owner-grant-required', async () => {
+      const person = account();
+      const apiOne = person.apiOne;
+      person.apiOne = async (method, params, key) => {
+        if (method === 'events.create' && params.type === 'consent/scope-update-cmc') {
+          const e = new Error('Error for api method: "events.create" >> invalid-operation: Writing "consent/scope-update-cmc" with a token obtained through account delegation is not allowed');
+          e.innerObject = { id: 'invalid-operation' };
+          throw e;
+        }
+        return apiOne(method, params, key);
+      };
+      await assert.rejects(cv.ensureConversationStreams(person, rel()), (e) => e.innerObject?.reason === 'owner-grant-required');
+    });
+  });
+
   describe('[CNV-K] after R10 deleted items', () => {
     it('[CNV46] a written candidate is never proposed again once its proposed value is gone; a not-mine holds once its question is gone', async () => {
       const { person, rel: r, streams } = await setup();

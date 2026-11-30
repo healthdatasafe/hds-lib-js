@@ -1,5 +1,33 @@
 # Changelog
 
+## [2.92.0] - 2026-11-30
+
+### Added: a delegate confirms in the Reader's conversation (data-model 4.63.0; plan 128, D69)
+
+- **`acceptProposedValues(..., { actingAs: { role } })`.** On a delegated access (`access-info.delegation`) each value
+  is written `hdsExtraction.confirmedBy: 'delegate'` with `hdsCuration` `{ activity: 'confirm', role, appliedBy:
+  'curator', accessId: <the delegate's access>, recorded, changed: [] }`; a correction keeps `corrected: true`. The
+  guard is in the lib: a delegated access with no `actingAs` throws `managed-session` and writes nothing; `actingAs`
+  on her own access throws `not-delegated`; an unknown role `invalid-role`. `valueEventOf` takes `actingAs`
+  (`{ role, accessId }`) and `now`.
+- **`answerQuestion` `not-mine` by a delegate** once a value of the document is written throws `delegate-not-mine`
+  and writes nothing (a third party never removes her values). `writtenValueIdsOf(conv)`.
+- **Her one-time grant:** `prepareForDelegates(connection, rel)` creates and grants, in one scope update, the
+  conversation children and the `shared` child (refused with `owner-grant-required` on a delegated access);
+  `delegatesReady(rel)` says whether a delegate can work with that contact. `delegatedAccessOf(connection)`.
+- **A grant written with a delegated token** (`consent/scope-update-cmc`, refused by the platform) throws
+  `owner-grant-required` instead of the platform's error, from every scope change (`shareDocument`,
+  `ensureConversationStreams`, …).
+- **curation:** `CURATION_ACTIVITIES` gains `confirm`; `confirmCurationOf(role, accessId, now?)`; `curationOf` keeps no
+  `reason` on a confirm (`Curation.reason` is optional); the badge `confirmed`; `isCurationTrusted` trusts a confirm
+  when the event's `createdBy` is its `accessId`; `originalVersionOf` stops at a confirm version (none for the confirm
+  itself); `keepValue(connection, eventId)`, her "It is right" (`hdsCuration: null` only).
+- Tests `[CNV-DLG1..5]`, `[CURA-C1..4]`.
+
+### Changed
+
+- `Curation.reason` is optional (absent on a `confirm`); `CurationBadge` gains `confirmed`.
+
 ## [2.91.0] - 2026-11-30
 
 ### Added

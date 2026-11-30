@@ -140,3 +140,45 @@ describe('[CURA] curation of a value (data-model 4.59.0)', () => {
     await assert.rejects(curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'no-original');
   });
 });
+
+describe('[CURA-C] a delegate\'s confirm (data-model 4.63.0)', () => {
+  const CONFIRM = { activity: 'confirm', role: 'other', appliedBy: 'curator', accessId: 'acc-dlg', recorded: 1773400000, changed: [] };
+
+  it('[CURA-C1] confirmCurationOf: the role, the access, an empty changed, no reason; refuses an unknown role or no access', () => {
+    assert.deepEqual(curation.confirmCurationOf('other', 'acc-dlg', 1773400000), CONFIRM);
+    const reasonOf = (fn) => { try { fn(); } catch (e) { return e.innerObject?.reason; } return null; };
+    assert.equal(reasonOf(() => curation.confirmCurationOf('researcher', 'a')), 'invalid-role');
+    assert.equal(reasonOf(() => curation.confirmCurationOf('nurse', '')), 'no-access-id');
+    assert.deepEqual(curation.CURATION_ACTIVITIES, ['correct', 'confirm']);
+  });
+
+  it('[CURA-C2] curationOf keeps no reason on a confirm; the badge is confirmed; trusted only when createdBy is the access', () => {
+    const c = curation.curationOf({ clientData: { hdsCuration: CONFIRM } });
+    assert.deepEqual(c, CONFIRM);
+    assert.equal(curation.curationBadgeOf(c), 'confirmed');
+    assert.ok(curation.isCurationTrusted({ createdBy: 'acc-dlg', modifiedBy: 'her', clientData: { hdsCuration: CONFIRM } }));
+    assert.ok(!curation.isCurationTrusted({ createdBy: 'her', modifiedBy: 'acc-dlg', clientData: { hdsCuration: CONFIRM } }));
+  });
+
+  it('[CURA-C3] originalVersionOf: none for a confirm; a correction over a confirm walks back to the confirmed version', async () => {
+    const conn = fakeConnection({ accessId: 'acc-pro' });
+    conn.head.clientData = { ...conn.head.clientData, hdsCuration: CONFIRM };
+    assert.equal(curation.originalVersionOf(conn.head, []), null);
+    await assert.rejects(curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'no-original');
+    await curation.curateValue(conn, 'ev1', { content: 0 }, { role: 'nurse', reason: 'misread' });
+    const { original } = await curation.curationHistoryOf(conn, 'ev1');
+    assert.equal(original.content, 0.5);
+    assert.equal(original.clientData.hdsCuration.activity, 'confirm');
+  });
+
+  it('[CURA-C4] keepValue (her "It is right") writes only hdsCuration: null; refuses the not curated', async () => {
+    const conn = fakeConnection();
+    conn.head.clientData = { ...conn.head.clientData, hdsCuration: CONFIRM };
+    const kept = await curation.keepValue(conn, 'ev1');
+    assert.equal(kept.content, 0.5);
+    assert.equal(kept.clientData.hdsCuration, undefined);
+    assert.equal(kept.clientData.sourceKey, EVENT.clientData.sourceKey);
+    assert.deepEqual(conn.calls.at(-1).params.update, { clientData: { hdsCuration: null } });
+    await assert.rejects(curation.keepValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'not-curated');
+  });
+});
