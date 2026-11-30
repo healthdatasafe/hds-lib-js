@@ -194,3 +194,38 @@ export function plainEditClientData (event: { clientData?: Record<string, any> }
   if (event.clientData?.[CURATION_KEY] == null) return {};
   return VALUE_FIELDS.some(f => Object.hasOwn(update, f) && !same(event[f], update[f])) ? { [CURATION_KEY]: null } : {};
 }
+
+/**
+ * A curated value with its history (one `events.getOne` with `includeHistory`), and her value before any curation
+ * (`originalVersionOf`): null when the event is not curated, or the platform kept no version to walk back to.
+ */
+export async function curationHistoryOf (connection: pryv.Connection, eventId: string): Promise<{ event: Record<string, any>; history: Array<Record<string, any>>; original: Record<string, any> | null }> {
+  const read = await connection.apiOne('events.getOne', { id: eventId, includeHistory: true } as any) as { event: Record<string, any>; history?: Array<Record<string, any>> };
+  const history = read?.history ?? [];
+  return { event: read.event, history, original: originalVersionOf(read.event, history) };
+}
+
+/**
+ * The `events.update` of her "Restore my value" (PROVENANCE.md § Restore my value): the value fields and the clientData
+ * keys a curation may change, back as in `original`, and `hdsCuration: null`. Only what differs is written; the other
+ * clientData keys are left as they are (an index written meanwhile stays).
+ */
+export function restoreUpdateOf (event: Record<string, any>, original: Record<string, any>): Record<string, any> {
+  const update: Record<string, any> = {};
+  for (const f of VALUE_FIELDS) if (!same(event[f], original[f])) update[f] = original[f] ?? null;
+  update.clientData = { [CURATION_KEY]: null };
+  for (const k of CURATION_CLIENT_DATA_KEYS) if (!same(event.clientData?.[k], original.clientData?.[k])) update.clientData[k] = original.clientData?.[k] ?? null;
+  return update;
+}
+
+/**
+ * Her "Restore my value": reads the history, writes her value before any curation back with `hdsCuration: null`; the
+ * curated versions stay in the history. Refuses (`not-curated`) an event with no `hdsCuration`, and (`no-original`) one
+ * whose history no longer holds her version. Her app does it with her own token, never a delegate's.
+ */
+export async function restoreValue (connection: pryv.Connection, eventId: string): Promise<Record<string, any>> {
+  const { event, original } = await curationHistoryOf(connection, eventId);
+  if (curationOf(event) == null) throw new HDSLibError('restoreValue: the value is not curated', { reason: 'not-curated' });
+  if (original == null) throw new HDSLibError('restoreValue: her version is not in the history', { reason: 'no-original' });
+  return await connection.apiOne('events.update', { id: eventId, update: restoreUpdateOf(event, original) } as any, 'event') as Record<string, any>;
+}

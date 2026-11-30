@@ -117,4 +117,26 @@ describe('[CURA] curation of a value (data-model 4.59.0)', () => {
     assert.deepEqual(curation.plainEditClientData(curated, { content: 0.5, clientData: { hdsPrintedIn: { d: true } } }), {});
     assert.deepEqual(curation.plainEditClientData(EVENT, { content: 1 }), {});
   });
+
+  it('[CURA10] restoreValue writes her value back through two curations, the key off, an index kept; refuses the not curated', async () => {
+    const conn = fakeConnection();
+    await curation.curateValue(conn, 'ev1', { content: 0 }, { role: 'nurse', reason: 'misread' });
+    await curation.curateValue(conn, 'ev1', { content: 0.25, time: EVENT.time + 86400 }, { role: 'midwife', reason: 'date-misplaced', accessId: 'acc-other' });
+    const { original } = await curation.curationHistoryOf(conn, 'ev1');
+    assert.equal(original.content, 0.5);
+    assert.deepEqual(curation.restoreUpdateOf(conn.head, original), { content: 0.5, time: EVENT.time, clientData: { hdsCuration: null } });
+    const restored = await curation.restoreValue(conn, 'ev1');
+    assert.equal(restored.content, 0.5);
+    assert.equal(restored.time, EVENT.time);
+    assert.equal(restored.clientData.hdsCuration, undefined);
+    assert.equal(restored.clientData.sourceKey, EVENT.clientData.sourceKey);
+    await assert.rejects(curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'not-curated');
+  });
+
+  it('[CURA11] restoreValue refuses when the history no longer holds her version', async () => {
+    const conn = fakeConnection({ keepsHistory: false });
+    const head = conn.head;
+    head.clientData = { ...head.clientData, hdsCuration: { activity: 'correct', appliedBy: 'curator', accessId: 'a', replacesModified: 1, changed: ['content'] } };
+    await assert.rejects(curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'no-original');
+  });
 });
