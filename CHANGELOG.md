@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.91.0] - 2026-11-30
+
+### Added
+
+- **`HDSSettings` dynamic prefix `preferred-instrument-<itemKey>`** (data-model 4.62.0, `settings/preferred-instrument`):
+  the instrument an item is measured with by default, its value an instrument id (`clientData.hdsInstrument.id`,
+  PROVENANCE.md). Read on load, written and cleared with `setDynamic`, listed with `getDynamic('preferred-instrument-')`.
+  `setDynamic` does not check the value: a writer passes only an id (B-2026-11-21-12). `[HDSD6b]`.
+
 ## [2.90.0] - 2026-11-30
 
 ### Added
