@@ -36098,6 +36098,8 @@ let _dynamicValues = {};
 let _dynamicCache = {};
 /** @internal */
 let _hooked = false;
+/** How many settings events `load()` asks for at a time */
+const SETTINGS_PAGE = 200;
 async function load() {
     if (!_connection || !_streamId)
         return;
@@ -36110,7 +36112,15 @@ async function load() {
     const typedEventTypes = Object.values(exports.SETTING_TYPES);
     const dynamicEventTypes = Object.values(DYNAMIC_PREFIXES).map(c => c.eventType);
     const allTypes = [...typedEventTypes, ...dynamicEventTypes];
-    const settingsEvents = await _connection.apiOne('events.get', { streams: [_streamId], types: allTypes, limit: 200 }, 'events');
+    // every settings event, page by page, newest first: one fixed limit dropped the oldest settings once the account held
+    // more (each dynamic prefix adds one event per item)
+    const settingsEvents = [];
+    for (let skip = 0;; skip += SETTINGS_PAGE) {
+        const page = await _connection.apiOne('events.get', { streams: [_streamId], types: allTypes, limit: SETTINGS_PAGE, skip }, 'events');
+        settingsEvents.push(...(page ?? []));
+        if (!page || page.length < SETTINGS_PAGE)
+            break;
+    }
     for (const event of settingsEvents) {
         // Try typed settings first
         const key = keyForType(event.type);
@@ -50818,6 +50828,19 @@ describe('[HDSD] HDSSettings dynamic settings', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(createCall, 'Should have called events.create');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(createCall.params.content.itemKey, 'wellbeing-mood');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(createCall.params.content.value, 'billings');
+  });
+
+  it('[HDSD6c] load reads every settings event, page by page (more than one page of 200)', async () => {
+    const all = Array.from({ length: 450 }, (_, i) => ({ id: 'ev-' + i, type: 'settings/preferred-input', content: { itemKey: 'item-' + i, value: 'v' + i } }));
+    const conn = createMockConnection({
+      'events.get': ({ limit, skip = 0 }) => ({ events: all.slice(skip, skip + limit) })
+    });
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.hookToConnection(conn, 'test-stream');
+    const gets = conn.apiCalls.filter(c => c.method === 'events.get');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(gets.map(c => c.params.skip), [0, 200, 400]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.get('preferred-input-item-0'), 'v0');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.get('preferred-input-item-449'), 'v449');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(Object.keys(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings.getDynamic('preferred-input-')).length, 450);
   });
 
   it('[HDSD6b] preferred-instrument-: written as settings/preferred-instrument, read back on load (data-model 4.62.0)', async () => {
