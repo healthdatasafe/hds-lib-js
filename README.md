@@ -82,6 +82,10 @@ npm run test:coverage  # Coverage report
 
 `tsc` is only used by the `prepare` script for npm/git-dep consumers.
 
+Many tests create throwaway accounts on `demo.datasafe.dev`, the Health Data Safe test platform. They run only with an
+opt-in: `HDS_TEST_DEMO=1 npm test`, or an empty `.hds-test-demo` file at the repo root (`scripts/setup.sh` creates it).
+Without it those tests fail with a message saying so; please do not point them at demo from automated pipelines.
+
 Browser test suite: build then run `npx backloop.dev ./dist` and open `https://l.backloop.dev:4443/tests.html`
 
 ## License

@@ -4,3 +4,4 @@ coverage
 dist
 .gcd
 .DS_Store
+.hds-test-demo
