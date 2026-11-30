@@ -27972,6 +27972,9 @@ exports.documentEditOf = documentEditOf;
 exports.listDocumentValues = listDocumentValues;
 exports.sourceKeyOf = sourceKeyOf;
 exports.valueEventOf = valueEventOf;
+exports.delegatedAccessOf = delegatedAccessOf;
+exports.delegatesReady = delegatesReady;
+exports.prepareForDelegates = prepareForDelegates;
 exports.sourceGridOf = sourceGridOf;
 exports.isDatedGrid = isDatedGrid;
 exports.isTableByColumn = isTableByColumn;
@@ -27984,6 +27987,7 @@ exports.autoConfirmIdentity = autoConfirmIdentity;
 exports.onComparedDay = onComparedDay;
 exports.holdsProposedValue = holdsProposedValue;
 exports.autoMarkDuplicates = autoMarkDuplicates;
+exports.writtenValueIdsOf = writtenValueIdsOf;
 exports.indexDocumentValues = indexDocumentValues;
 exports.markPrintedIn = markPrintedIn;
 exports.acceptProposedDocument = acceptProposedDocument;
@@ -28005,6 +28009,8 @@ const cmcText_ts_1 = __webpack_require__(/*! ./cmcText.js */ "./ts/cmc/cmcText.t
 const dataExport_ts_1 = __webpack_require__(/*! ./dataExport.js */ "./ts/cmc/dataExport.ts");
 const documents_ts_1 = __webpack_require__(/*! ./documents.js */ "./ts/cmc/documents.ts");
 const scope_ts_1 = __webpack_require__(/*! ./scope.js */ "./ts/cmc/scope.ts");
+const curation_ts_1 = __webpack_require__(/*! ./curation.js */ "./ts/cmc/curation.ts");
+const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
 exports.CONVERSATION_ROOT_ID = 'conversation-items';
 exports.CONVERSATION_STREAM_PREFIX = 'conv-';
 exports.ET_CONVERSATION = 'message/hds-conversation-v1';
@@ -29353,9 +29359,77 @@ function valueEventOf(pv, opts = {}) {
         if (grid != null)
             clientData.hdsSourceGrid = grid;
     }
-    clientData.hdsExtraction = { ...c.extraction, confirmedBy: 'person', ...(opts.correction ? { corrected: true } : {}) };
+    // 4.63.0: confirmed in a managed session, `delegate` with the role it declared; `person` is hers only
+    clientData.hdsExtraction = { ...c.extraction, confirmedBy: opts.actingAs != null ? 'delegate' : 'person', ...(opts.correction ? { corrected: true } : {}) };
+    if (opts.actingAs != null)
+        clientData[curation_ts_1.CURATION_KEY] = (0, curation_ts_1.confirmCurationOf)(opts.actingAs.role, opts.actingAs.accessId, opts.now);
     event.clientData = clientData;
     return event;
+}
+/**
+ * The account delegate acting through this connection (the platform's `access-info.delegation`), or null when it is
+ * her own access (or an app's). A connection without `accessInfo` (a test double) is never delegated.
+ */
+async function delegatedAccessOf(connection) {
+    if (typeof connection?.accessInfo !== 'function')
+        return null;
+    const info = await connection.accessInfo();
+    if (info?.delegation?.isDelegatedAccess !== true)
+        return null;
+    if (typeof info.id !== 'string')
+        throw new errors_ts_1.HDSLibError('a delegated access with no id', { reason: 'no-access-id' });
+    return { accessId: info.id, delegate: info.delegation.delegate?.username ?? null };
+}
+/**
+ * Whether a delegate can work with this contact on its own (4.63.0): the contact is granted its conversation children
+ * (`received` at `contribute`, `sent` at `read`) and reads her documents (its `shared` child at `read`, or every
+ * document). Each missing grant is a `consent/scope-update-cmc` only she writes (the platform refuses it from a
+ * delegated token): `prepareForDelegates`, in her own session.
+ */
+function delegatesReady(rel) {
+    const perms = rel?.grantedPermissions ?? [];
+    const conv = conversationStreamsOf(perms);
+    const level = (id) => perms.find(p => p.streamId === id)?.level;
+    return conv.received != null && conv.sent != null && level(conv.received) === 'contribute' && level(conv.sent) === 'read' &&
+        ((0, documents_ts_1.sharesAllDocuments)(perms) || (0, documents_ts_1.shareStreamsOf)(perms).shared != null);
+}
+/**
+ * Her one-time step before a delegate works with this contact (4.63.0, "Let my delegates work with {contact}"): the
+ * conversation children and the `shared` child, created when missing, granted in one scope update, waited for. With her
+ * own token: a delegate's is refused (`owner-grant-required`). Returns null for the scope update when nothing was missing.
+ */
+async function prepareForDelegates(connection, rel, opts = {}) {
+    if (!rel?.accessId)
+        throw new errors_ts_1.HDSLibError('prepareForDelegates: the relationship\'s accessId is required');
+    if (await delegatedAccessOf(connection) != null)
+        throw new errors_ts_1.HDSLibError('prepareForDelegates: only the account owner grants this', { reason: 'owner-grant-required' });
+    const perms = rel.grantedPermissions ?? [];
+    const relationship = (0, documents_ts_1.relationshipIdOf)(rel.accessId);
+    const granted = conversationStreamsOf(perms);
+    const existing = (await listConversationStreams(connection)).filter(s => s.relationship === relationship);
+    const ids = {};
+    for (const direction of ['received', 'sent']) {
+        const fromGrant = granted[direction];
+        ids[direction] = (fromGrant != null && existing.some(s => s.id === fromGrant)) ? fromGrant : existing.find(s => s.direction === direction)?.id;
+        if (ids[direction] == null) {
+            await ensureConversationRoot(connection);
+            const id = newConversationStreamId();
+            await connection.apiOne('streams.create', { id, name: id, parentId: exports.CONVERSATION_ROOT_ID, clientData: { hdsConversationItems: { relationship, direction } } }, 'stream');
+            ids[direction] = id;
+        }
+    }
+    const streams = ids;
+    const levels = { [streams.received]: 'contribute', [streams.sent]: 'read' };
+    let shareStreamId = (0, documents_ts_1.shareStreamsOf)(perms).shared;
+    if (shareStreamId == null && !(0, documents_ts_1.sharesAllDocuments)(perms)) {
+        shareStreamId = await (0, documents_ts_1.ensureShareStream)(connection, rel, 'shared');
+        levels[shareStreamId] = 'read';
+    }
+    const missing = Object.keys(levels).filter(id => !perms.some(p => p.streamId === id && p.level === levels[id]));
+    if (missing.length === 0)
+        return { streams, shareStreamId, scopeUpdate: null };
+    const scopeUpdate = await (0, scope_ts_1.shareStreamsAgain)(connection, rel, missing, { ...opts, levels, waitForCompletion: true });
+    return { streams, shareStreamId, scopeUpdate };
 }
 /** A dated grid's box `{ row, column }` (integers from 1), or null. */
 function validGrid(g) {
@@ -29423,11 +29497,25 @@ function answeredDateOf(conv, candidateId) {
  * again finds them answered and writes the rest, none twice (`sourceKey`). A failed alert leaves its answer written: the
  * rest goes on, then it throws `alert-not-posted`, whose `innerObject` carries `answers`, `refused` and `notPosted` (the
  * answers to post again with `postConversationAlert`).
+ *
+ * In a managed session (data-model 4.63.0, the connection is an account delegate's), `actingAs.role` is required: each
+ * value is written `confirmedBy: 'delegate'` with `hdsCuration` `confirm` (the role, the delegate's access id); without
+ * a role it throws `managed-session` and writes nothing. `actingAs` on her own access throws `not-delegated`: nobody
+ * but her is stamped `person`, and she is never stamped `delegate`.
  */
 async function acceptProposedValues(connection, rel, params) {
     const { streams, collectorStreamId } = await personSide(connection, rel, 'acceptProposedValues');
     if (typeof params?.shownAt !== 'number')
         throw new errors_ts_1.HDSLibError('acceptProposedValues: shownAt is required');
+    const delegated = await delegatedAccessOf(connection);
+    if (delegated != null && params.actingAs == null)
+        throw new errors_ts_1.HDSLibError('acceptProposedValues: a delegate confirms only with a declared role', { reason: 'managed-session' });
+    if (delegated == null && params.actingAs != null)
+        throw new errors_ts_1.HDSLibError('acceptProposedValues: actingAs on an access that is not a delegate\'s', { reason: 'not-delegated' });
+    if (params.actingAs != null && !corrections_ts_1.PROFESSIONAL_ROLES.includes(params.actingAs.role)) {
+        throw new errors_ts_1.HDSLibError(`acceptProposedValues: unknown role ${params.actingAs.role}`, { reason: 'invalid-role' });
+    }
+    const actingAs = delegated != null && params.actingAs != null ? { role: params.actingAs.role, accessId: delegated.accessId } : undefined;
     const decisions = [...(params.decisions ?? [])];
     const read = async () => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
     let conv = await read();
@@ -29458,7 +29546,7 @@ async function acceptProposedValues(connection, rel, params) {
         }
         const accepted = [];
         for (const decision of decisions.slice(start, start + ACCEPT_BATCH)) {
-            const reason = acceptRefusal(conv, decision, params);
+            const reason = acceptRefusal(conv, decision, { ...params, actingAs });
             if (typeof reason === 'string')
                 refused.push({ candidateId: decision.candidateId, reason });
             else
@@ -29547,14 +29635,16 @@ function acceptRefusal(conv, decision, params) {
     const date = answeredDateOf(conv, pv.candidateId);
     if (pv.item.content.proposal.time == null && date == null)
         return 'no-date';
-    return { pv, decision, event: valueEventOf(pv.item, { correction: decision.action === 'correct' ? decision.correction : undefined, date }) };
+    return { pv, decision, event: valueEventOf(pv.item, { correction: decision.action === 'correct' ? decision.correction : undefined, date, actingAs: params.actingAs }) };
 }
 /**
  * Answer one question (her tap, or her app on a profile match with `basis`): `choose` (+ `option`), `confirm` on
  * `which-date` (+ `timePrecision`, `time` unless `unknown`), `confirm` or `not-mine` on `is-this-yours`, `skip` on
  * any. Refused when the question, or the proposed value it is about, changed since `shownAt`. An answer to a question
  * writes no value; after `not-mine` the values written from the document are deleted (R3), returned in
- * `deletedValueIds`, before the alert is posted (so a failed alert never leaves them).
+ * `deletedValueIds`, before the alert is posted (so a failed alert never leaves them). A delegate's `not-mine` once a
+ * value of the document is written throws `delegate-not-mine` and writes nothing (4.63.0: a third party never removes
+ * her values).
  */
 async function answerQuestion(connection, rel, params) {
     const { streams, collectorStreamId } = await personSide(connection, rel, 'answerQuestion');
@@ -29567,6 +29657,9 @@ async function answerQuestion(connection, rel, params) {
     const about = (conv.proposedValues.find(p => p.candidateId === cid) ?? conv.proposedDocuments.find(p => p.candidateId === cid))?.item;
     if (current.modified > params.shownAt || (about != null && about.modified > params.shownAt)) {
         throw new errors_ts_1.HDSLibError('answerQuestion: the question changed since it was shown', { reason: 'changed-since-shown' });
+    }
+    if (params.action === 'not-mine' && writtenValueIdsOf(conv).length > 0 && await delegatedAccessOf(connection) != null) {
+        throw new errors_ts_1.HDSLibError('answerQuestion: a delegate does not answer not-mine once values are written', { reason: 'delegate-not-mine' });
     }
     const content = { kind: 'answer', inReplyTo: question.id, about: question.about, action: params.action };
     if (cid != null)
@@ -29815,8 +29908,12 @@ async function autoMarkDuplicates(connection, rel, params) {
  * (4.26.0, best effort) their entries in the document's `hdsDocumentValues`, and the document in the `hdsPrintedIn` of
  * her events.
  */
+/** The value events written from the document, from its answers' `written` (what `not-mine` deletes). */
+function writtenValueIdsOf(conv) {
+    return [...new Set(conv.answers.flatMap(a => (a.content.written ?? []).map((w) => w?.eventId)).filter((id) => typeof id === 'string'))];
+}
 async function deleteWrittenValues(connection, conv) {
-    const ids = [...new Set(conv.answers.flatMap(a => (a.content.written ?? []).map((w) => w.eventId)))];
+    const ids = writtenValueIdsOf(conv);
     for (const id of ids)
         await deleteTwice(connection, 'events.delete', { id });
     await bestEffort(async () => {
@@ -30924,6 +31021,7 @@ function findStream(list, id) {
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.CURATION_CLIENT_DATA_KEYS = exports.CURATION_FIELDS = exports.CURATION_REASONS = exports.CURATION_ACTIVITIES = exports.CURATION_KEY = void 0;
+exports.confirmCurationOf = confirmCurationOf;
 exports.curationOf = curationOf;
 exports.curationBadgeOf = curationBadgeOf;
 exports.isCurationTrusted = isCurationTrusted;
@@ -30935,14 +31033,23 @@ exports.plainEditClientData = plainEditClientData;
 exports.curationHistoryOf = curationHistoryOf;
 exports.restoreUpdateOf = restoreUpdateOf;
 exports.restoreValue = restoreValue;
+exports.keepValue = keepValue;
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
 exports.CURATION_KEY = 'hdsCuration';
-exports.CURATION_ACTIVITIES = ['correct'];
+exports.CURATION_ACTIVITIES = ['correct', 'confirm'];
 exports.CURATION_REASONS = ['misread', 'entry-error', 'method-rule', 'date-misplaced', 'other'];
 exports.CURATION_FIELDS = ['type', 'content', 'time', 'duration', 'streamIds', 'clientData'];
 /** The clientData keys a curation may change (as a correction's `corrected.clientData`, CORRECTIONS.md). */
 exports.CURATION_CLIENT_DATA_KEYS = ['hdsTimePrecision', 'hdsBasis', 'hdsComparator'];
+/** A delegate's confirmation of a value at create (data-model 4.63.0): `hdsCuration` with `activity: confirm`. */
+function confirmCurationOf(role, accessId, now) {
+    if (!corrections_ts_1.PROFESSIONAL_ROLES.includes(role))
+        throw new errors_ts_1.HDSLibError(`confirmCurationOf: unknown role ${role}`, { reason: 'invalid-role' });
+    if (typeof accessId !== 'string' || accessId === '')
+        throw new errors_ts_1.HDSLibError('confirmCurationOf: the writing access has no id', { reason: 'no-access-id' });
+    return { activity: 'confirm', role, appliedBy: 'curator', accessId, recorded: now ?? Math.round(Date.now() / 1000), changed: [] };
+}
 const VALUE_FIELDS = ['type', 'content', 'time', 'duration', 'streamIds'];
 /**
  * The curation of a value event, read tolerantly (readers never validate the key on read): null when there is none, or
@@ -30959,9 +31066,12 @@ function curationOf(event) {
         role: corrections_ts_1.PROFESSIONAL_ROLES.includes(c.role) ? c.role : 'other',
         appliedBy: c.appliedBy,
         recorded: typeof c.recorded === 'number' ? c.recorded : 0,
-        reason: exports.CURATION_REASONS.includes(c.reason) ? c.reason : 'other',
         changed: Array.isArray(c.changed) ? c.changed.filter((f) => typeof f === 'string') : []
     };
+    if (exports.CURATION_REASONS.includes(c.reason))
+        out.reason = c.reason;
+    else if (c.activity !== 'confirm')
+        out.reason = 'other';
     if (typeof c.accessId === 'string')
         out.accessId = c.accessId;
     if (typeof c.replacesModified === 'number')
@@ -30974,12 +31084,15 @@ function curationOf(event) {
 function curationBadgeOf(curation) {
     if (curation.activity === 'correct')
         return 'corrected';
+    if (curation.activity === 'confirm')
+        return 'confirmed';
     return curation.changed.length > 0 ? 'changed' : 'checked';
 }
 /**
  * Whether a reader names the curator's role (PROVENANCE.md § Trusted only when it matches): with `curator`, the version
  * the key describes was written by `accessId`: the event itself, or, after her app's index writes, the history version
- * that first carries this key. With `person`, the correction it is based on is in `related`. Otherwise "Changed by an app".
+ * that first carries this key. With `person`, the correction it is based on is in `related`. A `confirm` (4.63.0, written
+ * at create): the event's `createdBy` is `accessId`. Otherwise "Changed by an app".
  */
 function isCurationTrusted(event, history = []) {
     const c = curationOf(event);
@@ -30989,6 +31102,8 @@ function isCurationTrusted(event, history = []) {
         return c.basedOn != null && event.clientData?.related?.[c.basedOn] === true;
     if (c.accessId == null)
         return false;
+    if (c.activity === 'confirm')
+        return event.createdBy === c.accessId;
     if (event.modifiedBy === c.accessId)
         return true;
     const same = (v) => curationOf(v)?.recorded === c.recorded && curationOf(v)?.accessId === c.accessId;
@@ -30997,13 +31112,17 @@ function isCurationTrusted(event, history = []) {
 }
 /**
  * Her value before any curation (PROVENANCE.md § Restore my value): walk `replacesModified` back through the history to
- * the latest version that carries no `hdsCuration`. Null when the event is not curated, or a version is missing.
+ * the latest version that carries no `hdsCuration`. Null when the event is not curated, or a version is missing. A walk
+ * that ends on a delegate's `confirm` (4.63.0) returns that version (the value as first written, never hers); the event
+ * itself being a `confirm` has nothing to walk back to (null).
  */
 function originalVersionOf(event, history) {
     let current = event;
     for (let hops = 0; current != null && hops <= history.length; hops++) {
         const c = curationOf(current);
         if (c == null)
+            return current === event ? null : current;
+        if (c.activity === 'confirm')
             return current === event ? null : current;
         if (c.replacesModified == null)
             return null;
@@ -31141,6 +31260,17 @@ async function restoreValue(connection, eventId) {
     if (original == null)
         throw new errors_ts_1.HDSLibError('restoreValue: her version is not in the history', { reason: 'no-original' });
     return await connection.apiOne('events.update', { id: eventId, update: restoreUpdateOf(event, original) }, 'event');
+}
+/**
+ * Her "It is right" (PROVENANCE.md § confirm, 4.63.0): she keeps a curated or delegate-confirmed value as it is; only
+ * `hdsCuration: null` is written, the value and its other keys stay. Refuses (`not-curated`) an event with no
+ * `hdsCuration`. Her app does it with her own token, never a delegate's.
+ */
+async function keepValue(connection, eventId) {
+    const event = await connection.apiOne('events.getOne', { id: eventId }, 'event');
+    if (curationOf(event) == null)
+        throw new errors_ts_1.HDSLibError('keepValue: the value is not curated', { reason: 'not-curated' });
+    return await connection.apiOne('events.update', { id: eventId, update: { clientData: { [exports.CURATION_KEY]: null } } }, 'event');
 }
 
 
@@ -33486,11 +33616,21 @@ function levelIncludes(have, need) {
     return (LEVEL_INCLUDES[have] ?? [have]).includes(need);
 }
 async function writeScopeUpdate(connection, collectorStreamId, content, opts) {
-    const event = await connection.apiOne('events.create', {
-        streamIds: [collectorStreamId],
-        type: exports.ET_SCOPE_UPDATE,
-        content
-    }, 'event');
+    let event;
+    try {
+        event = await connection.apiOne('events.create', {
+            streamIds: [collectorStreamId],
+            type: exports.ET_SCOPE_UPDATE,
+            content
+        }, 'event');
+    }
+    catch (e) {
+        // data-model 4.63.0: the platform refuses a grant written with a token obtained through account delegation
+        if (/account delegation/i.test(String(e?.message ?? '')) || /account delegation/i.test(String(e?.innerObject?.message ?? ''))) {
+            throw new errors_ts_1.HDSLibError('scope update: only the account owner grants this, not a delegate', { reason: 'owner-grant-required', error: e });
+        }
+        throw e;
+    }
     if (opts.waitForCompletion === false) {
         return { updateEventId: event.id, status: 'pending', applied: false, newPermissions: content.newPermissions, peerNotified: false };
     }
@@ -53934,6 +54074,103 @@ describe('[CNV] cmcConversation', function () {
     });
   });
 
+  describe('[CNV-DLG] a delegate in the conversation (data-model 4.63.0)', () => {
+    const asDelegate = (conn) => { conn.accessInfo = async () => ({ type: 'personal', id: 'acc-dlg', delegation: { isDelegatedAccess: true, controlledUsername: 'her', delegate: { username: 'dlg' } } }); return conn; };
+    const ready = async () => {
+      const s = await setup();
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(s.person, s.streams, DOC, [pv('c1'), pv('c2'), pv('c3')]);
+      const qId = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(s.person, s.streams, identityQuestion);
+      return { ...s, qId };
+    };
+
+    it('[CNV-DLG1] a delegate confirms only with a declared role: delegate and hdsCuration confirm on each value, corrected kept', async () => {
+      const { person, rel: r, qId } = await ready();
+      asDelegate(person);
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, r, { questionId: qId, action: 'confirm', shownAt: person.clock });
+      const before = person.events.size;
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES }),
+        (e) => e.innerObject?.reason === 'managed-session');
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES, actingAs: { role: 'researcher' } }),
+        (e) => e.innerObject?.reason === 'invalid-role');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(person.events.size, before, 'nothing written');
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, {
+        about: DOC,
+        decisions: [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 49 } }],
+        shownAt: person.clock,
+        engines: ENGINES,
+        actingAs: { role: 'health-educator' }
+      });
+      const values = res.answers.flatMap(a => a.written).map(w => person.events.get(w.eventId));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(values.length, 2);
+      for (const v of values) {
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(v.clientData.hdsExtraction.confirmedBy, 'delegate');
+        const c = v.clientData.hdsCuration;
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual({ ...c, recorded: 0 }, { activity: 'confirm', role: 'health-educator', appliedBy: 'curator', accessId: 'acc-dlg', recorded: 0, changed: [] });
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(typeof c.recorded, 'number');
+      }
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(values.find(v => v.content === 49).clientData.hdsExtraction.corrected, true);
+    });
+
+    it('[CNV-DLG2] her own access: actingAs is refused (not-delegated), and without it she is person with no curation', async () => {
+      const { person, rel: r, qId } = await ready();
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, r, { questionId: qId, action: 'confirm', shownAt: person.clock });
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES, actingAs: { role: 'other' } }),
+        (e) => e.innerObject?.reason === 'not-delegated');
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES });
+      const v = person.events.get(res.answers[0].written[0].eventId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(v.clientData.hdsExtraction.confirmedBy, 'person');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(v.clientData.hdsCuration, undefined);
+    });
+
+    it('[CNV-DLG3] a delegate\'s not-mine: allowed before a value is written, refused after (nothing deleted, nothing answered)', async () => {
+      const { person, rel: r, qId } = await ready();
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, r, { questionId: qId, action: 'confirm', shownAt: person.clock });
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: person.clock, engines: ENGINES });
+      const valueId = res.answers[0].written[0].eventId;
+      asDelegate(person);
+      const answers = [...person.events.values()].filter(e => e.type === 'message/hds-conversation-v1').length;
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, r, { questionId: qId, action: 'not-mine', shownAt: person.clock }), (e) => e.innerObject?.reason === 'delegate-not-mine');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(person.events.has(valueId));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal([...person.events.values()].filter(e => e.type === 'message/hds-conversation-v1').length, answers);
+
+      const fresh = await ready();
+      asDelegate(fresh.person);
+      const no = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(fresh.person, fresh.rel, { questionId: fresh.qId, action: 'not-mine', shownAt: fresh.person.clock });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(no.deletedValueIds, []);
+    });
+
+    it('[CNV-DLG4] prepareForDelegates: hers only, grants the children and a shared child in one update; then delegatesReady', async () => {
+      const person = account();
+      const r = rel();
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.delegatesReady(r), false);
+      asDelegate(person);
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.prepareForDelegates(person, r), (e) => e.innerObject?.reason === 'owner-grant-required');
+      person.accessInfo = async () => ({ type: 'personal', id: 'acc-her' });
+      const out = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.prepareForDelegates(person, r);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(out.scopeUpdate?.applied);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(person.calls.filter(c => c.method === 'events.create' && c.params.type === 'consent/scope-update-cmc').length, 1);
+      const after = { ...r, grantedPermissions: person.grant.concat(CHANNEL) };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.delegatesReady(after), true);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(person.grant.some(p => p.streamId === out.shareStreamId && p.level === 'read'));
+      const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.prepareForDelegates(person, after);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(again.scopeUpdate, null);
+    });
+
+    it('[CNV-DLG5] a grant the platform refuses to a delegated token is owner-grant-required', async () => {
+      const person = account();
+      const apiOne = person.apiOne;
+      person.apiOne = async (method, params, key) => {
+        if (method === 'events.create' && params.type === 'consent/scope-update-cmc') {
+          const e = new Error('Error for api method: "events.create" >> invalid-operation: Writing "consent/scope-update-cmc" with a token obtained through account delegation is not allowed');
+          e.innerObject = { id: 'invalid-operation' };
+          throw e;
+        }
+        return apiOne(method, params, key);
+      };
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ensureConversationStreams(person, rel()), (e) => e.innerObject?.reason === 'owner-grant-required');
+    });
+  });
+
   describe('[CNV-K] after R10 deleted items', () => {
     it('[CNV46] a written candidate is never proposed again once its proposed value is gone; a not-mine holds once its question is gone', async () => {
       const { person, rel: r, streams } = await setup();
@@ -59864,6 +60101,48 @@ describe('[CURA] curation of a value (data-model 4.59.0)', () => {
     const head = conn.head;
     head.clientData = { ...head.clientData, hdsCuration: { activity: 'correct', appliedBy: 'curator', accessId: 'a', replacesModified: 1, changed: ['content'] } };
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'no-original');
+  });
+});
+
+describe('[CURA-C] a delegate\'s confirm (data-model 4.63.0)', () => {
+  const CONFIRM = { activity: 'confirm', role: 'other', appliedBy: 'curator', accessId: 'acc-dlg', recorded: 1773400000, changed: [] };
+
+  it('[CURA-C1] confirmCurationOf: the role, the access, an empty changed, no reason; refuses an unknown role or no access', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.confirmCurationOf('other', 'acc-dlg', 1773400000), CONFIRM);
+    const reasonOf = (fn) => { try { fn(); } catch (e) { return e.innerObject?.reason; } return null; };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(reasonOf(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.confirmCurationOf('researcher', 'a')), 'invalid-role');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(reasonOf(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.confirmCurationOf('nurse', '')), 'no-access-id');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.CURATION_ACTIVITIES, ['correct', 'confirm']);
+  });
+
+  it('[CURA-C2] curationOf keeps no reason on a confirm; the badge is confirmed; trusted only when createdBy is the access', () => {
+    const c = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationOf({ clientData: { hdsCuration: CONFIRM } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(c, CONFIRM);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationBadgeOf(c), 'confirmed');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ createdBy: 'acc-dlg', modifiedBy: 'her', clientData: { hdsCuration: CONFIRM } }));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ createdBy: 'her', modifiedBy: 'acc-dlg', clientData: { hdsCuration: CONFIRM } }));
+  });
+
+  it('[CURA-C3] originalVersionOf: none for a confirm; a correction over a confirm walks back to the confirmed version', async () => {
+    const conn = fakeConnection({ accessId: 'acc-pro' });
+    conn.head.clientData = { ...conn.head.clientData, hdsCuration: CONFIRM };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.originalVersionOf(conn.head, []), null);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'no-original');
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curateValue(conn, 'ev1', { content: 0 }, { role: 'nurse', reason: 'misread' });
+    const { original } = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationHistoryOf(conn, 'ev1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(original.content, 0.5);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(original.clientData.hdsCuration.activity, 'confirm');
+  });
+
+  it('[CURA-C4] keepValue (her "It is right") writes only hdsCuration: null; refuses the not curated', async () => {
+    const conn = fakeConnection();
+    conn.head.clientData = { ...conn.head.clientData, hdsCuration: CONFIRM };
+    const kept = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.keepValue(conn, 'ev1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(kept.content, 0.5);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(kept.clientData.hdsCuration, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(kept.clientData.sourceKey, EVENT.clientData.sourceKey);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls.at(-1).params.update, { clientData: { hdsCuration: null } });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.keepValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'not-curated');
   });
 });
 
