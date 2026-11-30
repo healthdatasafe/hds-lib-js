@@ -87,7 +87,24 @@ async function createUser (username, password, email) {
   }
 }
 
+/**
+ * The suite registers throwaway accounts on demo.datasafe.dev. Outside clones of this public repo ran it there by the
+ * hundreds (B-2026-11-28-1), so creating an account needs an opt-in: HDS_TEST_DEMO=1, or a `.hds-test-demo` file at the
+ * repo root (gitignored, created by `scripts/setup.sh`). CI sets the variable. The browser suite is run by hand.
+ */
+function assertDemoOptIn () {
+  const proc = globalThis.process;
+  if (proc?.versions?.node == null) return;
+  if (proc.env.HDS_TEST_DEMO === '1') return;
+  // mocha runs from the repo root; a `new URL(…, import.meta.url)` here would make webpack bundle the file
+  const fs = proc.getBuiltinModule('node:fs');
+  if (fs.existsSync(proc.cwd() + '/.hds-test-demo')) return;
+  throw new Error('These tests create accounts on demo.datasafe.dev, the Health Data Safe test platform. ' +
+    'To run them, set HDS_TEST_DEMO=1 or create an empty .hds-test-demo file at the repo root (scripts/setup.sh does).');
+}
+
 async function createUserOnce (username, password, email) {
+  assertDemoOptIn();
   const host = await getHost();
   password = password || passwordGenerator.rnd();
   username = username || getNewUserId('u');

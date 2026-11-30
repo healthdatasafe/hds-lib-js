@@ -15,6 +15,9 @@ Installing Node modules from 'package.json' if necessary...
 "
 npm install
 
+# the tests create accounts on demo.datasafe.dev only with this opt-in (B-2026-11-28-1)
+touch .hds-test-demo
+
 if [ ! -d dist/.git ]
 then
   echo "
