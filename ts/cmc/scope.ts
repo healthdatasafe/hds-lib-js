@@ -682,11 +682,20 @@ async function writeScopeUpdate (
   content: { accessId: string; newPermissions: ScopePermission[]; hds: ScopeUpdateHds },
   opts: ScopeChangeOptions
 ): Promise<ScopeChangeResult> {
-  const event = await connection.apiOne('events.create', {
-    streamIds: [collectorStreamId],
-    type: ET_SCOPE_UPDATE,
-    content
-  }, 'event') as { id: string };
+  let event: { id: string };
+  try {
+    event = await connection.apiOne('events.create', {
+      streamIds: [collectorStreamId],
+      type: ET_SCOPE_UPDATE,
+      content
+    }, 'event') as { id: string };
+  } catch (e) {
+    // data-model 4.63.0: the platform refuses a grant written with a token obtained through account delegation
+    if (/account delegation/i.test(String((e as any)?.message ?? '')) || /account delegation/i.test(String((e as any)?.innerObject?.message ?? ''))) {
+      throw new HDSLibError('scope update: only the account owner grants this, not a delegate', { reason: 'owner-grant-required', error: e });
+    }
+    throw e;
+  }
   if (opts.waitForCompletion === false) {
     return { updateEventId: event.id, status: 'pending', applied: false, newPermissions: content.newPermissions, peerNotified: false };
   }

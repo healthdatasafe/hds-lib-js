@@ -34,8 +34,11 @@ import { schemaIssues } from '../utils/schemaCheck.ts';
 import { pryvErrorCode } from './appScope.ts';
 import { cmcText } from './cmcText.ts';
 import { ET_ALERT } from './dataExport.ts';
-import { DOCUMENTS_STREAM_ID, fileDocument, relationshipIdOf } from './documents.ts';
+import { DOCUMENTS_STREAM_ID, ensureShareStream, fileDocument, relationshipIdOf, shareStreamsOf, sharesAllDocuments } from './documents.ts';
 import { shareStreamsAgain } from './scope.ts';
+import { CURATION_KEY, confirmCurationOf } from './curation.ts';
+import { PROFESSIONAL_ROLES } from '../HDSModel/corrections.ts';
+import type { ProfessionalRole } from '../HDSModel/corrections.ts';
 import type { ScopeChangeOptions, ScopeChangeResult, ScopePermission, ScopeRelationship } from './scope.ts';
 
 export const CONVERSATION_ROOT_ID = 'conversation-items';
@@ -1367,7 +1370,7 @@ export interface ValueCorrection {
  * no time), the proposal's clientData keys, `related`, `sourceKey`, `hdsSourceAnchor` (with `hdsSourceGrid`, the box of
  * a dated grid, data-model 4.51.0) and `hdsExtraction`.
  */
-export function valueEventOf (pv: ConversationItem, opts: { correction?: ValueCorrection; date?: AnsweredDate | null } = {}): Record<string, any> {
+export function valueEventOf (pv: ConversationItem, opts: { correction?: ValueCorrection; date?: AnsweredDate | null; actingAs?: ActingAs; now?: number } = {}): Record<string, any> {
   const c = pv.content;
   const p = c.proposal;
   const source = opts.correction ?? p;
@@ -1396,9 +1399,86 @@ export function valueEventOf (pv: ConversationItem, opts: { correction?: ValueCo
     const grid = validGrid(c.grid);
     if (grid != null) clientData.hdsSourceGrid = grid;
   }
-  clientData.hdsExtraction = { ...c.extraction, confirmedBy: 'person', ...(opts.correction ? { corrected: true } : {}) };
+  // 4.63.0: confirmed in a managed session, `delegate` with the role it declared; `person` is hers only
+  clientData.hdsExtraction = { ...c.extraction, confirmedBy: opts.actingAs != null ? 'delegate' : 'person', ...(opts.correction ? { corrected: true } : {}) };
+  if (opts.actingAs != null) clientData[CURATION_KEY] = confirmCurationOf(opts.actingAs.role, opts.actingAs.accessId, opts.now);
   event.clientData = clientData;
   return event;
+}
+
+/**
+ * Who confirms in a managed session (data-model 4.63.0, CONVERSATION.md § A delegate in the conversation): the role the
+ * account delegate declared, and the delegate's access id (the written event's `createdBy`).
+ */
+export interface ActingAs {
+  role: ProfessionalRole;
+  accessId: string;
+}
+
+/**
+ * The account delegate acting through this connection (the platform's `access-info.delegation`), or null when it is
+ * her own access (or an app's). A connection without `accessInfo` (a test double) is never delegated.
+ */
+export async function delegatedAccessOf (connection: pryv.Connection): Promise<{ accessId: string; delegate: string | null } | null> {
+  if (typeof (connection as any)?.accessInfo !== 'function') return null;
+  const info = await connection.accessInfo() as { id?: string; delegation?: { isDelegatedAccess?: boolean; delegate?: { username?: string } } };
+  if (info?.delegation?.isDelegatedAccess !== true) return null;
+  if (typeof info.id !== 'string') throw new HDSLibError('a delegated access with no id', { reason: 'no-access-id' });
+  return { accessId: info.id, delegate: info.delegation.delegate?.username ?? null };
+}
+
+/**
+ * Whether a delegate can work with this contact on its own (4.63.0): the contact is granted its conversation children
+ * (`received` at `contribute`, `sent` at `read`) and reads her documents (its `shared` child at `read`, or every
+ * document). Each missing grant is a `consent/scope-update-cmc` only she writes (the platform refuses it from a
+ * delegated token): `prepareForDelegates`, in her own session.
+ */
+export function delegatesReady (rel: ConversationRelationship): boolean {
+  const perms = rel?.grantedPermissions ?? [];
+  const conv = conversationStreamsOf(perms);
+  const level = (id: string | null): string | undefined => perms.find(p => p.streamId === id)?.level;
+  return conv.received != null && conv.sent != null && level(conv.received) === 'contribute' && level(conv.sent) === 'read' &&
+    (sharesAllDocuments(perms) || shareStreamsOf(perms).shared != null);
+}
+
+/**
+ * Her one-time step before a delegate works with this contact (4.63.0, "Let my delegates work with {contact}"): the
+ * conversation children and the `shared` child, created when missing, granted in one scope update, waited for. With her
+ * own token: a delegate's is refused (`owner-grant-required`). Returns null for the scope update when nothing was missing.
+ */
+export async function prepareForDelegates (
+  connection: pryv.Connection,
+  rel: ConversationRelationship,
+  opts: ScopeChangeOptions = {}
+): Promise<{ streams: ConversationStreams; shareStreamId: string | null; scopeUpdate: ScopeChangeResult | null }> {
+  if (!rel?.accessId) throw new HDSLibError('prepareForDelegates: the relationship\'s accessId is required');
+  if (await delegatedAccessOf(connection) != null) throw new HDSLibError('prepareForDelegates: only the account owner grants this', { reason: 'owner-grant-required' });
+  const perms = rel.grantedPermissions ?? [];
+  const relationship = relationshipIdOf(rel.accessId);
+  const granted = conversationStreamsOf(perms);
+  const existing = (await listConversationStreams(connection)).filter(s => s.relationship === relationship);
+  const ids: Partial<ConversationStreams> = {};
+  for (const direction of ['received', 'sent'] as const) {
+    const fromGrant = granted[direction];
+    ids[direction] = (fromGrant != null && existing.some(s => s.id === fromGrant)) ? fromGrant : existing.find(s => s.direction === direction)?.id;
+    if (ids[direction] == null) {
+      await ensureConversationRoot(connection);
+      const id = newConversationStreamId();
+      await connection.apiOne('streams.create', { id, name: id, parentId: CONVERSATION_ROOT_ID, clientData: { hdsConversationItems: { relationship, direction } } } as any, 'stream');
+      ids[direction] = id;
+    }
+  }
+  const streams = ids as ConversationStreams;
+  const levels: Record<string, string> = { [streams.received]: 'contribute', [streams.sent]: 'read' };
+  let shareStreamId = shareStreamsOf(perms).shared;
+  if (shareStreamId == null && !sharesAllDocuments(perms)) {
+    shareStreamId = await ensureShareStream(connection, rel as any, 'shared');
+    levels[shareStreamId] = 'read';
+  }
+  const missing = Object.keys(levels).filter(id => !perms.some(p => p.streamId === id && p.level === levels[id]));
+  if (missing.length === 0) return { streams, shareStreamId, scopeUpdate: null };
+  const scopeUpdate = await shareStreamsAgain(connection, rel, missing, { ...opts, levels, waitForCompletion: true });
+  return { streams, shareStreamId, scopeUpdate };
 }
 
 /** A dated grid's box `{ row, column }` (integers from 1), or null. */
@@ -1485,14 +1565,26 @@ export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-sin
  * again finds them answered and writes the rest, none twice (`sourceKey`). A failed alert leaves its answer written: the
  * rest goes on, then it throws `alert-not-posted`, whose `innerObject` carries `answers`, `refused` and `notPosted` (the
  * answers to post again with `postConversationAlert`).
+ *
+ * In a managed session (data-model 4.63.0, the connection is an account delegate's), `actingAs.role` is required: each
+ * value is written `confirmedBy: 'delegate'` with `hdsCuration` `confirm` (the role, the delegate's access id); without
+ * a role it throws `managed-session` and writes nothing. `actingAs` on her own access throws `not-delegated`: nobody
+ * but her is stamped `person`, and she is never stamped `delegate`.
  */
 export async function acceptProposedValues (
   connection: pryv.Connection,
   rel: ConversationRelationship,
-  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; note?: string }
+  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; note?: string; actingAs?: { role: ProfessionalRole } }
 ): Promise<{ answers: AnswerWritten[]; refused: Array<{ candidateId: string; reason: AcceptRefusal }> }> {
   const { streams, collectorStreamId } = await personSide(connection, rel, 'acceptProposedValues');
   if (typeof params?.shownAt !== 'number') throw new HDSLibError('acceptProposedValues: shownAt is required');
+  const delegated = await delegatedAccessOf(connection);
+  if (delegated != null && params.actingAs == null) throw new HDSLibError('acceptProposedValues: a delegate confirms only with a declared role', { reason: 'managed-session' });
+  if (delegated == null && params.actingAs != null) throw new HDSLibError('acceptProposedValues: actingAs on an access that is not a delegate\'s', { reason: 'not-delegated' });
+  if (params.actingAs != null && !(PROFESSIONAL_ROLES as readonly string[]).includes(params.actingAs.role)) {
+    throw new HDSLibError(`acceptProposedValues: unknown role ${params.actingAs.role}`, { reason: 'invalid-role' });
+  }
+  const actingAs: ActingAs | undefined = delegated != null && params.actingAs != null ? { role: params.actingAs.role, accessId: delegated.accessId } : undefined;
   const decisions = [...(params.decisions ?? [])];
   const read = async (): Promise<DocumentConversation> => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
   let conv = await read();
@@ -1521,7 +1613,7 @@ export async function acceptProposedValues (
     }
     const accepted: AcceptedDecision[] = [];
     for (const decision of decisions.slice(start, start + ACCEPT_BATCH)) {
-      const reason = acceptRefusal(conv, decision, params);
+      const reason = acceptRefusal(conv, decision, { ...params, actingAs });
       if (typeof reason === 'string') refused.push({ candidateId: decision.candidateId, reason });
       else accepted.push(reason);
     }
@@ -1588,7 +1680,7 @@ function answerGroups (done: AcceptedDecision[]): Array<{ action: 'confirm' | 'c
 function acceptRefusal (
   conv: DocumentConversation,
   decision: Decision,
-  params: { shownAt: number; engines: readonly string[] }
+  params: { shownAt: number; engines: readonly string[]; actingAs?: ActingAs }
 ): AcceptRefusal | AcceptedDecision {
   const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
   if (pv == null) return 'unknown-candidate';
@@ -1606,7 +1698,7 @@ function acceptRefusal (
   }
   const date = answeredDateOf(conv, pv.candidateId);
   if (pv.item.content.proposal.time == null && date == null) return 'no-date';
-  return { pv, decision, event: valueEventOf(pv.item, { correction: decision.action === 'correct' ? decision.correction : undefined, date }) };
+  return { pv, decision, event: valueEventOf(pv.item, { correction: decision.action === 'correct' ? decision.correction : undefined, date, actingAs: params.actingAs }) };
 }
 
 /**
@@ -1614,7 +1706,9 @@ function acceptRefusal (
  * `which-date` (+ `timePrecision`, `time` unless `unknown`), `confirm` or `not-mine` on `is-this-yours`, `skip` on
  * any. Refused when the question, or the proposed value it is about, changed since `shownAt`. An answer to a question
  * writes no value; after `not-mine` the values written from the document are deleted (R3), returned in
- * `deletedValueIds`, before the alert is posted (so a failed alert never leaves them).
+ * `deletedValueIds`, before the alert is posted (so a failed alert never leaves them). A delegate's `not-mine` once a
+ * value of the document is written throws `delegate-not-mine` and writes nothing (4.63.0: a third party never removes
+ * her values).
  */
 export async function answerQuestion (
   connection: pryv.Connection,
@@ -1630,6 +1724,9 @@ export async function answerQuestion (
   const about = (conv.proposedValues.find(p => p.candidateId === cid) ?? conv.proposedDocuments.find(p => p.candidateId === cid))?.item;
   if (current.modified > params.shownAt || (about != null && about.modified > params.shownAt)) {
     throw new HDSLibError('answerQuestion: the question changed since it was shown', { reason: 'changed-since-shown' });
+  }
+  if (params.action === 'not-mine' && writtenValueIdsOf(conv).length > 0 && await delegatedAccessOf(connection) != null) {
+    throw new HDSLibError('answerQuestion: a delegate does not answer not-mine once values are written', { reason: 'delegate-not-mine' });
   }
   const content: Record<string, any> = { kind: 'answer', inReplyTo: question.id, about: question.about, action: params.action };
   if (cid != null) content.candidateIds = [cid];
@@ -1866,8 +1963,13 @@ export async function autoMarkDuplicates (
  * (4.26.0, best effort) their entries in the document's `hdsDocumentValues`, and the document in the `hdsPrintedIn` of
  * her events.
  */
+/** The value events written from the document, from its answers' `written` (what `not-mine` deletes). */
+export function writtenValueIdsOf (conv: DocumentConversation): string[] {
+  return [...new Set(conv.answers.flatMap(a => (a.content.written ?? []).map((w: any) => w?.eventId)).filter((id: unknown): id is string => typeof id === 'string'))];
+}
+
 async function deleteWrittenValues (connection: pryv.Connection, conv: DocumentConversation): Promise<string[]> {
-  const ids = [...new Set(conv.answers.flatMap(a => (a.content.written ?? []).map((w: any) => w.eventId)))] as string[];
+  const ids = writtenValueIdsOf(conv);
   for (const id of ids) await deleteTwice(connection, 'events.delete', { id });
   await bestEffort(async () => {
     await oneAtATime(connection, conv.about, async () => {
