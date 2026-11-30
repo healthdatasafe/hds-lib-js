@@ -21,6 +21,8 @@ export const SETTING_TYPES = {
 const DYNAMIC_PREFIXES: Record<string, { eventType: string; contentKey: string; contentValue: string }> = {
   'preferred-display-': { eventType: 'settings/preferred-display', contentKey: 'itemKey', contentValue: 'value' },
   'preferred-input-': { eventType: 'settings/preferred-input', contentKey: 'itemKey', contentValue: 'value' },
+  // the instrument an item is measured with by default: an instrument id (data-model 4.62.0, PROVENANCE.md)
+  'preferred-instrument-': { eventType: 'settings/preferred-instrument', contentKey: 'itemKey', contentValue: 'value' },
 };
 
 export type SettingKey = keyof typeof SETTING_TYPES;

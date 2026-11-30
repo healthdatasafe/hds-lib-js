@@ -309,6 +309,22 @@ describe('[HDSD] HDSSettings dynamic settings', function () {
     assert.strictEqual(createCall.params.content.value, 'billings');
   });
 
+  it('[HDSD6b] preferred-instrument-: written as settings/preferred-instrument, read back on load (data-model 4.62.0)', async () => {
+    const conn = createMockConnection({
+      'events.get': () => ({
+        events: [{ id: 'ev-bt', type: 'settings/preferred-instrument', content: { itemKey: 'body-weight', value: 'i-scale-1' } }]
+      })
+    });
+    await HDSSettings.hookToConnection(conn, 'test-stream');
+    assert.strictEqual(HDSSettings.get('preferred-instrument-body-weight'), 'i-scale-1');
+    assert.deepStrictEqual(HDSSettings.getDynamic('preferred-instrument-'), { 'body-weight': 'i-scale-1' });
+
+    await HDSSettings.setDynamic('preferred-instrument-body-temperature-basal', 'i-lz4k1q-8f3a');
+    const createCall = conn.apiCalls.find(c => c.method === 'events.create' && c.params.type === 'settings/preferred-instrument');
+    assert.ok(createCall, 'Should have called events.create');
+    assert.deepStrictEqual(createCall.params.content, { itemKey: 'body-temperature-basal', value: 'i-lz4k1q-8f3a' });
+  });
+
   it('[HDSD7] setDynamic updates existing event', async () => {
     const conn = createMockConnection({
       'events.get': () => ({
@@ -415,7 +431,7 @@ describe('[HDSD] HDSSettings dynamic settings', function () {
     const conn = createMockConnection();
     await HDSSettings.hookToConnection(conn, 'test-stream');
     const before = conn.apiCalls.length;
-    for (const prefix of ['preferred-display-', 'preferred-input-']) {
+    for (const prefix of ['preferred-display-', 'preferred-input-', 'preferred-instrument-']) {
       for (const value of ['billings', null]) {
         await assert.rejects(() => HDSSettings.setDynamic(prefix, value), /nothing after its prefix/);
       }
