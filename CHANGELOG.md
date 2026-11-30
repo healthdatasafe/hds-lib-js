@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.89.0] - 2026-11-30
+
+### Added
+
+- **Her "Restore my value"** (data-model 4.59.0 PROVENANCE.md § Restore my value; plan 128 SUB-F, D68):
+  `curation.curationHistoryOf(connection, eventId)` (the event, its history, her value before any curation),
+  `curation.restoreUpdateOf(event, original)` (only what differs, `hdsCuration: null`, other clientData keys left), and
+  `curation.restoreValue(connection, eventId)` (refuses `not-curated` and `no-original`). Tests `[CURA10]`, `[CURA11]`.
+
 ## [2.88.0] - 2026-11-30
 
 ### Added
