@@ -27934,6 +27934,7 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
 exports.holdCodeOf = holdCodeOf;
 exports.vouchedEnginesFor = vouchedEnginesFor;
+exports.delegateOfAccess = delegateOfAccess;
 exports.checkConversationAlertHds = checkConversationAlertHds;
 exports.buildConversationAlertContent = buildConversationAlertContent;
 exports.parseConversationAlerts = parseConversationAlerts;
@@ -28115,6 +28116,17 @@ exports.VOUCHED_ENGINES = { 'hds-bridge-reader': ['hds-reader'] };
 /** The engines vouched for a relationship's app (`VOUCHED_ENGINES`); none for an unknown app. */
 function vouchedEnginesFor(appCode) {
     return appCode != null && Object.hasOwn(exports.VOUCHED_ENGINES, appCode) ? [...exports.VOUCHED_ENGINES[appCode]] : [];
+}
+/**
+ * The account delegate an access of hers stands for (data-model 4.63.0, CONVERSATION.md § A delegate in the
+ * conversation), from her `accesses.get`: the token the platform mints for a delegation carries
+ * `clientData.delegation { kind: 'delegate-pat', delegate: { username } }`. Null for any other access.
+ */
+function delegateOfAccess(access) {
+    const d = access?.clientData?.delegation;
+    if (d == null || typeof d !== 'object' || d.kind !== 'delegate-pat' || typeof d.delegate?.username !== 'string')
+        return null;
+    return { username: d.delegate.username };
 }
 // ---- the alert `hds` block: published schema, mirrored ---- //
 const ID = { type: 'string', maxLength: 64, pattern: '^[a-zA-Z0-9_-]+$' };
@@ -28436,7 +28448,8 @@ function parseConversationItems(events, streams) {
             time: e.time ?? 0,
             created: e.created ?? e.time ?? 0,
             modified: e.modified ?? e.created ?? e.time ?? 0,
-            content: c
+            content: c,
+            ...(typeof e.createdBy === 'string' ? { createdBy: e.createdBy } : {})
         });
     }
     return out.sort((a, b) => a.created - b.created || a.time - b.time);
@@ -54177,6 +54190,20 @@ describe('[CNV] cmcConversation', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(person.grant.some(p => p.streamId === out.shareStreamId && p.level === 'read'));
       const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.prepareForDelegates(person, after);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(again.scopeUpdate, null);
+    });
+
+    it('[CNV-DLG6] an item keeps who wrote it; delegateOfAccess tells a delegate\'s access from any other', () => {
+      const S = { received: 'r', sent: 's' };
+      const [withBy, without] = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.parseConversationItems([
+        { id: 'a1', type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ET_CONVERSATION, streamIds: ['s'], time: 1, createdBy: 'acc-dlg', content: { kind: 'answer', about: DOC, inReplyTo: 'q', action: 'confirm' } },
+        { id: 'a2', type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ET_CONVERSATION, streamIds: ['s'], time: 2, content: { kind: 'answer', about: DOC, inReplyTo: 'q', action: 'confirm' } }
+      ], S);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(withBy.createdBy, 'acc-dlg');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!('createdBy' in without));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.delegateOfAccess({ clientData: { delegation: { kind: 'delegate-pat', relId: 'x', delegate: { hostSlug: 'h', username: 'dlg' } } } }), { username: 'dlg' });
+      for (const a of [null, {}, { clientData: null }, { clientData: { delegation: { kind: 'other', delegate: { username: 'dlg' } } } }, { clientData: { delegation: { kind: 'delegate-pat' } } }]) {
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.delegateOfAccess(a), null);
+      }
     });
 
     it('[CNV-DLG5] a grant the platform refuses to a delegated token is owner-grant-required', async () => {
