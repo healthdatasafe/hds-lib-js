@@ -273,6 +273,62 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
   });
 
+  describe('[HOV-U] D77: a value typed for a box the Reader did not read', () => {
+    const HER = 'ckher0000001';
+    const box = (column, row = 2) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const notRead = (column, row = 2) => ({ kind: 'proposed-value', about: DOC, candidateId: 'n-' + column, printed: { label: String(column) }, ...box(column, row), status: 'unmapped', reason: 'not-read', extraction });
+    const bleeding = { itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5 };
+    const entry = (over = {}) => ({ candidateId: 'n-5', value: bleeding, time: D, ...over });
+
+    it('[HOV12] refused: a read box, an unvouched engine, a bad day, another day than the box\'s read part, an invalid value', () => {
+      const pvOf = (content, state = 'open') => ({ candidateId: content.candidateId, state, item: { id: 'i-' + content.candidateId, modified: 10, content } });
+      const read = pvOf({ ...ferritin('c1'), ...box(6) });
+      const conv = { identity: 'open', proposedValues: [pvOf(notRead(5)), read, pvOf({ ...notRead(6), candidateId: 'n-6' }), pvOf(notRead(7), 'confirmed')], questions: [], received: [] };
+      const p = { shownAt: 100, engines: ENGINES, now: D + 86400 * 30 };
+      assert.strictEqual(ho.enteredRefusal(conv, entry(), p), null);
+      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'c1' }), p), 'not-a-not-read-box');
+      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'x' }), p), 'unknown-candidate');
+      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'n-7' }), p), 'answered');
+      assert.strictEqual(ho.enteredRefusal(conv, entry(), { ...p, engines: ['another'] }), 'engine-not-vouched');
+      assert.strictEqual(ho.enteredRefusal(conv, entry(), { ...p, shownAt: 5 }), 'changed-since-shown');
+      for (const time of [D + 3600, D + 0.5, D + 86400 * 60, 'x']) assert.strictEqual(ho.enteredRefusal(conv, entry({ time }), p), 'invalid-time', String(time));
+      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'n-6', time: D + 86400 }), p), 'day-differs', 'the read part of box 6 is on D');
+      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'n-6' }), p), null);
+      assert.notStrictEqual(ho.enteredRefusal(conv, entry({ value: { ...bleeding, type: 'mass/kg' } }), p), null);
+      assert.strictEqual(ho.enteredRefusal({ ...conv, identity: 'not-mine' }, entry(), p), 'not-mine');
+    });
+
+    it('[HOV13] sent as a plain add pointing at the box (no hdsExtraction); once; applied as a plain add; shown as sent', async () => {
+      const { pro, rel, her, contact, conv } = await setup([notRead(5)]);
+      await ho.setReaderCheckConsent(her, CORR, true);
+      const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+      const run = () => ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [], entries: [entry()], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+      const out = await run();
+      assert.deepStrictEqual(out.refused, []);
+      assert.strictEqual(out.sent.length, 1);
+      const add = her.events.get(out.sent[0].correctionId);
+      assert.deepStrictEqual(corrections.checkCorrection(add, { writer: true }), []);
+      assert.deepStrictEqual([add.content.kind, add.content.itemKey, add.content.corrected, add.content.about, add.time], ['add', 'body-vulva-bleeding', { type: 'ratio/proportion', content: 0.5 }, HER, D]);
+      assert.strictEqual(add.clientData.hdsExtraction, undefined, 'the program did not read it');
+      assert.strictEqual(add.clientData.sourceKey, undefined);
+      assert.deepStrictEqual(add.clientData.hdsSourceAnchor, { eventId: HER, attachmentId: 'herAtt', page: 1, bbox: [12.5, 22.4, 2.5, 12.9] });
+      assert.deepStrictEqual(add.clientData.hdsSourceGrid, { row: 2, column: 5 });
+      assert.strictEqual(add.clientData.hdsTimePrecision, 'day');
+      // her app applies it as a plain add: the trace only (no box, no curation without hdsExtraction)
+      assert.deepStrictEqual(ho.addProvenanceOf(add, { document: { id: HER, attachments: [{ id: 'herAtt' }] }, counts: true }), { clientData: { related: { [add.id]: true } }, document: null });
+      const c = await conv();
+      assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state]), [['n-5', 'skipped']]);
+      assert.deepStrictEqual([...ho.sentCandidates(c, [...her.events.values()], CORR)], ['n-5']);
+      // a second run writes nothing
+      const again = await run();
+      assert.strictEqual(again.sent[0].correctionId, add.id);
+      assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 1);
+      // without her chart: no about, no anchor, no grid
+      const bare = ho.correctionOfEnteredValue({ content: notRead(5) }, entry(), { streamId: CORR, authorRole: 'other' });
+      assert.deepStrictEqual([bare.content.about, bare.clientData.hdsSourceAnchor, bare.clientData.hdsSourceGrid, bare.clientData.hdsExtraction], [undefined, undefined, undefined, undefined]);
+    });
+  });
+
   it('[HOV8] no vouched engine (a relationship without its appCode): refused at once, nothing written', async () => {
     const { pro, rel, her, contact } = await setup([ferritin('c1', 48)]);
     await ho.setReaderCheckConsent(her, CORR, true);

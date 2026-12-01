@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.98.0] - 2026-12-01
+
+### Added
+
+- **A value typed for a box HDS Reader did not read** (plan 128 D77, perki "Go, hds-lib only"; Easy-Monitor's flow:
+  check the unsure boxes, correct, send). `cmcHandOver.handOverProposedValues({ entries })` takes `EnteredValue`s
+  (`{ candidateId, value, time }`: a `not-read` box of a dated grid, the value typed for it, its day at 12:00 UTC from
+  the caller); each becomes a plain `correction/entry-v1` `add` pointing at the box (with `source`: `about`, the anchor on
+  her attachment, the grid), **no `hdsExtraction`** (the program did not read it), no `sourceKey`; her app applies it as
+  a plain add. New pure `enteredRefusal` (a not-read box, open or skipped, not changed since shown, the engine vouched,
+  a valid value, a day at 12:00 UTC, the day of the box's read part when it has one) and `correctionOfEnteredValue`.
+  `sentCandidates` marks such a box sent (an add on its grid and page). Types `EnteredValue`, `EnteredRefusal`. No
+  data-model change. Tests `[HOV12]`, `[HOV13]`.
+
 ## [2.97.3] - 2026-12-01
 
 ### Fixed
