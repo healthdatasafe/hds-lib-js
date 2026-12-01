@@ -33689,9 +33689,16 @@ function utcDay(t) {
  * becomes one `add` on `to.streamId`, written through `to.connection` unless that child already holds the same
  * (`sameAddCorrection`: a second run writes none twice). Then one `skip` answer on the professional's `sent` child for the
  * candidates sent (nothing was written on the professional's account), so the Reader can finish the document.
+ *
+ * 2.100.0, a Reader session's draft (plan 128 phase S, `readerSession.toDocumentConversation`): with `params.conversation`
+ * that conversation is used as is, `readerConnection` and `readerRel` may be null, and no answer is written (`answer`
+ * null: the session is the Reader's side, its answers go through the session's `answer`).
  */
 async function handOverProposedValues(readerConnection, readerRel, params) {
-    if (!readerRel?.accessId)
+    const given = params?.conversation ?? null;
+    if (given != null && given.about !== params.about)
+        throw new errors_ts_1.HDSLibError('handOverProposedValues: the conversation is not about this document', { reason: 'bad-request' });
+    if (given == null && !readerRel?.accessId)
         throw new errors_ts_1.HDSLibError('handOverProposedValues: the Reader relationship\'s accessId is required');
     if (typeof params?.shownAt !== 'number')
         throw new errors_ts_1.HDSLibError('handOverProposedValues: shownAt is required');
@@ -33708,10 +33715,15 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
     const consent = await checkReaderCheckConsent(to.connection);
     if (consent.streamId !== to.streamId)
         throw new errors_ts_1.HDSLibError('handOverProposedValues: not the contact\'s corr- child', { reason: 'no-hand-over-target' });
-    const streams = await (0, conversation_ts_1.conversationStreamsFor)(readerConnection, readerRel.accessId);
-    if (streams == null)
-        throw new errors_ts_1.HDSLibError('handOverProposedValues: no conversation children', { reason: 'no-conversation' });
-    const conv = (0, conversation_ts_1.conversationOf)(await (0, conversation_ts_1.listConversationItems)(readerConnection, streams, { about: params.about }), params.about);
+    let conv;
+    if (given != null)
+        conv = given;
+    else {
+        const streams = await (0, conversation_ts_1.conversationStreamsFor)(readerConnection, readerRel.accessId);
+        if (streams == null)
+            throw new errors_ts_1.HDSLibError('handOverProposedValues: no conversation children', { reason: 'no-conversation' });
+        conv = (0, conversation_ts_1.conversationOf)(await (0, conversation_ts_1.listConversationItems)(readerConnection, streams, { about: params.about }), params.about);
+    }
     const refused = [];
     const accepted = [];
     // D77 (2.98.0): values typed for boxes the Reader did not read, plain adds pointing at the box
@@ -33771,6 +33783,8 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
         const id = found?.id ?? (await to.connection.apiOne('events.create', a.event, 'event')).id;
         sent.push({ candidateId: a.pv.candidateId, correctionId: id });
     }
+    if (given != null)
+        return { answer: null, refused, sent };
     const answer = await (0, conversation_ts_1.answerProposedValues)(readerConnection, readerRel, { about: params.about, candidateIds: [...new Set(sent.map(s => s.candidateId))], action: 'skip', shownAt: params.shownAt });
     return { answer, refused, sent };
 }
@@ -35069,7 +35083,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
-exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
+exports.readerSession = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -35211,6 +35225,8 @@ const correctionIds = __importStar(__webpack_require__(/*! ./cmc/correctionIds.j
 const correctionStreams = __importStar(__webpack_require__(/*! ./cmc/correctionStreams.js */ "./ts/cmc/correctionStreams.ts"));
 const appDescription = __importStar(__webpack_require__(/*! ./appDescription.js */ "./ts/appDescription.ts"));
 exports.appDescription = appDescription;
+const readerSession = __importStar(__webpack_require__(/*! ./reader/session.js */ "./ts/reader/session.ts"));
+exports.readerSession = readerSession;
 const researchEligibility = __importStar(__webpack_require__(/*! ./research/eligibility.js */ "./ts/research/eligibility.ts"));
 exports.researchEligibility = researchEligibility;
 const researchRelationship = __importStar(__webpack_require__(/*! ./research/relationship.js */ "./ts/research/relationship.ts"));
@@ -35320,7 +35336,8 @@ const HDSLib = {
     cmcText: cmcText_ts_1.cmcText,
     appDescription,
     researchEligibility,
-    researchRelationship
+    researchRelationship,
+    readerSession
 };
 exports["default"] = HDSLib;
 
@@ -35581,6 +35598,205 @@ exports.encryption = _encryption;
 // direct `import 'pryv'`, which would be a second unpatched instance with
 // neither the monitor nor the socket.io plugin applied.
 exports.delegation = _delegation;
+
+
+/***/ },
+
+/***/ "./ts/reader/session.ts"
+/*!******************************!*\
+  !*** ./ts/reader/session.ts ***!
+  \******************************/
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.partnerClient = partnerClient;
+exports.sessionClient = sessionClient;
+exports.toDocumentConversation = toDocumentConversation;
+/**
+ * The Reader session client (plan 128 phase S, S4-MIGRATION.md § "The hds-lib session client"): a partner's backend or an
+ * application drives the Reader's sessions server (hds-reader-engine, README § Sessions server) and shows a session's
+ * draft with the conversation components it already has.
+ *
+ * - `partnerClient`: the partner service, with a partner key and, per request, the partner's own CMC grant on her account
+ *   (`source.apiEndpoint`, never kept here): `openCheck` (`POST /partner/v1/checks`, then its GET polled while `reading`),
+ *   `check`, `answer`, `close`.
+ * - `sessionClient`: the session API with an application key: `open`, `submit`, `read`, `draft`, `answer`, `identify`,
+ *   `settleIdentity`, `status`, `close`.
+ * - `toDocumentConversation(view, about)`: a session's draft as hds-lib's `DocumentConversation`, so hds-forms' review
+ *   components and `cmcHandOver.handOverProposedValues({ conversation })` take it as they take today's conversation.
+ *
+ * A step runs in the background on the server (202 / 201 with status `reading`): the verbs that start one poll the draft
+ * every `pollMs` (5 s) until the step is over, at most `timeoutMs` (10 min), then throw `still-reading` with the last
+ * envelope (poll `draft` / `check` later). A refusal throws `HDSLibError` with `innerObject.reason` the server's code
+ * (`key-refused`, `busy`, `person-consent-required`, …) and `status` the HTTP status. Keys go in the `Authorization`
+ * header only, never in a URL or an error; keep them on a backend.
+ */
+const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
+function caller(o, key) {
+    if (typeof o?.baseUrl !== 'string' || o.baseUrl === '')
+        throw new errors_ts_1.HDSLibError('readerSession: baseUrl is required', { reason: 'bad-options' });
+    if (typeof key !== 'string' || key === '')
+        throw new errors_ts_1.HDSLibError('readerSession: a key is required', { reason: 'bad-options' });
+    const base = o.baseUrl.replace(/\/+$/, '');
+    return async (method, path, body, mediaType) => {
+        const headers = { authorization: `Bearer ${key}` };
+        let payload;
+        if (body instanceof Uint8Array) {
+            headers['content-type'] = mediaType ?? 'application/octet-stream';
+            payload = body;
+        }
+        else if (body !== undefined) {
+            headers['content-type'] = 'application/json';
+            payload = JSON.stringify(body);
+        }
+        const res = await (o.fetch ?? globalThis.fetch)(base + path, { method, headers, ...(payload === undefined ? {} : { body: payload }) });
+        let json = null;
+        try {
+            json = await res.json();
+        }
+        catch {
+            json = null;
+        }
+        if (!res.ok || json == null || typeof json !== 'object') {
+            const id = typeof json?.error?.id === 'string' ? json.error.id : 'unexpected-response';
+            throw new errors_ts_1.HDSLibError(`readerSession: ${method} refused (${res.status} ${id})`, { reason: id, status: res.status });
+        }
+        return json;
+    };
+}
+const sleep = async (ms) => { await new Promise(resolve => setTimeout(resolve, ms)); };
+/** While the envelope says `reading`, its draft polled; `still-reading` past the time. */
+async function settled(first, get, defaults, wait = {}) {
+    const timeoutMs = wait.timeoutMs ?? defaults.timeoutMs ?? 600_000;
+    const pollMs = wait.pollMs ?? defaults.pollMs ?? 5000;
+    let e = first;
+    if (timeoutMs <= 0)
+        return e;
+    const t0 = Date.now();
+    while (e?.status === 'reading') {
+        if (Date.now() - t0 >= timeoutMs)
+            throw new errors_ts_1.HDSLibError('readerSession: the step is still running', { reason: 'still-reading', session: e.session, envelope: e });
+        await sleep(pollMs);
+        e = await get();
+    }
+    return e;
+}
+const seg = (s) => {
+    if (typeof s !== 'string' || s === '')
+        throw new errors_ts_1.HDSLibError('readerSession: a session or document id is required', { reason: 'bad-request' });
+    return encodeURIComponent(s);
+};
+function partnerClient(o) {
+    const call = caller(o, o?.partnerKey);
+    const check = async (session) => await call('GET', `/partner/v1/checks/${seg(session)}`);
+    return {
+        openCheck: async (source, opts = {}) => {
+            const { lang, kinds, ...wait } = opts;
+            const first = await call('POST', '/partner/v1/checks', { source, ...(lang === undefined ? {} : { lang }), ...(kinds === undefined ? {} : { kinds }) });
+            return await settled(first, async () => await check(first.session), o, wait);
+        },
+        check,
+        answer: async (session, documentId, source, answers, wait) => {
+            const first = await call('POST', `/partner/v1/checks/${seg(session)}/answers`, { source, documentId, answers });
+            return await settled(first, async () => await check(session), o, wait);
+        },
+        close: async (session) => await call('DELETE', `/partner/v1/checks/${seg(session)}`)
+    };
+}
+function sessionClient(o) {
+    const call = caller(o, o?.key);
+    const doc = (session, documentId) => `/sessions/${seg(session)}/documents/${seg(documentId)}`;
+    const draft = async (session, documentId) => await call('GET', doc(session, documentId));
+    const stepped = async (first, session, documentId, wait) => await settled(first, async () => await draft(session, documentId), o, wait);
+    return {
+        open: async (profile) => await call('POST', '/sessions', profile),
+        submit: async (session, document, wait) => {
+            if (!(document?.bytes instanceof Uint8Array))
+                throw new errors_ts_1.HDSLibError('readerSession: the document\'s bytes are required', { reason: 'bad-request' });
+            const first = await call('POST', `/sessions/${seg(session)}/documents`, document.bytes, document.mediaType);
+            // the same document again resumes a step: a draft, polled like the others
+            const documentId = first?.results?.documentId;
+            return typeof documentId === 'string' ? await stepped(first, session, documentId, wait) : first;
+        },
+        read: async (session, documentId, wait) => await stepped(await call('POST', `${doc(session, documentId)}/read`), session, documentId, wait),
+        draft,
+        answer: async (session, documentId, answers, wait) => await stepped(await call('POST', `${doc(session, documentId)}/answers`, { answers }), session, documentId, wait),
+        identify: async (session, documentId, expected) => await call('POST', `${doc(session, documentId)}/identify`, expected === undefined ? {} : { expected }),
+        settleIdentity: async (session, documentId, decision, wait) => await stepped(await call('POST', `${doc(session, documentId)}/identity`, { decision }), session, documentId, wait),
+        status: async (session) => await call('GET', `/sessions/${seg(session)}`),
+        close: async (session) => await call('DELETE', `/sessions/${seg(session)}`)
+    };
+}
+const DOCUMENT_CODES = new Set(['which-document-kind', 'which-document-date']);
+/**
+ * A session's draft as hds-lib's `DocumentConversation` (pure), so the conversation components (hds-forms' ChartReview,
+ * `nextStep`, …) and `cmcHandOver.handOverProposedValues({ conversation })` take it as they take today's conversation.
+ * `about` is the caller's id of the document (for a partner, her event's id); the anchors keep the session's attachment id
+ * (map it with `HandOverSource.attachments`). Every item is `received`, timed `at` (seconds, default now):
+ * - values → `proposedValues` (the view's `state`, `writtenEventId: null`, `replacedBy` from a value whose `replaces` names it);
+ * - questions → `questions` (`answer: null`: her answers go back through the session's `answer`, never as items);
+ * - `document` → one open proposed document (its candidate from a document question's `candidateId`);
+ * - `identity`: `not-asked` (a session's identity is the application's, through `identify` / `settleIdentity`), `not-mine`
+ *   when the session says so; no answers, no written candidates, no answered dates.
+ */
+function toDocumentConversation(view, about, opts = {}) {
+    if (view == null || !Array.isArray(view.values) || !Array.isArray(view.questions))
+        throw new errors_ts_1.HDSLibError('toDocumentConversation: a DraftView is required', { reason: 'bad-request' });
+    if (typeof about !== 'string' || about === '')
+        throw new errors_ts_1.HDSLibError('toDocumentConversation: about is required', { reason: 'bad-request' });
+    const at = opts.at ?? Math.floor(Date.now() / 1000);
+    const item = (id, kind, content) => ({ id, streamId: '', direction: 'received', kind, about, time: at, created: at, modified: at, content });
+    const replacedBy = new Map();
+    for (const v of view.values)
+        if (typeof v.replaces === 'string' && typeof v.candidateId === 'string')
+            replacedBy.set(v.replaces, v.candidateId);
+    const proposedValues = view.values.filter(v => typeof v.candidateId === 'string').map(v => {
+        const { state, ...rest } = v;
+        return {
+            item: item(v.candidateId, 'proposed-value', { ...rest, kind: 'proposed-value', about }),
+            candidateId: v.candidateId,
+            state: (state ?? 'open'),
+            answer: null,
+            writtenEventId: null,
+            replacedBy: replacedBy.get(v.candidateId) ?? null
+        };
+    });
+    const questions = view.questions.map(q => ({
+        item: item(q.questionId, 'question', {
+            kind: 'question',
+            about,
+            code: q.code,
+            ...(q.candidateId === undefined ? {} : { candidateId: q.candidateId }),
+            ...(q.options === undefined ? {} : { options: q.options }),
+            ...(q.context === undefined ? {} : { context: q.context })
+        }),
+        code: q.code,
+        answerable: q.answerable,
+        answer: null,
+        state: q.state
+    }));
+    const proposedDocuments = [];
+    if (view.document != null) {
+        const candidateId = view.questions.find(q => DOCUMENT_CODES.has(q.code) && typeof q.candidateId === 'string')?.candidateId ?? `${view.documentId}-document`;
+        proposedDocuments.push({ item: item(candidateId, 'proposed-document', { kind: 'proposed-document', about, candidateId, proposal: view.document }), candidateId, state: 'open', answer: null, applied: null, replacedBy: null });
+    }
+    return {
+        about,
+        proposedValues,
+        questions,
+        answers: [],
+        received: [...proposedValues.map(p => p.item), ...proposedDocuments.map(p => p.item), ...questions.map(q => q.item)],
+        writtenCandidates: {},
+        identity: view.identity === 'not-mine' ? 'not-mine' : 'not-asked',
+        documentDate: null,
+        candidateDates: {},
+        proposedDocuments,
+        documentAnswers: {},
+        notices: [...(view.notices ?? [])]
+    };
+}
 
 
 /***/ },
@@ -57853,12 +58069,14 @@ describe('[CFSV] validateFormSpecItemKeys', function () {
 __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
 /* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
-/* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+/* harmony import */ var _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./test-utils/readerSessionDrafts.js */ "./tests/test-utils/readerSessionDrafts.js");
+/* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
 /**
  * Plan 128 D70: a professional hands the values it checked in a Reader draft to the person, as `correction/entry-v1`
  * `add`s on its `corr-` child of her account, after her one-time consent (`readerCheck` on that child). Needs the
  * published pack (HDS_TEST_MODEL_BASE to override).
  */
+
 
 
 
@@ -57960,7 +58178,7 @@ const ferritin = (candidateId, content = 48, over = {}) => ({
   extraction,
   ...over
 });
-const streamOf = (itemKey) => (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().itemsDefs.forKey(itemKey).data.streamId;
+const streamOf = (itemKey) => (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.getModel)().itemsDefs.forKey(itemKey).data.streamId;
 
 /** The professional's Reader conversation (as a person), and her account as the professional's contact reaches it. */
 async function setup (values) {
@@ -57981,7 +58199,7 @@ async function setup (values) {
 describe('[HOV] a professional hands checked values to her (plan 128 D70)', function () {
   before(async function () {
     this.timeout(20000);
-    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().load(`${MODEL_BASE}/pack.json`);
+    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.getModel)().load(`${MODEL_BASE}/pack.json`);
   });
 
   it('[HOV1] an add per value: its day, its value or the correction, no document named; a value with no day refused', async () => {
@@ -58127,6 +58345,28 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(again.sent[0].correctionId, fresh.id);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
+  });
+
+  it('[HOV14] 2.100.0: a Reader session\'s draft handed over as a conversation: no Reader account, no answer written, her box', async () => {
+    const HER = 'ckher0000001';
+    const { her, contact } = await setup([]);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    const at = 1800000000;
+    const view = _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_2__.LAB[1].results;
+    const conversation = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(view, HER, { at });
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { candidateId: 'unknown', action: 'confirm' }];
+    const source = { about: HER, attachments: { [view.values[0].anchor.attachmentId]: 'herAtt' } };
+    const out = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(null, null, { about: HER, decisions, shownAt: at, engines: ENGINES, to, source, conversation });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([out.answer, out.refused, out.sent.length], [null, [{ candidateId: 'unknown', reason: 'unknown-candidate' }], 1]);
+    const add = her.events.get(out.sent[0].correctionId);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(add, { writer: true }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([add.content.itemKey, add.content.corrected.content, add.time, add.content.about], ['body-blood-serum-glucose-fasting', 5.1, 1710244800, HER]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(add.clientData.hdsSourceAnchor, { eventId: HER, attachmentId: 'herAtt', page: 1, bbox: [5, 14, 90, 2] });
+    // a second run finds it; a conversation about another document is refused
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(null, null, { about: HER, decisions: decisions.slice(0, 1), shownAt: at, engines: ENGINES, to, source, conversation })).sent[0].correctionId, add.id);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(null, null, { about: 'other', decisions, shownAt: at, engines: ENGINES, to, conversation }), (err) => err.innerObject?.reason === 'bad-request');
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(null, null, { about: HER, decisions, shownAt: at, engines: ENGINES, to }), /accessId is required/);
   });
 
   describe('[HOV-U] D77: a value typed for a box the Reader did not read', () => {
@@ -67920,6 +68160,199 @@ describe('[QSTX] Questionnaire (Plan 71)', function () {
 
 /***/ },
 
+/***/ "./tests/readerSession.test.js"
+/*!*************************************!*\
+  !*** ./tests/readerSession.test.js ***!
+  \*************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+/* harmony import */ var _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./test-utils/readerSessionDrafts.js */ "./tests/test-utils/readerSessionDrafts.js");
+/**
+ * Plan 128 phase S: the Reader session client. A session's draft as a `DocumentConversation` (the three kinds of draft the
+ * sessions server gives, test-utils/readerSessionDrafts.js), and the partner and session clients against a fake server
+ * (202 / 201 `reading`, then the draft's GET polled; refusals as `HDSLibError` with the server's code, never the key).
+ */
+
+
+
+
+
+const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
+const HER = 'ckher0000001';
+const AT = 1800000000;
+const ENGINES = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.vouchedEnginesFor('hds-bridge-reader');
+
+describe('[RSN] a Reader session\'s draft as a conversation', function () {
+  before(async function () {
+    this.timeout(20000);
+    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().load(`${MODEL_BASE}/pack.json`);
+  });
+
+  it('[RSN1] a lab report: values and questions as items about her document, the line question on its candidate; answered, the re-proposal', () => {
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(_test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results, HER, { at: AT });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(conv.about, HER);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.state, p.item.kind, p.item.about, p.item.content.kind, p.item.content.about, p.writtenEventId]),
+      [['cCzq-KiASmy8KCZlPQzOZlz', 'open', 'proposed-value', HER, 'proposed-value', HER, null]]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(conv.proposedValues[0].item.content.state, undefined, 'the view\'s state is not content');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(conv.proposedValues[0].item.content.printed.label, 'Glucose');
+    const fasting = conv.questions.find(q => q.code === 'is-fasting');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([fasting.item.id, fasting.state, fasting.answerable, fasting.answer, fasting.item.content.candidateId, fasting.item.content.options], ['draft-e3', 'open', true, null, 'cCzq-KiASmy8KCZlPQzOZlz', ['yes', 'no']]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.questions.find(q => q.code === 'is-this-yours').item.content.context.anchor.page, 1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([conv.identity, conv.answers, conv.writtenCandidates, conv.documentDate, conv.proposedDocuments, conv.notices], ['not-asked', [], {}, null, [], []]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(conv.received.length, 3);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(conv.received.every(i => i.direction === 'received' && i.created === AT && i.modified === AT));
+    // without a day the value cannot be handed over; after her answers, the re-proposal can
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(conv, { candidateId: 'cCzq-KiASmy8KCZlPQzOZlz', action: 'confirm' }, { shownAt: AT, engines: ENGINES }), null);
+    const answered = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(_test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[1].results, HER, { at: AT });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(answered.proposedValues.map(p => [p.state, p.item.content.replaces, p.item.content.proposal.itemKey]), [['open', 'cCzq-KiASmy8KCZlPQzOZlz', 'body-blood-serum-glucose-fasting']]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(answered.questions.map(q => q.state), ['answered', 'answered']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(answered, { candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { shownAt: AT, engines: ENGINES }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(answered, { candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { shownAt: AT - 1, engines: ENGINES }), 'changed-since-shown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(answered, { candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { shownAt: AT, engines: ['another'] }), 'engine-not-vouched');
+  });
+
+  it('[RSN2] a chart: a dated grid, its row questions with their box; row 1 dated gives its values; a box not read is not handed over', () => {
+    const read = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(_test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[0].results, HER, { at: AT });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(read.questions.map(q => q.code), ['is-this-yours', 'which-row-date', 'which-row-date']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(read.questions[1].item.content.context.grid, { row: 1, column: 1 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isDatedGrid(read), true);
+    const dated = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(_test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[1].results, HER, { at: AT });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(dated.questions.map(q => q.state), ['open', 'answered', 'open']);
+    const refusals = dated.proposedValues.map(p => [p.item.content.grid.column, _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(dated, { candidateId: p.candidateId, action: 'confirm' }, { shownAt: AT, engines: ENGINES })]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(refusals, [[4, 'status'], [1, null], [2, null], [3, null]]);
+    // a value of a dated grid takes the day of its box, never an answered date
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answeredDateOf(dated, dated.proposedValues[1].candidateId), null);
+  });
+
+  it('[RSN3] a report dated per page: which-page-date on its page; after the document again, the second page\'s values with her day', () => {
+    const read = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(_test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.PAGED[0].results, HER, { at: AT });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isDatedPerPage(read), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(read.questions.find(q => q.code === 'which-page-date').item.content.context.anchor.page, 2);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([_test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.PAGED[1].status, _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.PAGED[1].holdCode], ['on-hold', 'needs-document']);
+    const again = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(_test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.PAGED[2].results, HER, { at: AT });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(again.proposedValues.map(p => [p.item.content.anchor.page, p.item.content.status, p.item.content.proposal?.time ?? null]),
+      [[1, 'clear', 1710244800], [2, 'clear', 1714651200], [2, 'kept-aside', null]]);
+  });
+
+  it('[RSN4] the proposed document, a replaced value, not-mine; a view that is not one refused', () => {
+    const view = {
+      documentId: 'doc-x',
+      values: [
+        { candidateId: 'a', status: 'clear', state: 'open', proposal: { itemKey: 'body-weight', type: 'mass/kg', content: 60, time: AT } },
+        { candidateId: 'b', status: 'clear', state: 'open', replaces: 'a', proposal: { itemKey: 'body-weight', type: 'mass/kg', content: 61, time: AT } }
+      ],
+      questions: [{ questionId: 'q1', code: 'which-document-kind', state: 'open', answerable: true, candidateId: 'pd-1', options: ['laboratory-report'] }],
+      document: { time: AT, kind: 'laboratory-report' },
+      notices: ['dated-by-document']
+    };
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(view, HER, { at: AT });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.replacedBy]), [['a', 'b'], ['b', null]]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.proposedDocuments.map(p => [p.candidateId, p.state, p.item.content.kind, p.item.content.proposal]), [['pd-1', 'open', 'proposed-document', view.document]]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.notices, ['dated-by-document']);
+    const { questions: _q, ...noQuestion } = view;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation({ ...noQuestion, questions: [] }, HER).proposedDocuments[0].candidateId, 'doc-x-document');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation({ ...view, values: [], identity: 'not-mine' }, HER).identity, 'not-mine');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation({ documentId: 'x' }, HER), (e) => e instanceof _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSLibError && e.innerObject.reason === 'bad-request');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.toDocumentConversation(view, ''), (e) => e instanceof _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSLibError);
+  });
+});
+
+/** A fake sessions server: each route answers from `routes` (a function per `METHOD path`), every request recorded. */
+function fakeServer (routes) {
+  const seen = [];
+  const fetch = async (url, init) => {
+    const u = new URL(url);
+    const body = init.body instanceof Uint8Array ? init.body : init.body === undefined ? undefined : JSON.parse(init.body);
+    seen.push({ method: init.method, path: u.pathname, headers: init.headers, body });
+    const route = routes[`${init.method} ${u.pathname}`];
+    const [status, json] = route == null ? [404, { error: { id: 'not-found' } }] : route(body, seen);
+    return new Response(json === undefined ? 'not json' : JSON.stringify(json), { status, headers: { 'content-type': 'application/json' } });
+  };
+  return { fetch, seen };
+}
+
+const KEY = 'app-key-0123456789abcdef';
+const PARTNER_KEY = 'partner-key-0123456789abcd';
+const env = (status, results, extra = {}) => ({ session: 's1', status, results, cost: [], ...extra });
+
+describe('[RSC] the Reader session clients', function () {
+  it('[RSC1] the session API: open, the raw document, a read 202 polled to the draft, an answer, close; the key in the header only', async () => {
+    let polls = 0;
+    const { fetch, seen } = fakeServer({
+      'POST /sessions': () => [201, env('opened', { session: 's1', expiresAt: 1, idleS: 7200, allowed: { kinds: ['laboratory-report'], scopes: [] } })],
+      'POST /sessions/s1/documents': () => [200, env('prepared', { documents: [{ documentId: 'd1', mediaType: 'application/pdf', size: 3 }] })],
+      'POST /sessions/s1/documents/d1/read': () => [202, env('reading', { documentId: 'd1', values: [], questions: [], notices: [] })],
+      'GET /sessions/s1/documents/d1': () => (++polls < 3 ? [200, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results)] : [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results, { cost: [{ task: 'concept-match', calls: 0 }] })]),
+      'POST /sessions/s1/documents/d1/answers': () => [200, env('read', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[1].results)],
+      'DELETE /sessions/s1': () => [200, env('closed', { records: 2 })]
+    });
+    const c = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.sessionClient({ baseUrl: 'https://reader.example/', key: KEY, fetch, pollMs: 0 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await c.open({ subject: 'x' })).results.session, 's1');
+    const bytes = new TextEncoder().encode('%PDF');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await c.submit('s1', { bytes, mediaType: 'application/pdf' })).status, 'prepared');
+    const read = await c.read('s1', 'd1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([read.status, polls, read.cost.length], ['awaiting-answers', 3, 1]);
+    const answered = await c.answer('s1', 'd1', [{ questionId: 'draft-e3', action: 'choose', option: 'yes' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(answered.status, 'read');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await c.close('s1')).results.records, 2);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(seen.every(r => r.headers.authorization === `Bearer ${KEY}` && !r.path.includes(KEY)));
+    const sub = seen.find(r => r.path === '/sessions/s1/documents');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([sub.headers['content-type'], sub.body], ['application/pdf', bytes]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(seen.find(r => r.path.endsWith('/answers')).body, { answers: [{ questionId: 'draft-e3', action: 'choose', option: 'yes' }] });
+  });
+
+  it('[RSC2] the partner service: a check 201 reading polled to the draft; answers with the source; close', async () => {
+    let polls = 0;
+    const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
+    const { fetch, seen } = fakeServer({
+      'POST /partner/v1/checks': () => [201, env('reading', { documentId: 'd1', values: [], questions: [], notices: [] })],
+      'GET /partner/v1/checks/s1': () => (++polls < 2 ? [200, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[0].results)] : [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[polls > 2 ? 1 : 0].results)]),
+      'POST /partner/v1/checks/s1/answers': () => [202, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[0].results)],
+      'DELETE /partner/v1/checks/s1': () => [200, env('closed', { records: 1 })]
+    });
+    const p = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    const checked = await p.openCheck(source, { lang: 'fr' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([checked.status, checked.results.questions.length], ['awaiting-answers', 3]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(seen[0].body, { source, lang: 'fr' });
+    const answered = await p.answer('s1', 'd1', source, [{ questionId: 'draft-e3', action: 'confirm', day: '2026-03-01' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(answered.results.changes?.values.length, 3);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(seen.find(r => r.method === 'POST' && r.path.endsWith('/answers')).body, { source, documentId: 'd1', answers: [{ questionId: 'draft-e3', action: 'confirm', day: '2026-03-01' }] });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await p.close('s1')).status, 'closed');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(seen.every(r => r.headers.authorization === `Bearer ${PARTNER_KEY}`));
+  });
+
+  it('[RSC3] refusals carry the server\'s code and status, never the key; still reading past the time; no polling with timeoutMs 0', async () => {
+    const { fetch } = fakeServer({
+      'POST /partner/v1/checks': (body) => (body.source.eventId === 'none' ? [404, { error: { id: 'document-not-found' } }] : [403, { error: { id: 'person-consent-required' } }]),
+      'GET /partner/v1/checks/s1': () => [200, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results)],
+      'DELETE /partner/v1/checks/s2': () => [502, undefined]
+    });
+    const p = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
+    const refused = async (promise, reason, status) => {
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(promise, (e) => e instanceof _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSLibError && e.innerObject.reason === reason && e.innerObject.status === status && !e.message.includes(PARTNER_KEY));
+    };
+    await refused(p.openCheck(source), 'person-consent-required', 403);
+    await refused(p.openCheck({ ...source, eventId: 'none' }), 'document-not-found', 404);
+    await refused(p.close('s2'), 'unexpected-response', 502);
+    const slow = fakeServer({ 'POST /sessions/s1/documents/d1/read': () => [202, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results)], 'GET /sessions/s1/documents/d1': () => [200, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results)] });
+    const c = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.sessionClient({ baseUrl: 'https://reader.example', key: KEY, fetch: slow.fetch, pollMs: 1, timeoutMs: 5 });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(c.read('s1', 'd1'), (e) => e.innerObject.reason === 'still-reading' && e.innerObject.envelope.status === 'reading' && e.innerObject.session === 's1');
+    const once = await c.read('s1', 'd1', { timeoutMs: 0 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(once.status, 'reading');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.sessionClient({ baseUrl: 'https://reader.example', key: '' }), (e) => e.innerObject.reason === 'bad-options');
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(c.draft('', 'd1'), (e) => e.innerObject.reason === 'bad-request');
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/reminders.test.js"
 /*!*********************************!*\
   !*** ./tests/reminders.test.js ***!
@@ -70030,6 +70463,860 @@ function getNewUserId (startWith = 'x') {
 
 /***/ },
 
+/***/ "./tests/test-utils/readerSessionDrafts.js"
+/*!*************************************************!*\
+  !*** ./tests/test-utils/readerSessionDrafts.js ***!
+  \*************************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   CHART: () => (/* binding */ CHART),
+/* harmony export */   LAB: () => (/* binding */ LAB),
+/* harmony export */   PAGED: () => (/* binding */ PAGED)
+/* harmony export */ });
+/**
+ * Reader session drafts (plan 128 phase S), as the sessions server answers them: generated by hds-reader-engine 0.48.0's
+ * session library over its tests' reading arms (tests/s4.test.ts and session.test.ts shapes). Synthetic documents only,
+ * no person. Each is the envelopes of one session, in order; session ids and cost records left out.
+ */
+
+/** a lab report with a line question (is-fasting): the read, then her answers (confirm, choose yes). */
+const LAB = [
+  {
+    session: 'session-1',
+    status: 'awaiting-answers',
+    results: {
+      documentId: 'doc-XB_AT4OELxTeTZpzBA-7TS',
+      values: [
+        {
+          anchor: {
+            bbox: [
+              5,
+              14,
+              90,
+              2
+            ],
+            page: 1,
+            eventId: 'doc-XB_AT4OELxTeTZpzBA-7TS',
+            attachmentId: 'att-doc-XB_AT4OELxTeTZpzBA-7TS'
+          },
+          status: 'check',
+          printed: {
+            unit: 'mmol/l',
+            label: 'Glucose',
+            value: '5.1',
+            section: 'PROFIL À JEUN',
+            refRange: '3.9 - 5.5'
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          askOneByOne: true,
+          candidateId: 'cCzq-KiASmy8KCZlPQzOZlz',
+          state: 'open'
+        }
+      ],
+      questions: [
+        {
+          questionId: 'draft-e2',
+          code: 'is-this-yours',
+          state: 'open',
+          answerable: true,
+          context: {
+            anchor: {
+              bbox: [
+                5,
+                5,
+                90,
+                2
+              ],
+              page: 1,
+              eventId: 'doc-XB_AT4OELxTeTZpzBA-7TS',
+              attachmentId: 'att-doc-XB_AT4OELxTeTZpzBA-7TS'
+            }
+          }
+        },
+        {
+          questionId: 'draft-e3',
+          code: 'is-fasting',
+          state: 'open',
+          answerable: true,
+          candidateId: 'cCzq-KiASmy8KCZlPQzOZlz',
+          options: [
+            'yes',
+            'no'
+          ]
+        }
+      ],
+      notices: []
+    },
+    cost: []
+  },
+  {
+    session: 'session-1',
+    status: 'read',
+    results: {
+      documentId: 'doc-XB_AT4OELxTeTZpzBA-7TS',
+      values: [
+        {
+          anchor: {
+            bbox: [
+              5,
+              14,
+              90,
+              2
+            ],
+            page: 1,
+            eventId: 'doc-XB_AT4OELxTeTZpzBA-7TS',
+            attachmentId: 'att-doc-XB_AT4OELxTeTZpzBA-7TS'
+          },
+          status: 'check',
+          printed: {
+            unit: 'mmol/l',
+            label: 'Glucose',
+            value: '5.1',
+            section: 'PROFIL À JEUN',
+            refRange: '3.9 - 5.5'
+          },
+          proposal: {
+            time: 1710244800,
+            type: 'concentration/mmol-l',
+            content: 5.1,
+            itemKey: 'body-blood-serum-glucose-fasting',
+            clientData: {
+              hdsRefRange: {
+                text: '3.9 - 5.5',
+                lowerLimit: 3.9,
+                upperLimit: 5.5
+              },
+              hdsTimePrecision: 'day'
+            }
+          },
+          replaces: 'cCzq-KiASmy8KCZlPQzOZlz',
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'cUHmS_nHpq3c2k93CecMXIZ',
+          state: 'open'
+        }
+      ],
+      questions: [
+        {
+          questionId: 'draft-e2',
+          code: 'is-this-yours',
+          state: 'answered',
+          answerable: true,
+          context: {
+            anchor: {
+              bbox: [
+                5,
+                5,
+                90,
+                2
+              ],
+              page: 1,
+              eventId: 'doc-XB_AT4OELxTeTZpzBA-7TS',
+              attachmentId: 'att-doc-XB_AT4OELxTeTZpzBA-7TS'
+            }
+          }
+        },
+        {
+          questionId: 'draft-e3',
+          code: 'is-fasting',
+          state: 'answered',
+          answerable: true,
+          candidateId: 'cCzq-KiASmy8KCZlPQzOZlz',
+          options: [
+            'yes',
+            'no'
+          ]
+        }
+      ],
+      notices: [],
+      changes: {
+        values: [
+          'cUHmS_nHpq3c2k93CecMXIZ'
+        ],
+        questions: []
+      }
+    },
+    cost: []
+  }
+];
+
+/** a chart read per row: the read (row questions, one box not read), then row 1 dated. */
+const CHART = [
+  {
+    session: 'session-1',
+    status: 'awaiting-answers',
+    results: {
+      documentId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+      values: [
+        {
+          grid: {
+            row: 1,
+            column: 4
+          },
+          anchor: {
+            bbox: [
+              8,
+              10,
+              2,
+              8
+            ],
+            page: 1,
+            eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+            attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+          },
+          reason: 'not-read',
+          status: 'unmapped',
+          printed: {
+            label: '4'
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'gb63VUJUmt_bEgJeiXu6TuI',
+          state: 'open'
+        }
+      ],
+      questions: [
+        {
+          questionId: 'draft-e2',
+          code: 'is-this-yours',
+          state: 'open',
+          answerable: true
+        },
+        {
+          questionId: 'draft-e3',
+          code: 'which-row-date',
+          state: 'open',
+          answerable: true,
+          context: {
+            grid: {
+              row: 1,
+              column: 1
+            },
+            anchor: {
+              bbox: [
+                2,
+                10,
+                2,
+                8
+              ],
+              page: 1,
+              eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+              attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+            }
+          }
+        },
+        {
+          questionId: 'draft-e4',
+          code: 'which-row-date',
+          state: 'open',
+          answerable: true,
+          context: {
+            grid: {
+              row: 2,
+              column: 1
+            },
+            anchor: {
+              bbox: [
+                2,
+                20,
+                2,
+                8
+              ],
+              page: 1,
+              eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+              attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+            }
+          }
+        }
+      ],
+      notices: []
+    },
+    cost: []
+  },
+  {
+    session: 'session-1',
+    status: 'awaiting-answers',
+    results: {
+      documentId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+      values: [
+        {
+          grid: {
+            row: 1,
+            column: 4
+          },
+          anchor: {
+            bbox: [
+              8,
+              10,
+              2,
+              8
+            ],
+            page: 1,
+            eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+            attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+          },
+          reason: 'not-read',
+          status: 'unmapped',
+          printed: {
+            label: '4'
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'gb63VUJUmt_bEgJeiXu6TuI',
+          state: 'open'
+        },
+        {
+          grid: {
+            row: 1,
+            column: 1
+          },
+          anchor: {
+            bbox: [
+              2,
+              10,
+              2,
+              8
+            ],
+            page: 1,
+            eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+            attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+          },
+          status: 'check',
+          printed: {
+            label: '1',
+            value: '10KL X2'
+          },
+          proposal: {
+            time: 1772366400,
+            type: 'vulva-mucus-inspect/9d-vector',
+            content: {
+              source: {
+                key: 'creighton',
+                sourceData: '10KL',
+                annotations: {
+                  frequency: 'X2'
+                },
+                modelVersion: 'v1',
+                engineVersion: 'v1'
+              },
+              vectors: {
+                color: 0.5,
+                wetness: 1,
+                sensation: 1,
+                lubricative: 1,
+                mucusVolume: 0.85,
+                threadiness: 1,
+                transparency: 0.9,
+                stretchability: 1,
+                densityFluidity: 0.85
+              }
+            },
+            itemKey: 'body-vulva-mucus-inspect',
+            clientData: {
+              hdsTimePrecision: 'day'
+            }
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'g4JPpBxdrKxCdW7I1MCwsRf',
+          state: 'open'
+        },
+        {
+          grid: {
+            row: 1,
+            column: 2
+          },
+          anchor: {
+            bbox: [
+              4,
+              10,
+              2,
+              8
+            ],
+            page: 1,
+            eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+            attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+          },
+          status: 'check',
+          printed: {
+            label: '2',
+            value: 'M'
+          },
+          proposal: {
+            time: 1772452800,
+            type: 'ratio/proportion',
+            content: 0.55,
+            itemKey: 'body-vulva-bleeding',
+            clientData: {
+              hdsTimePrecision: 'day'
+            }
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'gTG_OqLPcQObmPrsM52JQ_P',
+          state: 'open'
+        },
+        {
+          grid: {
+            row: 1,
+            column: 3
+          },
+          anchor: {
+            bbox: [
+              6,
+              10,
+              2,
+              8
+            ],
+            page: 1,
+            eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+            attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+          },
+          status: 'check',
+          printed: {
+            label: '3',
+            value: 'P'
+          },
+          proposal: {
+            time: 1772539200,
+            type: 'activity/plain',
+            content: null,
+            itemKey: 'fertility-cycles-peak-day',
+            clientData: {
+              hdsTimePrecision: 'day'
+            }
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'gp0YgTCmQUEa8pVYUtzEziy',
+          state: 'open'
+        }
+      ],
+      questions: [
+        {
+          questionId: 'draft-e2',
+          code: 'is-this-yours',
+          state: 'open',
+          answerable: true
+        },
+        {
+          questionId: 'draft-e3',
+          code: 'which-row-date',
+          state: 'answered',
+          answerable: true,
+          context: {
+            grid: {
+              row: 1,
+              column: 1
+            },
+            anchor: {
+              bbox: [
+                2,
+                10,
+                2,
+                8
+              ],
+              page: 1,
+              eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+              attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+            }
+          }
+        },
+        {
+          questionId: 'draft-e4',
+          code: 'which-row-date',
+          state: 'open',
+          answerable: true,
+          context: {
+            grid: {
+              row: 2,
+              column: 1
+            },
+            anchor: {
+              bbox: [
+                2,
+                20,
+                2,
+                8
+              ],
+              page: 1,
+              eventId: 'doc-zfPO_n7GJT0ctIKKtlTaa-',
+              attachmentId: 'att-doc-zfPO_n7GJT0ctIKKtlTaa-'
+            }
+          }
+        }
+      ],
+      notices: [],
+      changes: {
+        values: [
+          'g4JPpBxdrKxCdW7I1MCwsRf',
+          'gTG_OqLPcQObmPrsM52JQ_P',
+          'gp0YgTCmQUEa8pVYUtzEziy'
+        ],
+        questions: []
+      }
+    },
+    cost: []
+  }
+];
+
+/** a report dated per page: the read, her page day (needs-document: the text layer is not held), the document again. */
+const PAGED = [
+  {
+    session: 'session-1',
+    status: 'awaiting-answers',
+    results: {
+      documentId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+      values: [
+        {
+          anchor: {
+            bbox: [
+              5,
+              17,
+              90,
+              2
+            ],
+            page: 1,
+            eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+            attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+          },
+          status: 'clear',
+          printed: {
+            unit: 'µg/l',
+            label: 'Ferritine',
+            value: '12',
+            section: 'BIOCHIMIE (sérum)'
+          },
+          proposal: {
+            time: 1710244800,
+            type: 'concentration/ug-l',
+            content: 12,
+            itemKey: 'body-blood-serum-ferritin',
+            clientData: {
+              hdsTimePrecision: 'day'
+            }
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'c4zYixWw9rcxaDbfcj8YLN6',
+          state: 'open'
+        }
+      ],
+      questions: [
+        {
+          questionId: 'draft-e2',
+          code: 'is-this-yours',
+          state: 'open',
+          answerable: true,
+          context: {
+            anchor: {
+              bbox: [
+                5,
+                5,
+                90,
+                5
+              ],
+              page: 1,
+              eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+              attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+            }
+          }
+        },
+        {
+          questionId: 'draft-e3',
+          code: 'which-page-date',
+          state: 'open',
+          answerable: true,
+          context: {
+            anchor: {
+              page: 2,
+              eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+              attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+            }
+          }
+        }
+      ],
+      notices: []
+    },
+    cost: []
+  },
+  {
+    session: 'session-1',
+    status: 'on-hold',
+    holdCode: 'needs-document',
+    results: {
+      documentId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+      values: [
+        {
+          anchor: {
+            bbox: [
+              5,
+              17,
+              90,
+              2
+            ],
+            page: 1,
+            eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+            attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+          },
+          status: 'clear',
+          printed: {
+            unit: 'µg/l',
+            label: 'Ferritine',
+            value: '12',
+            section: 'BIOCHIMIE (sérum)'
+          },
+          proposal: {
+            time: 1710244800,
+            type: 'concentration/ug-l',
+            content: 12,
+            itemKey: 'body-blood-serum-ferritin',
+            clientData: {
+              hdsTimePrecision: 'day'
+            }
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'c4zYixWw9rcxaDbfcj8YLN6',
+          state: 'open'
+        }
+      ],
+      questions: [
+        {
+          questionId: 'draft-e2',
+          code: 'is-this-yours',
+          state: 'open',
+          answerable: true,
+          context: {
+            anchor: {
+              bbox: [
+                5,
+                5,
+                90,
+                5
+              ],
+              page: 1,
+              eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+              attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+            }
+          }
+        },
+        {
+          questionId: 'draft-e3',
+          code: 'which-page-date',
+          state: 'answered',
+          answerable: true,
+          context: {
+            anchor: {
+              page: 2,
+              eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+              attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+            }
+          }
+        }
+      ],
+      notices: [],
+      changes: {
+        values: [],
+        questions: []
+      }
+    },
+    cost: []
+  },
+  {
+    session: 'session-1',
+    status: 'awaiting-answers',
+    results: {
+      documentId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+      values: [
+        {
+          anchor: {
+            bbox: [
+              5,
+              17,
+              90,
+              2
+            ],
+            page: 1,
+            eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+            attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+          },
+          status: 'clear',
+          printed: {
+            unit: 'µg/l',
+            label: 'Ferritine',
+            value: '12',
+            section: 'BIOCHIMIE (sérum)'
+          },
+          proposal: {
+            time: 1710244800,
+            type: 'concentration/ug-l',
+            content: 12,
+            itemKey: 'body-blood-serum-ferritin',
+            clientData: {
+              hdsTimePrecision: 'day'
+            }
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'c4zYixWw9rcxaDbfcj8YLN6',
+          state: 'open'
+        },
+        {
+          anchor: {
+            bbox: [
+              5,
+              14,
+              90,
+              2
+            ],
+            page: 2,
+            eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+            attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+          },
+          status: 'clear',
+          printed: {
+            unit: 'µg/l',
+            label: 'Ferritine',
+            value: '30',
+            section: 'BIOCHIMIE (sérum)'
+          },
+          proposal: {
+            time: 1714651200,
+            type: 'concentration/ug-l',
+            content: 30,
+            itemKey: 'body-blood-serum-ferritin',
+            clientData: {
+              hdsTimePrecision: 'day'
+            }
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          candidateId: 'c8qK55MoPMPSuC0hFbEHZsq',
+          state: 'open'
+        },
+        {
+          anchor: {
+            bbox: [
+              5,
+              17,
+              90,
+              2
+            ],
+            page: 2,
+            eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+            attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+          },
+          reason: 'no-item',
+          status: 'kept-aside',
+          printed: {
+            unit: 'mg/l',
+            label: 'Vitamine Z',
+            value: '3',
+            section: 'BIOCHIMIE (sérum)'
+          },
+          extraction: {
+            engine: 'hds-reader',
+            backend: 'text-layer',
+            kbVersion: '0.0.0',
+            engineVersion: '0.2.0'
+          },
+          requestKey: 'other|label:fr:vitamine-z',
+          candidateId: 'cdOLCawBD2QmwGzuzzGYxhV',
+          state: 'open'
+        }
+      ],
+      questions: [
+        {
+          questionId: 'draft-e2',
+          code: 'is-this-yours',
+          state: 'open',
+          answerable: true,
+          context: {
+            anchor: {
+              bbox: [
+                5,
+                5,
+                90,
+                5
+              ],
+              page: 1,
+              eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+              attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+            }
+          }
+        },
+        {
+          questionId: 'draft-e3',
+          code: 'which-page-date',
+          state: 'answered',
+          answerable: true,
+          context: {
+            anchor: {
+              page: 2,
+              eventId: 'doc-P8jSgobfKYZGJL-xZxjC1L',
+              attachmentId: 'att-doc-P8jSgobfKYZGJL-xZxjC1L'
+            }
+          }
+        }
+      ],
+      notices: []
+    },
+    cost: []
+  }
+];
+
+
+/***/ },
+
 /***/ "./tests/toolkitStreamAutoCreate.test.js"
 /*!***********************************************!*\
   !*** ./tests/toolkitStreamAutoCreate.test.js ***!
@@ -70681,73 +71968,75 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _cmcConversation_test_js__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! ./cmcConversation.test.js */ "./tests/cmcConversation.test.js");
 /* harmony import */ var _cmcConversationExisting_test_js__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! ./cmcConversationExisting.test.js */ "./tests/cmcConversationExisting.test.js");
 /* harmony import */ var _cmcHandOver_test_js__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ./cmcHandOver.test.js */ "./tests/cmcHandOver.test.js");
-/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
-/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
-/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
-/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
-/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
-/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
-/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
-/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
-/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
-/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
-/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
-/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
-/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
-/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
-/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
-/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
-/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
-/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
-/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
-/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
-/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
-/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
-/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
-/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
-/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
-/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
-/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
-/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
-/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
-/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
-/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
-/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
-/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
-/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
-/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
-/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
-/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
-/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _readerSession_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./readerSession.test.js */ "./tests/readerSession.test.js");
+/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
+/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
+/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
+/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
+/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
+/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
+/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
+/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
+/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
+/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
+/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
+/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
+/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
+/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
+/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
+/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
+/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
+/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
+/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
+/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
+/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
+/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
+/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
+/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
+/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
+/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
+/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
+/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
+/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
+/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
+/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
+/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
+/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
+/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
+/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
+/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
+/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
+/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 

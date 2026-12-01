@@ -230,6 +230,42 @@ steps, deleting it to go back to the rule) is the app's.
 | `shift` | the rule's shift with its counted `highs` (times), `null` before the shift and for `manual`; counted against the rule's line, not a moved one |
 | `cycleStart` / `cycleEnd` | first second of the start day / of the next start day (`null` while open) |
 
+## HDS Reader sessions (`readerSession`)
+
+A client of HDS Reader's sessions server (plan 128 phase S; hds-reader-engine README § Sessions server). Keys belong on a
+backend: never ship a partner or application key in a page.
+
+```javascript
+const { readerSession, cmcHandOver, cmcConversation } = HDSLib;
+
+// a partner: her document through the partner's own CMC grant on her account (her consent on its corr- child first)
+const checks = readerSession.partnerClient({ baseUrl: 'https://demo-reader-s.datasafe.dev', partnerKey });
+const source = { apiEndpoint: herGrantApiEndpoint, eventId: herDocumentEventId };
+let draft = await checks.openCheck(source);              // 201 `reading`, polled until read
+const conversation = readerSession.toDocumentConversation(draft.results, herDocumentEventId);
+// … the review components show `conversation`; her answers go back to the session:
+draft = await checks.answer(draft.session, draft.results.documentId, source, [{ questionId, action: 'confirm', day: '2026-03-01' }]);
+// the values checked go to her as corrections, as in D70, with no Reader account
+await cmcHandOver.handOverProposedValues(null, null, {
+  about: herDocumentEventId, conversation: readerSession.toDocumentConversation(draft.results, herDocumentEventId, { at: shownAt }),
+  decisions, shownAt, engines: cmcConversation.vouchedEnginesFor('hds-bridge-reader'), to,
+  source: { about: herDocumentEventId, attachments: { [sessionAttachmentId]: herAttachmentId } }
+});
+await checks.close(draft.session);
+```
+
+- `sessionClient({ baseUrl, key })`: the session API with an application key: `open(profile)`, `submit(session, { bytes,
+  mediaType })`, `read`, `draft`, `answer`, `identify`, `settleIdentity`, `status`, `close`.
+- A verb that starts a step (`openCheck`, `answer`, `read`, `submit` again, `settleIdentity`) polls the draft every
+  `pollMs` (5000) for at most `timeoutMs` (600 000; 0 returns the `reading` envelope as is). Past it: `HDSLibError`
+  `still-reading`, with `innerObject.envelope`; poll `check` / `draft` later.
+- A refusal: `HDSLibError`, `innerObject.reason` the server's code (`key-refused`, `partner-key-refused`,
+  `person-consent-required`, `no-correction-child`, `document-not-found`, `busy`, `closed`, …), `innerObject.status` the
+  HTTP status.
+- `toDocumentConversation(view, about, { at })`: pure. The items are `received`, timed `at` (pass the time the draft was
+  shown as `shownAt`); `answer` is null on every question (her answers are the session's), `identity` `not-asked`. A
+  value's anchor keeps the session's attachment id (`att-doc-…`): map it to hers in `HandOverSource.attachments`.
+
 ## Logger
 
 Configurable logging. Default logger outputs to console.
