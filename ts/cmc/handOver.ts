@@ -324,6 +324,11 @@ export async function handOverProposedValues (
   const to = params.to;
   if (to?.connection == null || !isCorrectionStreamId(to.streamId)) throw new HDSLibError('handOverProposedValues: `to` needs the contact\'s connection and its corr- child', { reason: 'no-hand-over-target' });
   if (!(PROFESSIONAL_ROLES as readonly string[]).includes(to.authorRole)) throw new HDSLibError(`handOverProposedValues: unknown role ${to.authorRole}`, { reason: 'invalid-role' });
+  // 2.95.2: no vouched engine refuses every value (R9) one by one: said once, loudly (a hand-built relationship without
+  // its appCode gives `vouchedEnginesFor` nothing)
+  if (!Array.isArray(params.engines) || params.engines.length === 0) {
+    throw new HDSLibError('handOverProposedValues: no vouched engine (pass vouchedEnginesFor(readerRel.appCode); is appCode set?)', { reason: 'no-vouched-engine' });
+  }
   const consent = await checkReaderCheckConsent(to.connection);
   if (consent.streamId !== to.streamId) throw new HDSLibError('handOverProposedValues: not the contact\'s corr- child', { reason: 'no-hand-over-target' });
   const streams = await conversationStreamsFor(readerConnection, readerRel.accessId);

@@ -8,6 +8,14 @@
   no longer ships `eslint-plugin-import-x`, so the two `import-x/export` disable directives in `ts/patchedPryv.ts` are
   gone (comment-only change). `npm audit` goes from 16 findings to 9.
 
+## [2.95.2] - 2026-12-01
+
+### Fixed
+
+- **`cmcHandOver.handOverProposedValues` refuses an empty engine list at once** (`no-vouched-engine`, B-2026-12-01-13,
+  plan 128 D70): a hand-built Reader relationship without its `appCode` gave `vouchedEnginesFor` nothing, and every value
+  was refused one by one (R9) with nothing said but a count. Nothing is written. `[HOV8]`.
+
 ## [2.95.1] - 2026-12-01
 
 ### Fixed
