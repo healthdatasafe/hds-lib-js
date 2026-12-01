@@ -199,8 +199,7 @@ export async function releaseUnclaimedCorrectionStreams (connection: pryv.Connec
       if ((events ?? []).length > 0) continue;
       for (let i = 0; i < 2; i++) {
         try {
-          // pryv's typings know `streams.delete` by its first answer only
-          await (connection.apiOne as any)('streams.delete', { id, mergeEventsWithParent: false });
+          await connection.apiOne('streams.delete', { id, mergeEventsWithParent: false });
         } catch (e) {
           if (pryvErrorCode(e) !== 'unknown-resource') throw e;
           break;

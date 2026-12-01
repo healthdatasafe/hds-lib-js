@@ -919,7 +919,7 @@ async function holdsEvents (connection: pryv.Connection, streamId: string): Prom
 async function deleteShareStream (connection: pryv.Connection, streamId: string): Promise<void> {
   for (let i = 0; i < 2; i++) {
     try {
-      await connection.apiOne('streams.delete', { id: streamId, mergeEventsWithParent: false } as any);
+      await connection.apiOne('streams.delete', { id: streamId, mergeEventsWithParent: false });
     } catch (e) {
       if (pryvErrorCode(e) !== 'unknown-resource') throw e;
     }
