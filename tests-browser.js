@@ -33293,6 +33293,11 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
         throw new errors_ts_1.HDSLibError('handOverProposedValues: `to` needs the contact\'s connection and its corr- child', { reason: 'no-hand-over-target' });
     if (!corrections_ts_1.PROFESSIONAL_ROLES.includes(to.authorRole))
         throw new errors_ts_1.HDSLibError(`handOverProposedValues: unknown role ${to.authorRole}`, { reason: 'invalid-role' });
+    // 2.95.2: no vouched engine refuses every value (R9) one by one: said once, loudly (a hand-built relationship without
+    // its appCode gives `vouchedEnginesFor` nothing)
+    if (!Array.isArray(params.engines) || params.engines.length === 0) {
+        throw new errors_ts_1.HDSLibError('handOverProposedValues: no vouched engine (pass vouchedEnginesFor(readerRel.appCode); is appCode set?)', { reason: 'no-vouched-engine' });
+    }
     const consent = await checkReaderCheckConsent(to.connection);
     if (consent.streamId !== to.streamId)
         throw new errors_ts_1.HDSLibError('handOverProposedValues: not the contact\'s corr- child', { reason: 'no-hand-over-target' });
@@ -57538,6 +57543,16 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
     c = await conv();
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, adds, CORR).has('c3'), 'still open');
+  });
+
+  it('[HOV8] no vouched engine (a relationship without its appCode): refused at once, nothing written', async () => {
+    const { pro, rel, her, contact } = await setup([ferritin('c1', 48)]);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'other' };
+    for (const engines of [[], undefined, _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.vouchedEnginesFor(undefined)]) {
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines, to }), (err) => err.innerObject?.reason === 'no-vouched-engine');
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 0);
   });
 
   it('[HOV4] refusals as her app\'s, but no identity gate: changed since shown, not-mine, another engine, an invalid correction', async () => {
