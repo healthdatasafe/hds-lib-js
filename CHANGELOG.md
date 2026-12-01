@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [2.99.0] - 2026-12-01
+
+### Added
+
+- **Vaccinations read** (data-model 4.65.0, plan 133 Part C). `eventToShortText` reads an `immunization/coded-v1`
+  event as its vaccine, then its lot when the record has one: "MMR (lot AB123)". The vaccine's label, else its first
+  coding's display; never the bare code. New exports `IMMUNIZATION_CODED`, `immunizationText`. Tests `[IMMZ]`.
+
 ## [2.98.0] - 2026-12-01
 
 ### Added
