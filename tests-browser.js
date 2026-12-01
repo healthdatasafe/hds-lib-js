@@ -23114,7 +23114,7 @@ exports.MonitorScope = MonitorScope;
 /*!******************************!*\
   !*** ./ts/appDescription.ts ***!
   \******************************/
-(__unused_webpack_module, exports) {
+(__unused_webpack_module, exports, __webpack_require__) {
 
 "use strict";
 
@@ -23127,8 +23127,12 @@ exports.MonitorScope = MonitorScope;
  * accept event, read through `clientData.cmc.acceptEventId`). Pure but for `loadAppManifest` (one fetch per URL per
  * session, never throws), `manifestPointerOfAccess` (reads the accept event) and `mirrorAppPointerOnAcceptEvent`.
  * The words shown around a description ("not listed by Health Data Safe") are the apps'.
+ *
+ * Also the CMC requester's profile (plan 147): `profileEndpointOf`, `readRequesterProfile` (person-side, binding-
+ * checked) and `ensureProfileShare` (requester-side).
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MAX_PROFILE_PICTURE_BYTES = exports.PROFILE_SHARE_STREAMS = exports.PROFILE_SHARE_NAME = void 0;
 exports.manifestPointerOf = manifestPointerOf;
 exports.parseAppManifest = parseAppManifest;
 exports.loadAppManifest = loadAppManifest;
@@ -23141,6 +23145,11 @@ exports.manifestPointerOfAccess = manifestPointerOfAccess;
 exports.mirrorAppPointerOnAcceptEvent = mirrorAppPointerOnAcceptEvent;
 exports.requesterNameOfAccept = requesterNameOfAccept;
 exports.mirrorRequesterMetaOnAcceptEvent = mirrorRequesterMetaOnAcceptEvent;
+exports.profileEndpointOf = profileEndpointOf;
+exports.readRequesterProfile = readRequesterProfile;
+exports._resetRequesterProfileReads = _resetRequesterProfileReads;
+exports.ensureProfileShare = ensureProfileShare;
+const getAttachmentUrl_ts_1 = __webpack_require__(/*! ./toolkit/getAttachmentUrl.js */ "./ts/toolkit/getAttachmentUrl.ts");
 const MAX_URL = 2048;
 const MAX_BYTES = 64 * 1024;
 const TIMEOUT_MS = 5000;
@@ -23404,24 +23413,151 @@ function requesterNameOfAccept(content) {
  * relationship). Writes nothing (and returns false) when there is nothing to keep. Supersedes
  * `mirrorAppPointerOnAcceptEvent`.
  */
-async function mirrorRequesterMetaOnAcceptEvent(connection, acceptEventId, requesterMeta) {
+async function mirrorRequesterMetaOnAcceptEvent(connection, acceptEventId, requesterMeta, 
+/** `profileBound: true` once `readRequesterProfile` read the invite's `hdsProfile` (binding passed): only then is it mirrored */
+opts) {
     const meta = requesterMeta;
-    let add;
+    const add = {};
     if (meta?.hdsApp != null) {
         const manifest = manifestPointerOf(meta);
-        if (!manifest)
-            return false;
-        add = { hdsApp: { manifest } };
+        if (manifest)
+            add.hdsApp = { manifest };
     }
     else {
         const requesterName = personName(meta?.displayName);
-        if (!requesterName)
-            return false;
-        add = { requesterName };
+        if (requesterName)
+            add.requesterName = requesterName;
     }
+    const profile = opts?.profileBound === true ? profileEndpointOf(meta) : null;
+    if (profile)
+        add.hdsProfile = { apiEndpoint: profile };
+    if (Object.keys(add).length === 0)
+        return false;
     const current = await connection.apiOne('events.getOne', { id: acceptEventId }, 'event');
     await connection.apiOne('events.update', { id: acceptEventId, update: { content: { ...(current?.content ?? {}), ...add } } }, 'event');
     return true;
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// The requester's profile (APP-DESCRIPTION.md § The requester's profile, plan 147): a CMC requester (a group or a user
+// account) points its invites at a `shared` read access on its `profile-display-name` and `profile-avatar`, as
+// `requesterMeta.hdsProfile = { apiEndpoint }`, mirrored as `content.hdsProfile` on her accept event. Opt-in.
+/** The access name `ensureProfileShare` gives the requester's profile share */
+exports.PROFILE_SHARE_NAME = 'hds-requester-profile';
+/** The two streams the share reads: never `profile` itself, which also holds the account's name, birth date and sex */
+exports.PROFILE_SHARE_STREAMS = ['profile-display-name', 'profile-avatar'];
+/** The largest picture shown, in bytes */
+exports.MAX_PROFILE_PICTURE_BYTES = 512 * 1024;
+const RASTER = /^image\/(png|jpeg|webp)$/;
+const RASTER_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+/** The requester-profile endpoint in an `hdsProfile` holder (an invite's `requesterMeta`, an accept event's content), or null */
+function profileEndpointOf(holder) {
+    const raw = holder?.hdsProfile?.apiEndpoint;
+    if (typeof raw !== 'string' || raw.length > 2048)
+        return null;
+    try {
+        const url = new URL(raw);
+        if (url.protocol !== 'https:' || url.username === '' || url.password !== '' || url.search !== '' || url.hash !== '')
+            return null;
+        return url.href;
+    }
+    catch {
+        return null;
+    }
+}
+/** Whether an endpoint's host belongs to the counterparty's host: the same host, or one under it (`<user>.<host>`) */
+function hostBinds(endpoint, counterpartyHost) {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    const cp = counterpartyHost.toLowerCase();
+    return host === cp || host.endsWith('.' + cp);
+}
+const profileReads = new Map();
+/**
+ * Person-side: read the requester's profile name and picture through its `hdsProfile` endpoint, once per endpoint per
+ * session (a failed read is not retried in the session). Binding: the endpoint must belong to the counterparty the
+ * platform stamped (`counterparty.host`), and its `access-info` must name `counterparty.username`; otherwise null.
+ * Raster pictures only (PNG, JPEG, WebP), at most `MAX_PROFILE_PICTURE_BYTES`. Never throws: anything unreadable is null.
+ */
+function readRequesterProfile(apiEndpoint, counterparty, deps) {
+    const endpoint = profileEndpointOf({ hdsProfile: { apiEndpoint } });
+    if (!endpoint || !counterparty?.username || !counterparty?.host)
+        return Promise.resolve(null);
+    const key = endpoint + '|' + counterparty.username.toLowerCase() + '@' + counterparty.host.toLowerCase();
+    let read = profileReads.get(key);
+    if (!read) {
+        read = readProfileOnce(endpoint, counterparty, deps).catch(() => null);
+        profileReads.set(key, read);
+    }
+    return read;
+}
+async function readProfileOnce(endpoint, counterparty, deps) {
+    if (!hostBinds(endpoint, counterparty.host))
+        return null;
+    const conn = new deps.pryv.Connection(endpoint);
+    const info = await conn.accessInfo();
+    if (info?.user?.username?.toLowerCase() !== counterparty.username.toLowerCase())
+        return null;
+    if (!isProfileShare(info))
+        return null;
+    const events = await conn.apiOne('events.get', { streams: [...exports.PROFILE_SHARE_STREAMS], limit: 20 }, 'events');
+    let displayName = null;
+    let pictureUrl = null;
+    for (const event of events ?? []) {
+        if (displayName == null && event.type === 'contact/display-name' && event.streamIds?.includes('profile-display-name')) {
+            displayName = personName(event.content);
+        }
+        if (pictureUrl == null && typeof event.type === 'string' && event.type.startsWith('picture/') && event.streamIds?.includes('profile-avatar')) {
+            pictureUrl = pictureOf(conn, event);
+        }
+    }
+    return displayName == null && pictureUrl == null ? null : { displayName, pictureUrl };
+}
+/** A `shared` access with exactly `read` on `PROFILE_SHARE_STREAMS`: never a wider access a group member could point at */
+function isProfileShare(access) {
+    // the core adds `:_system:account` at `none` and `read` on the access's own audit stream to every access
+    const perms = (access?.permissions ?? []).filter(p => !(String(p.streamId).startsWith(':_system:') && p.level === 'none') &&
+        !(String(p.streamId).startsWith(':_audit:access-') && p.level === 'read'));
+    return access?.type === 'shared' && perms.length === exports.PROFILE_SHARE_STREAMS.length &&
+        exports.PROFILE_SHARE_STREAMS.every(id => perms.some(p => p.streamId === id && p.level === 'read'));
+}
+function pictureOf(conn, event) {
+    const attachment = event.attachments?.[0];
+    if (attachment) {
+        if (!RASTER.test(String(attachment.type ?? '')) || !(attachment.size <= exports.MAX_PROFILE_PICTURE_BYTES))
+            return null;
+        return (0, getAttachmentUrl_ts_1.getAttachmentUrl)(conn, event);
+    }
+    if (typeof event.content === 'string' && RASTER_DATA_URL.test(event.content)) {
+        const bytes = Math.floor((event.content.length - event.content.indexOf(',') - 1) * 3 / 4);
+        return bytes <= exports.MAX_PROFILE_PICTURE_BYTES ? event.content : null;
+    }
+    return null;
+}
+/** @internal tests: forget the session's profile reads */
+function _resetRequesterProfileReads() {
+    profileReads.clear();
+}
+/**
+ * Requester-side: the endpoint of the account's profile share, minted once (`PROFILE_SHARE_NAME`, `read` on
+ * `PROFILE_SHARE_STREAMS` only) and reused by every invite. Creates the two profile streams when missing. Needs a
+ * personal token, or an app token that holds `read` on both streams. Returns the share's `apiEndpoint`, token included.
+ */
+async function ensureProfileShare(connection) {
+    const accesses = await connection.apiOne('accesses.get', {}, 'accesses');
+    const existing = (accesses ?? []).find(a => a.name === exports.PROFILE_SHARE_NAME && isProfileShare(a));
+    if (existing?.apiEndpoint)
+        return existing.apiEndpoint;
+    await connection.apiOne('streams.create', { id: 'profile', name: 'Profile' }, 'stream').catch(() => { });
+    for (const id of exports.PROFILE_SHARE_STREAMS) {
+        await connection.apiOne('streams.create', { id, name: id, parentId: 'profile' }, 'stream').catch(() => { });
+    }
+    const created = await connection.apiOne('accesses.create', {
+        type: 'shared',
+        name: exports.PROFILE_SHARE_NAME,
+        permissions: exports.PROFILE_SHARE_STREAMS.map(streamId => ({ streamId, level: 'read' }))
+    }, 'access');
+    if (!created?.apiEndpoint)
+        throw new Error('ensureProfileShare: no apiEndpoint returned');
+    return created.apiEndpoint;
 }
 
 
@@ -24653,8 +24789,9 @@ class Contact {
     /**
      * Chat-stream descriptors, one per chat-enabled relationship.
      *
-     * `read` is the doctor-side stream id (read via `counterpartyApiEndpoint`
-     * — caller must construct a `pryv.Connection(counterpartyApiEndpoint)`).
+     * `read` is the doctor-side stream id. `counterpartyApiEndpoint` is kept
+     * for identity only: since open-pryv.io rc.94 it carries no token, so it
+     * cannot read that stream.
      * `write` is the patient-side stream id on the patient's own connection.
      */
     get cmcChatStreams() {
@@ -24845,7 +24982,8 @@ class Contact {
                 grantedPermissions: (0, shareIds_ts_1.canonicalPermissions)(access.permissions),
                 acceptedAt: matchingAccept?.acceptedAt ?? null,
                 hdsFormSpec: matchingAccept?.hdsFormSpec ?? null,
-                requesterName: matchingAccept?.requesterName ?? null
+                requesterName: matchingAccept?.requesterName ?? null,
+                profileEndpoint: matchingAccept?.profileEndpoint ?? null
             };
             contact.cmcRelationships.push(rel);
             contact.addAccessObject(access);
@@ -32601,6 +32739,7 @@ const logger = __importStar(__webpack_require__(/*! ../logger.js */ "./ts/logger
 const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ../HDSModel/HDSModelInitAndSingleton.js */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
 const constants_ts_1 = __webpack_require__(/*! ./constants.js */ "./ts/cmc/constants.ts");
 const cmcText_ts_1 = __webpack_require__(/*! ./cmcText.js */ "./ts/cmc/cmcText.ts");
+const appDescription_ts_1 = __webpack_require__(/*! ../appDescription.js */ "./ts/appDescription.ts");
 /**
  * Event type for the canonical FormSpec template event on the doctor side.
  *
@@ -32842,6 +32981,13 @@ async function createInviteWithFormSpec(connection, params) {
         throw new Error('createInviteWithFormSpec: expiresAt null (no expiry) requires mode "open-link"');
     }
     const requesterMeta = Object.assign({ displayName: params.displayName, appId: params.appCode }, params.requesterMeta ?? {});
+    if (params.shareProfile) {
+        const apiEndpoint = typeof params.shareProfile === 'string'
+            ? params.shareProfile
+            : await (0, appDescription_ts_1.ensureProfileShare)(connection);
+        if ((0, appDescription_ts_1.profileEndpointOf)({ hdsProfile: { apiEndpoint } }))
+            requesterMeta.hdsProfile = { apiEndpoint };
+    }
     const request = {
         title: (0, cmcText_ts_1.cmcText)(params.title ?? params.formSpec.title ?? { en: params.displayName }),
         description: (0, cmcText_ts_1.cmcText)(params.description ?? params.formSpec.description ?? { en: '' }),
@@ -67624,6 +67770,152 @@ describe('[REMX] Reminders', () => {
 
 /***/ },
 
+/***/ "./tests/requesterProfile.test.js"
+/*!****************************************!*\
+  !*** ./tests/requesterProfile.test.js ***!
+  \****************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./test-utils/pryvService.js */ "./tests/test-utils/pryvService.js");
+
+
+
+
+const { profileEndpointOf, readRequesterProfile, mirrorRequesterMetaOnAcceptEvent, ensureProfileShare, _resetRequesterProfileReads, MAX_PROFILE_PICTURE_BYTES } = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.appDescription;
+
+const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const EP = 'https://tok@acme.demo.datasafe.dev/';
+const CP = { username: 'acme', host: 'demo.datasafe.dev' };
+
+const SHARE_PERMS = [{ streamId: 'profile-display-name', level: 'read' }, { streamId: 'profile-avatar', level: 'read' }];
+
+/** A pryv stand-in: one fake account per endpoint */
+function fakePryv (accounts) {
+  return {
+    Connection: class {
+      constructor (endpoint) { this.endpoint = endpoint; this.account = accounts[endpoint]; }
+      async accessInfo () {
+        if (!this.account) throw new Error('unreachable');
+        return { user: { username: this.account.username }, type: this.account.type ?? 'shared', permissions: this.account.permissions ?? SHARE_PERMS };
+      }
+
+      async apiOne (method) { if (method !== 'events.get') throw new Error(method); return this.account.events; }
+    }
+  };
+}
+
+describe('[RQPF] requester profile (plan 147)', function () {
+  beforeEach(() => _resetRequesterProfileReads());
+
+  it('[RQPF1] profileEndpointOf: an https endpoint with a token, nothing else', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(profileEndpointOf({ hdsProfile: { apiEndpoint: EP } }), EP);
+    for (const bad of ['http://tok@a.b/', 'https://a.b/', 'https://tok@a.b/?x=1', 'https://tok@a.b/#f', 'https://u:p@a.b/', 42, null]) {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(profileEndpointOf({ hdsProfile: { apiEndpoint: bad } }), null, String(bad));
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(profileEndpointOf(null), null);
+  });
+
+  it('[RQPF2] reads the name and a raster data-URL picture of the bound requester', async () => {
+    const deps = {
+      pryv: fakePryv({
+        [EP]: {
+          username: 'acme',
+          events: [
+            { type: 'contact/display-name', streamIds: ['profile-display-name'], content: ' Acme​ Clinic ' },
+            { type: 'picture/base64', streamIds: ['profile-avatar'], content: 'data:image/png;base64,' + PNG_B64 }
+          ]
+        }
+      })
+    };
+    const p = await readRequesterProfile(EP, CP, deps);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(p, { displayName: 'Acme Clinic', pictureUrl: 'data:image/png;base64,' + PNG_B64 });
+  });
+
+  it('[RQPF3] binding: another host, or an access-info naming another account, reads nothing', async () => {
+    const other = 'https://tok@evil.example.com/';
+    const deps = {
+      pryv: fakePryv({
+        [other]: { username: 'acme', events: [{ type: 'contact/display-name', streamIds: ['profile-display-name'], content: 'Acme' }] },
+        [EP]: { username: 'mallory', events: [{ type: 'contact/display-name', streamIds: ['profile-display-name'], content: 'Acme' }] }
+      })
+    };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(other, CP, deps), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(EP, CP, deps), null);
+    const name = [{ type: 'contact/display-name', streamIds: ['profile-display-name'], content: 'Acme' }];
+    for (const wider of [{ type: 'app' }, { permissions: [...SHARE_PERMS, { streamId: 'profile', level: 'read' }] }, { permissions: [{ streamId: '*', level: 'read' }] }]) {
+      _resetRequesterProfileReads();
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(EP, CP, { pryv: fakePryv({ [EP]: { username: 'acme', events: name, ...wider } }) }), null, JSON.stringify(wider));
+    }
+  });
+
+  it('[RQPF4] pictures: SVG, oversized or non-raster are refused, the name kept', async () => {
+    const big = 'data:image/png;base64,' + 'A'.repeat(Math.ceil(MAX_PROFILE_PICTURE_BYTES * 4 / 3) + 8);
+    for (const picture of [
+      { type: 'picture/base64', streamIds: ['profile-avatar'], content: 'data:image/svg+xml;base64,PHN2Zy8+' },
+      { type: 'picture/base64', streamIds: ['profile-avatar'], content: big },
+      { type: 'picture/attached', streamIds: ['profile-avatar'], attachments: [{ id: 'a', type: 'image/svg+xml', size: 10, fileName: 'x.svg' }] },
+      { type: 'picture/attached', streamIds: ['profile-avatar'], attachments: [{ id: 'a', type: 'image/png', size: MAX_PROFILE_PICTURE_BYTES + 1, fileName: 'x.png' }] }
+    ]) {
+      _resetRequesterProfileReads();
+      const deps = { pryv: fakePryv({ [EP]: { username: 'acme', events: [{ type: 'contact/display-name', streamIds: ['profile-display-name'], content: 'Acme' }, picture] } }) };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await readRequesterProfile(EP, CP, deps), { displayName: 'Acme', pictureUrl: null });
+    }
+  });
+
+  it('[RQPF5] an unreachable endpoint is null, never a throw, and is read once per session', async () => {
+    let calls = 0;
+    const deps = { pryv: { Connection: class { constructor () { calls++; } async accessInfo () { throw new Error('down'); } } } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(EP, CP, deps), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(EP, CP, deps), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(calls, 1);
+  });
+
+  it('[RQPF6] mirror: hdsProfile is kept, beside requesterName or hdsApp, only once bound; nothing to keep writes nothing', async () => {
+    const writes = [];
+    const conn = { apiOne: async (method, params) => { if (method === 'events.getOne') return { content: { a: 1 } }; writes.push(params); return {}; } };
+    const bound = { profileBound: true };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await mirrorRequesterMetaOnAcceptEvent(conn, 'e1', { displayName: 'Dr X', hdsProfile: { apiEndpoint: EP } }, bound), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(writes.pop().update.content, { a: 1, requesterName: 'Dr X', hdsProfile: { apiEndpoint: EP } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await mirrorRequesterMetaOnAcceptEvent(conn, 'e1', { displayName: 'Dr X', hdsProfile: { apiEndpoint: EP } }), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(writes.pop().update.content, { a: 1, requesterName: 'Dr X' }, 'not bound: no hdsProfile');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await mirrorRequesterMetaOnAcceptEvent(conn, 'e1', { hdsApp: { manifest: 'nope' }, hdsProfile: { apiEndpoint: EP } }, bound), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(writes.pop().update.content, { a: 1, hdsProfile: { apiEndpoint: EP } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await mirrorRequesterMetaOnAcceptEvent(conn, 'e1', { hdsApp: { manifest: 'nope' } }, bound), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(writes.length, 0);
+  });
+
+  describe('[RQPF-D] on demo', function () {
+    this.timeout(30000);
+    it('[RQPF-D1] ensureProfileShare mints once and reuses; the person reads name and picture through it', async () => {
+      await (0,_test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__.init)();
+      const user = await (0,_test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__.createUser)();
+      const conn = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.pryv.Connection(user.apiEndpoint);
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.hookToConnection(conn);
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.set('displayName', 'Probe Group');
+      const png = Uint8Array.from(atob(PNG_B64), c => c.charCodeAt(0));
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.setAvatarFromFile(new Blob([png], { type: 'image/png' }), 'avatar.png');
+      _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.unhook();
+      const ep1 = await ensureProfileShare(conn);
+      const ep2 = await ensureProfileShare(conn);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(ep1, ep2, 'reused');
+      const host = new URL(user.apiEndpoint).hostname;
+      const cp = { username: user.username, host: host.startsWith(user.username + '.') ? host.slice(user.username.length + 1) : host };
+      const p = await readRequesterProfile(ep1, cp, { pryv: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.pryv });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(p.displayName, 'Probe Group');
+      const res = await fetch(p.pictureUrl);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.status, 200);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.headers.get('content-type'), 'image/png');
+    });
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/researchEligibility.test.js"
 /*!*******************************************!*\
   !*** ./tests/researchEligibility.test.js ***!
@@ -69890,20 +70182,22 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
 /* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
 /* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
