@@ -90,7 +90,7 @@ export type { ScopePermission, ScopeMessage, ScopeRelationship, ScopeUpdateHds, 
 export type { DocumentAlertKind, ShareDirection, ShareStream, DocumentRelationship, DocumentAlert, ShareDocumentResult, StopSharingDocumentsResult, ReceiveRefusal, DocumentsRelationshipCandidate } from './cmc/documents.ts';
 export type { ItemReminder, ReminderSection, ItemReminderRefusal } from './cmc/itemReminders.ts';
 export type { ConversationAlertKind, ConversationItemKind, TaskStatus, AnswerAction, ConversationDirection, ConversationStream, ConversationStreams, ConversationRelationship, ConversationItem, ConversationAlert, ProposedValueState, ProposedValueView, QuestionView, AnsweredDate, DocumentConversation, ProposalRefusal, ProfileForMatch, OtherNameForMatch, ValueCorrection, Decision, AnswerWritten, AcceptRefusal, ProposedValuesWritten } from './cmc/conversation.ts';
-export type { ReaderCheckConsent, CheckedPerson, HandOverRefusal, HandOverTarget } from './cmc/handOver.ts';
+export type { ReaderCheckConsent, CheckedPerson, HandOverRefusal, HandOverTarget, HandOverSource } from './cmc/handOver.ts';
 export type { PermissionView, PermissionLabelOptions } from './appTemplates/permissionLabels.ts';
 export type { LegacyChatSource, LegacyChatEventLike, LegacyChatMessage } from './appTemplates/legacyChat.ts';
 export type {

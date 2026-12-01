@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [2.97.0] - 2026-12-01
+
+### Added
+
+- **A value handed over by a contact says who read and checked it** (plan 128 D76, data-model 4.64.0, CORRECTIONS.md
+  § A value a contact checked). `cmcHandOver.correctionOfProposedValue` writes `hdsExtraction` (`confirmedBy: 'contact'`,
+  `corrected` with a correction) on every `add`, and with `source: { about, attachments }` (her original chart, the
+  copy's attachment id → hers) `about`, the anchor on her attachment and the grid beside it; never a `sourceKey`.
+  `handOverProposedValues({ source })` passes it. New pure `cmcHandOver.addProvenanceOf(correction, { document, counts })`:
+  what her app copies on the entry when she applies a checked `add` (`related`, `about` when she reads her document, the
+  anchor and grid only when she reads its attachment, `hdsExtraction` as is, `hdsCuration` `confirm` / `appliedBy:
+  person` / `basedOn`); anything but a contact's valid extraction is a plain `add` (never `person` from a correction).
+  Type `HandOverSource`.
+- `corrections.buildCorrection({ grid, extraction })` (an `add` only; never a grid without an anchor);
+  `checkCorrection({ writer: true })` refuses the provenance keys on a `change` or `remove` (a reader tolerates them).
+- `curation.curationBadgeOf`: `confirm` with `appliedBy: person` reads `checked` ("Checked by {role}").
+
+### Fixed
+
+- `cmcConversation.markPrintedIn` never names a document the value's `related` already names (data-model 4.64.0).
+
 ## [2.96.0] - 2026-12-01
 
 ### Added

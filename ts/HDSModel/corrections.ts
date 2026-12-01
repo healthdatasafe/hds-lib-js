@@ -150,6 +150,12 @@ export function checkCorrection (
   }
   const anchor = event.clientData?.hdsSourceAnchor;
   if (anchor != null && (typeof c.about !== 'string' || anchor.eventId !== c.about)) issues.push({ code: 'anchor-not-about' });
+  // 4.64.0: a reader ignores the provenance keys of a change or a remove; a writer never puts them there, nor a grid
+  // without an anchor
+  if (opts.writer === true) {
+    for (const k of ADD_PROVENANCE_KEYS) if (event.clientData?.[k] != null && kind !== 'add') issues.push({ code: 'field-for-kind', field: 'clientData.' + k });
+    if (event.clientData?.hdsSourceGrid != null && anchor == null) issues.push({ code: 'field-for-kind', field: 'clientData.hdsSourceGrid' });
+  }
 
   const model = opts.model ?? (getModel().isLoaded ? getModel() : null);
   const item = model ? itemOf(c.itemKey, model) : null;
@@ -207,8 +213,18 @@ export interface BuildCorrectionParams {
   about?: string;
   /** Where in `about` the correction was read: `{ attachmentId, page, bbox? }`; its `eventId` is set to `about`. */
   anchor?: { attachmentId: string; page: number; bbox?: number[] };
+  /** With `add` and `anchor` only (data-model 4.64.0): the box of a dated grid the value was read from. */
+  grid?: { row: number; column: number };
+  /**
+   * With `add` only (data-model 4.64.0): the program that read the value; written `confirmedBy: 'contact'`, with
+   * `corrected: true` when the contact changed it.
+   */
+  extraction?: { engine: string; engineVersion: string; kbVersion: string; backend: string; corrected?: true };
   replaces?: string;
 }
+
+/** The provenance keys an `add` may carry on its event (data-model 4.64.0, CORRECTIONS.md § A value a contact checked). */
+export const ADD_PROVENANCE_KEYS = ['hdsSourceGrid', 'hdsExtraction'] as const;
 
 /**
  * The event to create for a correction: `time` from the entry (or `time` for `add`), `entryModified` from the entry,
@@ -243,6 +259,15 @@ export function buildCorrection (p: BuildCorrectionParams, opts: { model?: any; 
   if (p.anchor != null) {
     if (p.about == null) throw new HDSLibError('buildCorrection: an anchor needs `about`');
     clientData.hdsSourceAnchor = { eventId: p.about, ...p.anchor };
+  }
+  // 4.64.0: never a grid without an anchor; on an add only
+  if (p.grid != null) {
+    if (p.anchor == null) throw new HDSLibError('buildCorrection: a grid needs an anchor');
+    clientData.hdsSourceGrid = { row: p.grid.row, column: p.grid.column };
+  }
+  if (p.extraction != null) {
+    const { engine, engineVersion, kbVersion, backend } = p.extraction;
+    clientData.hdsExtraction = { engine, engineVersion, kbVersion, backend, confirmedBy: 'contact', ...(p.extraction.corrected === true ? { corrected: true } : {}) };
   }
   if (p.markdown === true) clientData[TEXT_FORMAT_KEY] = TEXT_FORMAT_MARKDOWN;
   const event = { streamIds: [p.streamId], type: ENTRY_CORRECTION, time, content, clientData };
