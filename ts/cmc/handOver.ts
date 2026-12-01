@@ -1,6 +1,8 @@
 /**
  * A professional checks a Reader's draft and hands the checked values to the person (plan 128 D70, the partner
- * demonstrator; READER-FOR-CONTACTS.md Part A, hand-over W2). No data-model change: plain use of today's contracts.
+ * demonstrator; READER-FOR-CONTACTS.md Part A, hand-over W2). 2.97.0 (data-model 4.64.0, D76): each `add` says who read
+ * and checked the value (`hdsExtraction` `confirmedBy: contact`) and, with her original chart (`HandOverSource`), points at
+ * its box there; `addProvenanceOf` is what her app copies when she applies it.
  *
  * - The professional's own HDS account is the person of a conversation with the Reader (CONVERSATION.md): the picture is
  *   a document of the professional's, the draft lands on the professional's `received` child, the professional answers on
@@ -27,6 +29,8 @@ import {
   answerProposedValues, answeredDateOf, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, holdsProposedValue,
   listConversationItems, onComparedDay, proposalRefusal
 } from './conversation.ts';
+import { CURATION_KEY } from './curation.ts';
+import type { Curation } from './curation.ts';
 import type {
   AnsweredDate, AnswerWritten, ConversationItem, ConversationRelationship, Decision, DocumentConversation, ProposalRefusal,
   ProposedValueView, ValueCorrection
@@ -177,14 +181,27 @@ export function handOverRefusal (conv: DocumentConversation, decision: Decision,
 }
 
 /**
+ * Her original chart the professional's copy was made from (data-model 4.64.0, D76): her `file/xds-v1` document, read
+ * through the contact's grant, and for each attachment of the copy, made from her attachment's bytes unchanged, her
+ * attachment's id.
+ */
+export interface HandOverSource {
+  about: string;
+  /** The copy's attachment id → her attachment id. An attachment not in the map gets no anchor. */
+  attachments: Record<string, string>;
+}
+
+/**
  * The `correction/entry-v1` `add` for one proposed value, as checked (pure; the pack must be loaded): the proposal's (or
- * the correction's) type and content, its comparator, on the day of the proposal (or of `date`, a `which-date` answer).
- * No `about` and no anchor: the picture is on the professional's account, never on hers. Throws an `HDSLibError` with
+ * the correction's) type and content, its comparator, on the day of the proposal (or of `date`, a `which-date` answer);
+ * 4.64.0: `hdsExtraction` (the program, `confirmedBy: 'contact'`, `corrected` with a correction) and, with `source`, her
+ * document as `about`, the anchor on her attachment and the grid beside it (CORRECTIONS.md § A value a contact checked).
+ * Without `source`, no `about`, no anchor, no grid. Never a `sourceKey` or a candidate id. Throws an `HDSLibError` with
  * `reason: 'no-date'` when the value has no day, and `buildCorrection`'s issues when it does not pass the writer's checks.
  */
 export function correctionOfProposedValue (
   pv: ConversationItem,
-  p: { streamId: string; authorRole: ProfessionalRole | string; correction?: ValueCorrection; date?: AnsweredDate | null; comment?: string },
+  p: { streamId: string; authorRole: ProfessionalRole | string; correction?: ValueCorrection; date?: AnsweredDate | null; comment?: string; source?: HandOverSource | null },
   opts: { model?: any } = {}
 ): ReturnType<typeof buildCorrection> {
   const proposal = pv.content.proposal;
@@ -202,7 +219,24 @@ export function correctionOfProposedValue (
     timePrecision = p.date.timePrecision;
   }
   if (time == null) throw new HDSLibError('correctionOfProposedValue: the value has no day', { reason: 'no-date', candidateId: pv.content.candidateId });
+  const x = pv.content.extraction;
+  const extraction = x != null && typeof x.engine === 'string'
+    ? { engine: x.engine, engineVersion: x.engineVersion, kbVersion: x.kbVersion, backend: x.backend, ...(p.correction != null ? { corrected: true as const } : {}) }
+    : undefined;
+  const provenance: Record<string, any> = {};
+  if (p.source != null && typeof p.source.about === 'string') {
+    provenance.about = p.source.about;
+    const a = pv.content.anchor;
+    const herAttachment = a != null ? p.source.attachments?.[a.attachmentId] : undefined;
+    if (a != null && typeof herAttachment === 'string' && Number.isInteger(a.page)) {
+      provenance.anchor = { attachmentId: herAttachment, page: a.page, ...(Array.isArray(a.bbox) ? { bbox: a.bbox } : {}) };
+      const grid = gridOf(pv.content.grid);
+      if (grid != null) provenance.grid = grid;
+    }
+  }
   return buildCorrection({
+    ...provenance,
+    ...(extraction != null ? { extraction } : {}),
     streamId: p.streamId,
     kind: 'add',
     authorRole: p.authorRole,
@@ -227,6 +261,65 @@ export function sameAddCorrection (event: { streamIds: string[]; time: number; c
   if ((b.corrected?.clientData?.hdsComparator ?? null) !== (a.corrected?.clientData?.hdsComparator ?? null)) return false;
   const proposal = { itemKey: a.itemKey, type: a.corrected?.type, content: a.corrected?.content, clientData: a.corrected?.clientData ?? {} };
   return holdsProposedValue({ type: b.corrected?.type, content: b.corrected?.content, clientData: b.corrected?.clientData ?? {} }, { content: { proposal } } as any);
+}
+
+/** A dated grid's box (data-model 4.51.0 bounds, 1 to 99), or null. */
+function gridOf (g: any): { row: number; column: number } | null {
+  const ok = (n: unknown): boolean => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= 99;
+  return g != null && typeof g === 'object' && ok(g.row) && ok(g.column) ? { row: g.row, column: g.column } : null;
+}
+
+const EXTRACTION_STRING_FIELDS = ['engine', 'engineVersion', 'kbVersion', 'backend'] as const;
+const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const isPercent = (n: unknown): boolean => typeof n === 'number' && n >= 0 && n <= 100;
+
+/**
+ * What her app writes on the entry when she applies a checked `add` (data-model 4.64.0, CORRECTIONS.md § Applying a
+ * checked add), pure, beside the entry's own `type`, `content`, `time` and `corrected.clientData`:
+ * - `related`: the correction's id, and `about` when `document` (her document as she reads it, null when she cannot) is
+ *   `about`;
+ * - `hdsSourceAnchor`, only when its `eventId` is `about`, she reads `about` and it holds its attachment; otherwise
+ *   dropped, with the grid;
+ * - `hdsSourceGrid`, only with the anchor;
+ * - `hdsExtraction`, copied as it is, only with `confirmedBy: 'contact'`; then `hdsCuration` `confirm`, `appliedBy:
+ *   person`, `basedOn` the correction, `role` its `authorRole` when it `counts`, else `other`. One that is not
+ *   `contact` or fails its shape is ignored whole: a plain add, no anchor, no grid (never `person` from a correction).
+ * Her app calls it only when she writes the entry exactly as the add says, and never in a managed session.
+ * `document` names the document to index (`hdsDocumentValues`) once the entry is written, null when none. Throws on
+ * anything but an `add` with an id.
+ */
+export function addProvenanceOf (
+  correction: CorrectionLike,
+  p: { document?: { id: string; attachments?: Array<{ id: string }> } | null; counts: boolean; now?: number }
+): { clientData: Record<string, any>; document: string | null } {
+  const c = correction?.content;
+  if (c?.kind !== 'add' || typeof correction.id !== 'string') throw new HDSLibError('addProvenanceOf: an add with its id', { reason: 'not-an-add' });
+  if (!ID_RE.test(correction.id)) throw new HDSLibError('addProvenanceOf: the correction id is not an event id', { reason: 'invalid-id' });
+  const cd = correction.clientData ?? {};
+  const clientData: Record<string, any> = { related: { [correction.id]: true } };
+  const x = cd.hdsExtraction;
+  const extractionOk = x != null && typeof x === 'object' && x.confirmedBy === 'contact' &&
+    EXTRACTION_STRING_FIELDS.every(f => typeof x[f] === 'string' && x[f] !== '' && x[f].length <= 128) &&
+    (x.corrected == null || x.corrected === true);
+  // a plain add: anything but a contact's valid extraction is ignored whole
+  if (!extractionOk) return { clientData, document: null };
+  clientData.hdsExtraction = { ...Object.fromEntries(EXTRACTION_STRING_FIELDS.map(f => [f, x[f]])), confirmedBy: 'contact', ...(x.corrected === true ? { corrected: true } : {}) };
+  const role = p.counts && (PROFESSIONAL_ROLES as readonly string[]).includes(c.authorRole) ? c.authorRole : 'other';
+  const curation: Curation = { activity: 'confirm', role, appliedBy: 'person', basedOn: correction.id, recorded: p.now ?? Math.round(Date.now() / 1000), changed: [] };
+  clientData[CURATION_KEY] = curation;
+  const about = typeof c.about === 'string' ? c.about : null;
+  if (about == null || p.document?.id !== about) return { clientData, document: null };
+  clientData.related[about] = true;
+  const a = cd.hdsSourceAnchor;
+  const anchorOk = a != null && a.eventId === about && typeof a.attachmentId === 'string' &&
+    (p.document.attachments ?? []).some(d => d.id === a.attachmentId) && Number.isInteger(a.page) && a.page >= 1 &&
+    (a.bbox == null || (Array.isArray(a.bbox) && a.bbox.length === 4 && a.bbox.every(isPercent)));
+  if (anchorOk) {
+    clientData.hdsSourceAnchor = { eventId: about, attachmentId: a.attachmentId, page: a.page, ...(a.bbox != null ? { bbox: a.bbox } : {}) };
+    const grid = gridOf(cd.hdsSourceGrid);
+    if (grid != null) clientData.hdsSourceGrid = grid;
+  }
+  return { clientData, document: about };
 }
 
 /**
@@ -317,7 +410,7 @@ export interface HandOverTarget {
 export async function handOverProposedValues (
   readerConnection: pryv.Connection,
   readerRel: ConversationRelationship,
-  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget }
+  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget; source?: HandOverSource | null }
 ): Promise<{ answer: AnswerWritten | null; refused: Array<{ candidateId: string; reason: HandOverRefusal }>; sent: Array<{ candidateId: string; correctionId: string }> }> {
   if (!readerRel?.accessId) throw new HDSLibError('handOverProposedValues: the Reader relationship\'s accessId is required');
   if (typeof params?.shownAt !== 'number') throw new HDSLibError('handOverProposedValues: shownAt is required');
@@ -345,7 +438,8 @@ export async function handOverProposedValues (
         streamId: to.streamId,
         authorRole: to.authorRole,
         correction: decision.action === 'correct' ? decision.correction : undefined,
-        date: answeredDateOf(conv, pv.candidateId)
+        date: answeredDateOf(conv, pv.candidateId),
+        source: params.source ?? null
       });
       accepted.push({ pv, event });
     } catch (e) {

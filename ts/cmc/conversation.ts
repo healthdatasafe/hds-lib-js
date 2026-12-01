@@ -2112,7 +2112,8 @@ export async function markPrintedIn (connection: pryv.Connection, about: string,
   for (const id of eventIds) {
     await bestEffort(async () => {
       const e = await readEvent(connection, id);
-      if (e == null || e.trashed === true || e.clientData?.[PRINTED_IN_KEY]?.[about] === true) return;
+      // 4.64.0: never the document the value is related to (a contact's checked add she applied names it)
+      if (e == null || e.trashed === true || e.clientData?.[PRINTED_IN_KEY]?.[about] === true || e.clientData?.related?.[about] === true) return;
       await connection.apiOne('events.update', { id, update: { clientData: { [PRINTED_IN_KEY]: { ...(e.clientData?.[PRINTED_IN_KEY] ?? {}), [about]: true } } } } as any, 'event');
       done.push(id);
     });

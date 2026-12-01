@@ -50,8 +50,9 @@ export interface CurationChange {
 }
 
 /**
- * How the badge reads: `corrected` ("Corrected by {role}"), `confirmed` ("Confirmed by {role}", 4.63.0), `changed` or
- * `checked` for an activity this version does not know.
+ * How the badge reads: `corrected` ("Corrected by {role}"), `confirmed` ("Confirmed by {role}", 4.63.0), `checked`
+ * ("Checked by {role}": 4.64.0, a contact's checked value she applied, or an activity this version does not know with
+ * nothing changed), `changed` for an unknown activity that changed a field.
  */
 export type CurationBadge = 'corrected' | 'confirmed' | 'changed' | 'checked';
 
@@ -83,6 +84,8 @@ export function curationOf (event: { clientData?: Record<string, any> } | null |
 /** The badge a reader shows: an activity this version does not know reads as `changed` when `changed` lists a field, else `checked`. */
 export function curationBadgeOf (curation: Curation): CurationBadge {
   if (curation.activity === 'correct') return 'corrected';
+  // 4.64.0: a contact checked the value, she applied it ("Checked by {role}")
+  if (curation.activity === 'confirm' && curation.appliedBy === 'person') return 'checked';
   if (curation.activity === 'confirm') return 'confirmed';
   return curation.changed.length > 0 ? 'changed' : 'checked';
 }

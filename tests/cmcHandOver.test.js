@@ -4,7 +4,7 @@
  * published pack (HDS_TEST_MODEL_BASE to override).
  */
 import { assert } from './test-utils/deps-node.js';
-import { cmcConversation as cv, cmcHandOver as ho, corrections } from '../ts/index.ts';
+import { cmcConversation as cv, cmcHandOver as ho, corrections, curation } from '../ts/index.ts';
 import { getModel } from '../ts/HDSModel/HDSModelInitAndSingleton.ts';
 
 const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
@@ -119,15 +119,75 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const e = ho.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator' });
     assert.deepStrictEqual(corrections.checkCorrection(e, { writer: true }), []);
     assert.strictEqual(e.time, D);
-    assert.deepStrictEqual(e.clientData, { hdsTimePrecision: 'day' });
+    // 2.97.0 (data-model 4.64.0): who read it and that the contact checked it, with no source no about/anchor/grid
+    assert.deepStrictEqual(e.clientData, { hdsTimePrecision: 'day', hdsExtraction: { ...extraction, confirmedBy: 'contact' } });
     assert.deepStrictEqual(e.content, { kind: 'add', authorRole: 'health-educator', itemKey: 'body-blood-serum-ferritin', corrected: { type: 'concentration/ug-l', content: 48, clientData: { hdsComparator: '<' } } });
     const c = ho.correctionOfProposedValue({ content: ferritin('c1') }, { streamId: CORR, authorRole: 'other', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 84 } });
     assert.strictEqual(c.content.corrected.content, 84);
     assert.strictEqual(c.content.about, undefined);
+    assert.strictEqual(c.clientData.hdsExtraction.corrected, true);
     const undated = { content: ferritin('c2', 48, { proposal: { ...ferritin('c2').proposal, time: undefined, clientData: {} } }) };
     assert.throws(() => ho.correctionOfProposedValue(undated, { streamId: CORR, authorRole: 'other' }), (err) => err.innerObject?.reason === 'no-date');
     const dated = ho.correctionOfProposedValue(undated, { streamId: CORR, authorRole: 'other', date: { time: D + 86400, timePrecision: 'day' } });
     assert.strictEqual(dated.time, D + 86400);
+  });
+
+  it('[HOV9] D76: with her original chart, about, the anchor on her attachment and the grid; never a grid without an anchor', async () => {
+    const HER = 'ckher0000001';
+    const pv = { content: ferritin('c1', 48, { grid: { row: 2, column: 14 } }) };
+    const e = ho.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator', source: { about: HER, attachments: { att1: 'herAtt' } } });
+    assert.deepStrictEqual(corrections.checkCorrection(e, { writer: true }), []);
+    assert.strictEqual(e.content.about, HER);
+    assert.deepStrictEqual(e.clientData.related, { [HER]: true });
+    assert.deepStrictEqual(e.clientData.hdsSourceAnchor, { eventId: HER, attachmentId: 'herAtt', page: 1, bbox: [8.5, 41.2, 83, 2.1] });
+    assert.deepStrictEqual(e.clientData.hdsSourceGrid, { row: 2, column: 14 });
+    assert.strictEqual(e.clientData.sourceKey, undefined);
+    // an attachment not in the map: about, but no anchor and no grid
+    const unmapped = ho.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator', source: { about: HER, attachments: {} } });
+    assert.strictEqual(unmapped.content.about, HER);
+    assert.strictEqual(unmapped.clientData.hdsSourceAnchor, undefined);
+    assert.strictEqual(unmapped.clientData.hdsSourceGrid, undefined);
+    // a writer never puts a grid without an anchor, nor provenance keys on a change
+    assert.throws(() => corrections.buildCorrection({ streamId: CORR, kind: 'add', authorRole: 'other', itemKey: 'body-blood-serum-ferritin', corrected: { type: 'concentration/ug-l', content: 1 }, time: D, grid: { row: 1, column: 1 } }));
+    const change = { streamIds: [CORR], type: corrections.ENTRY_CORRECTION, time: D, content: { kind: 'change', authorRole: 'other', itemKey: 'body-blood-serum-ferritin', entryId: 'e1', entryModified: 1, corrected: { type: 'concentration/ug-l', content: 1 } }, clientData: { related: { e1: true }, hdsExtraction: { ...extraction, confirmedBy: 'contact' } } };
+    assert.ok(corrections.checkCorrection(change, { writer: true }).some(i => i.field === 'clientData.hdsExtraction'));
+    assert.ok(!corrections.checkCorrection(change).some(i => i.field === 'clientData.hdsExtraction'), 'a reader tolerates it');
+  });
+
+  it('[HOV10] D76: applying a checked add copies the provenance, hdsCuration confirm by person; anything else is a plain add', () => {
+    const HER = 'ckher0000001';
+    const pv = { content: ferritin('c1', 48, { grid: { row: 2, column: 14 } }) };
+    const add = { id: 'ckcorr000001', ...ho.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator', source: { about: HER, attachments: { att1: 'herAtt' } } }) };
+    const doc = { id: HER, attachments: [{ id: 'herAtt' }] };
+    const r = ho.addProvenanceOf(add, { document: doc, counts: true, now: 1773400000 });
+    assert.strictEqual(r.document, HER);
+    assert.deepStrictEqual(r.clientData.related, { ckcorr000001: true, [HER]: true });
+    assert.deepStrictEqual(r.clientData.hdsSourceAnchor, add.clientData.hdsSourceAnchor);
+    assert.deepStrictEqual(r.clientData.hdsSourceGrid, { row: 2, column: 14 });
+    assert.deepStrictEqual(r.clientData.hdsExtraction, add.clientData.hdsExtraction);
+    assert.deepStrictEqual(r.clientData.hdsCuration, { activity: 'confirm', role: 'health-educator', appliedBy: 'person', basedOn: 'ckcorr000001', recorded: 1773400000, changed: [] });
+    assert.strictEqual(r.clientData.sourceKey, undefined);
+    assert.equal(curation.curationBadgeOf(curation.curationOf({ clientData: r.clientData })), 'checked');
+    assert.ok(curation.isCurationTrusted({ clientData: r.clientData }));
+    // not counted: role other
+    assert.strictEqual(ho.addProvenanceOf(add, { document: doc, counts: false }).clientData.hdsCuration.role, 'other');
+    // her document not readable: no about, no anchor, no grid; the extraction and the curation stay
+    const unread = ho.addProvenanceOf(add, { document: null, counts: true });
+    assert.deepStrictEqual(unread.clientData.related, { ckcorr000001: true });
+    assert.strictEqual(unread.clientData.hdsSourceAnchor, undefined);
+    assert.strictEqual(unread.document, null);
+    assert.ok(unread.clientData.hdsExtraction);
+    // readable but the attachment is gone: about kept, no anchor
+    const noAtt = ho.addProvenanceOf(add, { document: { id: HER, attachments: [] }, counts: true });
+    assert.strictEqual(noAtt.clientData.related[HER], true);
+    assert.strictEqual(noAtt.clientData.hdsSourceAnchor, undefined);
+    assert.strictEqual(noAtt.clientData.hdsSourceGrid, undefined);
+    // a contact stamping person (or nothing valid): ignored whole, a plain add
+    for (const x of [{ ...extraction, confirmedBy: 'person' }, { ...extraction, confirmedBy: 'delegate' }, { engine: 'hds-reader', confirmedBy: 'contact' }]) {
+      const forged = ho.addProvenanceOf({ ...add, clientData: { ...add.clientData, hdsExtraction: x } }, { document: doc, counts: true });
+      assert.deepStrictEqual(forged, { clientData: { related: { ckcorr000001: true } }, document: null }, JSON.stringify(x));
+    }
+    assert.throws(() => ho.addProvenanceOf({ ...add, content: { ...add.content, kind: 'change' } }, { document: doc, counts: true }));
   });
 
   it('[HOV2] her consent: on her corr- child, her own session only, read fresh by the contact; withdrawn by removing it', async () => {
