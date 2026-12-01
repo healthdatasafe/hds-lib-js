@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.93.1] - 2026-12-01
+
+### Fixed
+
+- **No failed call in the audit trail of an account that never saved its profile.** `HDSProfile` read `events.get
+  { streams: ['profile'] }` on every hook and reload even when the account had no `profile` stream; the core refused it
+  ("Unknown referenced stream") and logged it in the account's audit trail, where the person sees it (6 errors after
+  two sign-ins on a new account). It now checks the stream tree first (one `streams.get`, shared with the root-stream
+  heal of B-2026-11-12-3) and reads nothing when `profile` is absent: the values are the defaults, nothing stored, as
+  before. `[HDSP-H3]`.
+
 ## [2.93.0] - 2026-11-30
 
 ### Added

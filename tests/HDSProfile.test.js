@@ -127,6 +127,24 @@ describe('[HDSP] HDSProfile (dev API)', function () {
       // Should not pick up the event from other-stream
       assert.strictEqual(HDSProfile.get('displayName'), null);
     });
+
+    it('[HDSP-H3] an account with no profile stream is not read (no failed call in its audit trail), then reads once saved', async () => {
+      const other = await createUser();
+      const conn = new pryv.Connection(other.apiEndpoint);
+      const calls = [];
+      const apiOne = conn.apiOne.bind(conn);
+      conn.apiOne = (method, params, ...rest) => { calls.push({ method, params }); return apiOne(method, params, ...rest); };
+      await HDSProfile.hookToConnection(conn);
+      assert.strictEqual(HDSProfile.isHooked, true);
+      assert.strictEqual(HDSProfile.get('displayName'), null);
+      assert.deepStrictEqual(calls.filter((c) => c.method === 'events.get'), [], 'no events.get on a missing profile');
+      await HDSProfile.reload();
+      assert.deepStrictEqual(calls.filter((c) => c.method === 'events.get'), [], 'nor on a reload');
+      await HDSProfile.set('displayName', 'Bea');
+      HDSProfile.unhook();
+      await HDSProfile.hookToConnection(conn);
+      assert.strictEqual(HDSProfile.get('displayName'), 'Bea');
+    });
   });
 
   describe('[HDSP-S] set profile fields', () => {
