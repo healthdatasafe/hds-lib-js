@@ -1,0 +1,177 @@
+/**
+ * Plan 128 phase S: the Reader session client. A session's draft as a `DocumentConversation` (the three kinds of draft the
+ * sessions server gives, test-utils/readerSessionDrafts.js), and the partner and session clients against a fake server
+ * (202 / 201 `reading`, then the draft's GET polled; refusals as `HDSLibError` with the server's code, never the key).
+ */
+import { assert } from './test-utils/deps-node.js';
+import { HDSLibError, readerSession as rs, cmcConversation as cv, cmcHandOver as ho } from '../ts/index.ts';
+import { getModel } from '../ts/HDSModel/HDSModelInitAndSingleton.ts';
+import { LAB, CHART, PAGED } from './test-utils/readerSessionDrafts.js';
+
+const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
+const HER = 'ckher0000001';
+const AT = 1800000000;
+const ENGINES = cv.vouchedEnginesFor('hds-bridge-reader');
+
+describe('[RSN] a Reader session\'s draft as a conversation', function () {
+  before(async function () {
+    this.timeout(20000);
+    await getModel().load(`${MODEL_BASE}/pack.json`);
+  });
+
+  it('[RSN1] a lab report: values and questions as items about her document, the line question on its candidate; answered, the re-proposal', () => {
+    const conv = rs.toDocumentConversation(LAB[0].results, HER, { at: AT });
+    assert.strictEqual(conv.about, HER);
+    assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.state, p.item.kind, p.item.about, p.item.content.kind, p.item.content.about, p.writtenEventId]),
+      [['cCzq-KiASmy8KCZlPQzOZlz', 'open', 'proposed-value', HER, 'proposed-value', HER, null]]);
+    assert.strictEqual(conv.proposedValues[0].item.content.state, undefined, 'the view\'s state is not content');
+    assert.strictEqual(conv.proposedValues[0].item.content.printed.label, 'Glucose');
+    const fasting = conv.questions.find(q => q.code === 'is-fasting');
+    assert.deepStrictEqual([fasting.item.id, fasting.state, fasting.answerable, fasting.answer, fasting.item.content.candidateId, fasting.item.content.options], ['draft-e3', 'open', true, null, 'cCzq-KiASmy8KCZlPQzOZlz', ['yes', 'no']]);
+    assert.deepStrictEqual(conv.questions.find(q => q.code === 'is-this-yours').item.content.context.anchor.page, 1);
+    assert.deepStrictEqual([conv.identity, conv.answers, conv.writtenCandidates, conv.documentDate, conv.proposedDocuments, conv.notices], ['not-asked', [], {}, null, [], []]);
+    assert.strictEqual(conv.received.length, 3);
+    assert.ok(conv.received.every(i => i.direction === 'received' && i.created === AT && i.modified === AT));
+    // without a day the value cannot be handed over; after her answers, the re-proposal can
+    assert.notStrictEqual(ho.handOverRefusal(conv, { candidateId: 'cCzq-KiASmy8KCZlPQzOZlz', action: 'confirm' }, { shownAt: AT, engines: ENGINES }), null);
+    const answered = rs.toDocumentConversation(LAB[1].results, HER, { at: AT });
+    assert.deepStrictEqual(answered.proposedValues.map(p => [p.state, p.item.content.replaces, p.item.content.proposal.itemKey]), [['open', 'cCzq-KiASmy8KCZlPQzOZlz', 'body-blood-serum-glucose-fasting']]);
+    assert.deepStrictEqual(answered.questions.map(q => q.state), ['answered', 'answered']);
+    assert.strictEqual(ho.handOverRefusal(answered, { candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { shownAt: AT, engines: ENGINES }), null);
+    assert.strictEqual(ho.handOverRefusal(answered, { candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { shownAt: AT - 1, engines: ENGINES }), 'changed-since-shown');
+    assert.strictEqual(ho.handOverRefusal(answered, { candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { shownAt: AT, engines: ['another'] }), 'engine-not-vouched');
+  });
+
+  it('[RSN2] a chart: a dated grid, its row questions with their box; row 1 dated gives its values; a box not read is not handed over', () => {
+    const read = rs.toDocumentConversation(CHART[0].results, HER, { at: AT });
+    assert.deepStrictEqual(read.questions.map(q => q.code), ['is-this-yours', 'which-row-date', 'which-row-date']);
+    assert.deepStrictEqual(read.questions[1].item.content.context.grid, { row: 1, column: 1 });
+    assert.strictEqual(cv.isDatedGrid(read), true);
+    const dated = rs.toDocumentConversation(CHART[1].results, HER, { at: AT });
+    assert.deepStrictEqual(dated.questions.map(q => q.state), ['open', 'answered', 'open']);
+    const refusals = dated.proposedValues.map(p => [p.item.content.grid.column, ho.handOverRefusal(dated, { candidateId: p.candidateId, action: 'confirm' }, { shownAt: AT, engines: ENGINES })]);
+    assert.deepStrictEqual(refusals, [[4, 'status'], [1, null], [2, null], [3, null]]);
+    // a value of a dated grid takes the day of its box, never an answered date
+    assert.strictEqual(cv.answeredDateOf(dated, dated.proposedValues[1].candidateId), null);
+  });
+
+  it('[RSN3] a report dated per page: which-page-date on its page; after the document again, the second page\'s values with her day', () => {
+    const read = rs.toDocumentConversation(PAGED[0].results, HER, { at: AT });
+    assert.strictEqual(cv.isDatedPerPage(read), true);
+    assert.deepStrictEqual(read.questions.find(q => q.code === 'which-page-date').item.content.context.anchor.page, 2);
+    assert.deepStrictEqual([PAGED[1].status, PAGED[1].holdCode], ['on-hold', 'needs-document']);
+    const again = rs.toDocumentConversation(PAGED[2].results, HER, { at: AT });
+    assert.deepStrictEqual(again.proposedValues.map(p => [p.item.content.anchor.page, p.item.content.status, p.item.content.proposal?.time ?? null]),
+      [[1, 'clear', 1710244800], [2, 'clear', 1714651200], [2, 'kept-aside', null]]);
+  });
+
+  it('[RSN4] the proposed document, a replaced value, not-mine; a view that is not one refused', () => {
+    const view = {
+      documentId: 'doc-x',
+      values: [
+        { candidateId: 'a', status: 'clear', state: 'open', proposal: { itemKey: 'body-weight', type: 'mass/kg', content: 60, time: AT } },
+        { candidateId: 'b', status: 'clear', state: 'open', replaces: 'a', proposal: { itemKey: 'body-weight', type: 'mass/kg', content: 61, time: AT } }
+      ],
+      questions: [{ questionId: 'q1', code: 'which-document-kind', state: 'open', answerable: true, candidateId: 'pd-1', options: ['laboratory-report'] }],
+      document: { time: AT, kind: 'laboratory-report' },
+      notices: ['dated-by-document']
+    };
+    const conv = rs.toDocumentConversation(view, HER, { at: AT });
+    assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.replacedBy]), [['a', 'b'], ['b', null]]);
+    assert.deepStrictEqual(conv.proposedDocuments.map(p => [p.candidateId, p.state, p.item.content.kind, p.item.content.proposal]), [['pd-1', 'open', 'proposed-document', view.document]]);
+    assert.deepStrictEqual(conv.notices, ['dated-by-document']);
+    const { questions: _q, ...noQuestion } = view;
+    assert.strictEqual(rs.toDocumentConversation({ ...noQuestion, questions: [] }, HER).proposedDocuments[0].candidateId, 'doc-x-document');
+    assert.strictEqual(rs.toDocumentConversation({ ...view, values: [], identity: 'not-mine' }, HER).identity, 'not-mine');
+    assert.throws(() => rs.toDocumentConversation({ documentId: 'x' }, HER), (e) => e instanceof HDSLibError && e.innerObject.reason === 'bad-request');
+    assert.throws(() => rs.toDocumentConversation(view, ''), (e) => e instanceof HDSLibError);
+  });
+});
+
+/** A fake sessions server: each route answers from `routes` (a function per `METHOD path`), every request recorded. */
+function fakeServer (routes) {
+  const seen = [];
+  const fetch = async (url, init) => {
+    const u = new URL(url);
+    const body = init.body instanceof Uint8Array ? init.body : init.body === undefined ? undefined : JSON.parse(init.body);
+    seen.push({ method: init.method, path: u.pathname, headers: init.headers, body });
+    const route = routes[`${init.method} ${u.pathname}`];
+    const [status, json] = route == null ? [404, { error: { id: 'not-found' } }] : route(body, seen);
+    return new Response(json === undefined ? 'not json' : JSON.stringify(json), { status, headers: { 'content-type': 'application/json' } });
+  };
+  return { fetch, seen };
+}
+
+const KEY = 'app-key-0123456789abcdef';
+const PARTNER_KEY = 'partner-key-0123456789abcd';
+const env = (status, results, extra = {}) => ({ session: 's1', status, results, cost: [], ...extra });
+
+describe('[RSC] the Reader session clients', function () {
+  it('[RSC1] the session API: open, the raw document, a read 202 polled to the draft, an answer, close; the key in the header only', async () => {
+    let polls = 0;
+    const { fetch, seen } = fakeServer({
+      'POST /sessions': () => [201, env('opened', { session: 's1', expiresAt: 1, idleS: 7200, allowed: { kinds: ['laboratory-report'], scopes: [] } })],
+      'POST /sessions/s1/documents': () => [200, env('prepared', { documents: [{ documentId: 'd1', mediaType: 'application/pdf', size: 3 }] })],
+      'POST /sessions/s1/documents/d1/read': () => [202, env('reading', { documentId: 'd1', values: [], questions: [], notices: [] })],
+      'GET /sessions/s1/documents/d1': () => (++polls < 3 ? [200, env('reading', LAB[0].results)] : [200, env('awaiting-answers', LAB[0].results, { cost: [{ task: 'concept-match', calls: 0 }] })]),
+      'POST /sessions/s1/documents/d1/answers': () => [200, env('read', LAB[1].results)],
+      'DELETE /sessions/s1': () => [200, env('closed', { records: 2 })]
+    });
+    const c = rs.sessionClient({ baseUrl: 'https://reader.example/', key: KEY, fetch, pollMs: 0 });
+    assert.strictEqual((await c.open({ subject: 'x' })).results.session, 's1');
+    const bytes = new TextEncoder().encode('%PDF');
+    assert.strictEqual((await c.submit('s1', { bytes, mediaType: 'application/pdf' })).status, 'prepared');
+    const read = await c.read('s1', 'd1');
+    assert.deepStrictEqual([read.status, polls, read.cost.length], ['awaiting-answers', 3, 1]);
+    const answered = await c.answer('s1', 'd1', [{ questionId: 'draft-e3', action: 'choose', option: 'yes' }]);
+    assert.strictEqual(answered.status, 'read');
+    assert.strictEqual((await c.close('s1')).results.records, 2);
+    assert.ok(seen.every(r => r.headers.authorization === `Bearer ${KEY}` && !r.path.includes(KEY)));
+    const sub = seen.find(r => r.path === '/sessions/s1/documents');
+    assert.deepStrictEqual([sub.headers['content-type'], sub.body], ['application/pdf', bytes]);
+    assert.deepStrictEqual(seen.find(r => r.path.endsWith('/answers')).body, { answers: [{ questionId: 'draft-e3', action: 'choose', option: 'yes' }] });
+  });
+
+  it('[RSC2] the partner service: a check 201 reading polled to the draft; answers with the source; close', async () => {
+    let polls = 0;
+    const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
+    const { fetch, seen } = fakeServer({
+      'POST /partner/v1/checks': () => [201, env('reading', { documentId: 'd1', values: [], questions: [], notices: [] })],
+      'GET /partner/v1/checks/s1': () => (++polls < 2 ? [200, env('reading', CHART[0].results)] : [200, env('awaiting-answers', CHART[polls > 2 ? 1 : 0].results)]),
+      'POST /partner/v1/checks/s1/answers': () => [202, env('reading', CHART[0].results)],
+      'DELETE /partner/v1/checks/s1': () => [200, env('closed', { records: 1 })]
+    });
+    const p = rs.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    const checked = await p.openCheck(source, { lang: 'fr' });
+    assert.deepStrictEqual([checked.status, checked.results.questions.length], ['awaiting-answers', 3]);
+    assert.deepStrictEqual(seen[0].body, { source, lang: 'fr' });
+    const answered = await p.answer('s1', 'd1', source, [{ questionId: 'draft-e3', action: 'confirm', day: '2026-03-01' }]);
+    assert.deepStrictEqual(answered.results.changes?.values.length, 3);
+    assert.deepStrictEqual(seen.find(r => r.method === 'POST' && r.path.endsWith('/answers')).body, { source, documentId: 'd1', answers: [{ questionId: 'draft-e3', action: 'confirm', day: '2026-03-01' }] });
+    assert.strictEqual((await p.close('s1')).status, 'closed');
+    assert.ok(seen.every(r => r.headers.authorization === `Bearer ${PARTNER_KEY}`));
+  });
+
+  it('[RSC3] refusals carry the server\'s code and status, never the key; still reading past the time; no polling with timeoutMs 0', async () => {
+    const { fetch } = fakeServer({
+      'POST /partner/v1/checks': (body) => (body.source.eventId === 'none' ? [404, { error: { id: 'document-not-found' } }] : [403, { error: { id: 'person-consent-required' } }]),
+      'GET /partner/v1/checks/s1': () => [200, env('reading', LAB[0].results)],
+      'DELETE /partner/v1/checks/s2': () => [502, undefined]
+    });
+    const p = rs.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
+    const refused = async (promise, reason, status) => {
+      await assert.rejects(promise, (e) => e instanceof HDSLibError && e.innerObject.reason === reason && e.innerObject.status === status && !e.message.includes(PARTNER_KEY));
+    };
+    await refused(p.openCheck(source), 'person-consent-required', 403);
+    await refused(p.openCheck({ ...source, eventId: 'none' }), 'document-not-found', 404);
+    await refused(p.close('s2'), 'unexpected-response', 502);
+    const slow = fakeServer({ 'POST /sessions/s1/documents/d1/read': () => [202, env('reading', LAB[0].results)], 'GET /sessions/s1/documents/d1': () => [200, env('reading', LAB[0].results)] });
+    const c = rs.sessionClient({ baseUrl: 'https://reader.example', key: KEY, fetch: slow.fetch, pollMs: 1, timeoutMs: 5 });
+    await assert.rejects(c.read('s1', 'd1'), (e) => e.innerObject.reason === 'still-reading' && e.innerObject.envelope.status === 'reading' && e.innerObject.session === 's1');
+    const once = await c.read('s1', 'd1', { timeoutMs: 0 });
+    assert.strictEqual(once.status, 'reading');
+    assert.throws(() => rs.sessionClient({ baseUrl: 'https://reader.example', key: '' }), (e) => e.innerObject.reason === 'bad-options');
+    await assert.rejects(c.draft('', 'd1'), (e) => e.innerObject.reason === 'bad-request');
+  });
+});

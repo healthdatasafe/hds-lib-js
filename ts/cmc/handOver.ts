@@ -511,13 +511,19 @@ export interface HandOverTarget {
  * becomes one `add` on `to.streamId`, written through `to.connection` unless that child already holds the same
  * (`sameAddCorrection`: a second run writes none twice). Then one `skip` answer on the professional's `sent` child for the
  * candidates sent (nothing was written on the professional's account), so the Reader can finish the document.
+ *
+ * 2.100.0, a Reader session's draft (plan 128 phase S, `readerSession.toDocumentConversation`): with `params.conversation`
+ * that conversation is used as is, `readerConnection` and `readerRel` may be null, and no answer is written (`answer`
+ * null: the session is the Reader's side, its answers go through the session's `answer`).
  */
 export async function handOverProposedValues (
-  readerConnection: pryv.Connection,
-  readerRel: ConversationRelationship,
-  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget; source?: HandOverSource | null; entries?: EnteredValue[] }
+  readerConnection: pryv.Connection | null,
+  readerRel: ConversationRelationship | null,
+  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget; source?: HandOverSource | null; entries?: EnteredValue[]; conversation?: DocumentConversation | null }
 ): Promise<{ answer: AnswerWritten | null; refused: Array<{ candidateId: string; reason: HandOverRefusal | EnteredRefusal }>; sent: Array<{ candidateId: string; correctionId: string }> }> {
-  if (!readerRel?.accessId) throw new HDSLibError('handOverProposedValues: the Reader relationship\'s accessId is required');
+  const given = params?.conversation ?? null;
+  if (given != null && given.about !== params.about) throw new HDSLibError('handOverProposedValues: the conversation is not about this document', { reason: 'bad-request' });
+  if (given == null && !readerRel?.accessId) throw new HDSLibError('handOverProposedValues: the Reader relationship\'s accessId is required');
   if (typeof params?.shownAt !== 'number') throw new HDSLibError('handOverProposedValues: shownAt is required');
   const to = params.to;
   if (to?.connection == null || !isCorrectionStreamId(to.streamId)) throw new HDSLibError('handOverProposedValues: `to` needs the contact\'s connection and its corr- child', { reason: 'no-hand-over-target' });
@@ -529,9 +535,13 @@ export async function handOverProposedValues (
   }
   const consent = await checkReaderCheckConsent(to.connection);
   if (consent.streamId !== to.streamId) throw new HDSLibError('handOverProposedValues: not the contact\'s corr- child', { reason: 'no-hand-over-target' });
-  const streams = await conversationStreamsFor(readerConnection, readerRel.accessId);
-  if (streams == null) throw new HDSLibError('handOverProposedValues: no conversation children', { reason: 'no-conversation' });
-  const conv = conversationOf(await listConversationItems(readerConnection, streams, { about: params.about }), params.about);
+  let conv: DocumentConversation;
+  if (given != null) conv = given;
+  else {
+    const streams = await conversationStreamsFor(readerConnection!, readerRel!.accessId);
+    if (streams == null) throw new HDSLibError('handOverProposedValues: no conversation children', { reason: 'no-conversation' });
+    conv = conversationOf(await listConversationItems(readerConnection!, streams, { about: params.about }), params.about);
+  }
   const refused: Array<{ candidateId: string; reason: HandOverRefusal | EnteredRefusal }> = [];
   const accepted: Array<{ pv: ProposedValueView; event: ReturnType<typeof buildCorrection> }> = [];
   // D77 (2.98.0): values typed for boxes the Reader did not read, plain adds pointing at the box
@@ -579,6 +589,7 @@ export async function handOverProposedValues (
     const id = found?.id ?? (await to.connection.apiOne('events.create', a.event as any, 'event') as { id: string }).id;
     sent.push({ candidateId: a.pv.candidateId, correctionId: id });
   }
-  const answer = await answerProposedValues(readerConnection, readerRel, { about: params.about, candidateIds: [...new Set(sent.map(s => s.candidateId))], action: 'skip', shownAt: params.shownAt });
+  if (given != null) return { answer: null, refused, sent };
+  const answer = await answerProposedValues(readerConnection!, readerRel!, { about: params.about, candidateIds: [...new Set(sent.map(s => s.candidateId))], action: 'skip', shownAt: params.shownAt });
   return { answer, refused, sent };
 }
