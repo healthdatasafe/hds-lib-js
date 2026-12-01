@@ -46,6 +46,7 @@ import './eventDetails.test.js';
 import './eventToShortText.test.js';
 import './formatEventDate.test.js';
 import './genetics.test.js';
+import './immunization.test.js';
 import './getAttachmentUrl.test.js';
 import './hdsLib.test.js';
 import './hdsModel.test.js';
