@@ -33178,6 +33178,8 @@ exports.requestedRelationshipsOf = requestedRelationshipsOf;
 exports.handOverRefusal = handOverRefusal;
 exports.correctionOfProposedValue = correctionOfProposedValue;
 exports.sameAddCorrection = sameAddCorrection;
+exports.enteredRefusal = enteredRefusal;
+exports.correctionOfEnteredValue = correctionOfEnteredValue;
 exports.provenanceAdded = provenanceAdded;
 exports.addProvenanceOf = addProvenanceOf;
 exports.sentCandidates = sentCandidates;
@@ -33411,6 +33413,81 @@ function gridOf(g) {
     const ok = (n) => Number.isInteger(n) && n >= 1 && n <= 99;
     return g != null && typeof g === 'object' && ok(g.row) && ok(g.column) ? { row: g.row, column: g.column } : null;
 }
+const DAY_S = 86400;
+/** Two proposed values of one box: same attachment, page, row and column */
+function sameBox(a, b) {
+    return a?.grid != null && b?.grid != null && a.grid.row === b.grid.row && a.grid.column === b.grid.column &&
+        a.anchor?.attachmentId === b.anchor?.attachmentId && a.anchor?.page === b.anchor?.page;
+}
+/**
+ * Why a typed value cannot be sent for a box (D77), null when it can (pure): the candidate is a `not-read` box of a dated
+ * grid (with `grid` and `anchor`), open or skipped, not changed since `shownAt`, the conversation not `not-mine`; the
+ * engine that placed the box is vouched for (the box is its claim); the value passes `checkValueProposal`; `time` is
+ * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day.
+ */
+function enteredRefusal(conv, entry, params) {
+    const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
+    if (pv == null)
+        return 'unknown-candidate';
+    if (pv.item.modified > params.shownAt)
+        return 'changed-since-shown';
+    if (conv.identity === 'not-mine')
+        return 'not-mine';
+    const c = pv.item.content;
+    if (c.reason !== 'not-read' || c.grid == null || c.anchor == null)
+        return 'not-a-not-read-box';
+    if (pv.state !== 'open' && pv.state !== 'skipped')
+        return 'answered';
+    if (!(params.engines ?? []).includes(c.extraction?.engine))
+        return 'engine-not-vouched';
+    const issue = (0, conversation_ts_1.checkValueProposal)(entry.value);
+    if (issue != null)
+        return issue;
+    const t = entry.time;
+    const now = params.now ?? Date.now() / 1000;
+    if (!Number.isInteger(t) || ((t % DAY_S) + DAY_S) % DAY_S !== DAY_S / 2 || t > now + DAY_S)
+        return 'invalid-time';
+    const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== 'not-read' && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
+    if (read != null && read.item.content.proposal.time !== t)
+        return 'day-differs';
+    return null;
+}
+/**
+ * The `correction/entry-v1` `add` for a typed value (D77, pure; the pack must be loaded): the value on its day
+ * (`hdsTimePrecision: day`), and with `source` (her original chart) `about`, the anchor on her attachment and the grid of
+ * the box. **No `hdsExtraction`**: the program did not read it (CORRECTIONS.md § A value a contact checked: "a value a
+ * program read"); her app applies it as a plain add. Never a `sourceKey` or a candidate id.
+ */
+function correctionOfEnteredValue(pv, entry, p, opts = {}) {
+    const v = entry.value;
+    const clientData = {};
+    for (const k of CORRECTED_CLIENT_DATA)
+        if (v.clientData?.[k] != null)
+            clientData[k] = v.clientData[k];
+    const provenance = {};
+    if (p.source != null && typeof p.source.about === 'string') {
+        provenance.about = p.source.about;
+        const a = pv.content.anchor;
+        const herAttachment = a != null ? p.source.attachments?.[a.attachmentId] : undefined;
+        if (a != null && typeof herAttachment === 'string' && Number.isInteger(a.page)) {
+            provenance.anchor = { attachmentId: herAttachment, page: a.page, ...(Array.isArray(a.bbox) ? { bbox: a.bbox } : {}) };
+            const grid = gridOf(pv.content.grid);
+            if (grid != null)
+                provenance.grid = grid;
+        }
+    }
+    return (0, corrections_ts_1.buildCorrection)({
+        ...provenance,
+        streamId: p.streamId,
+        kind: 'add',
+        authorRole: p.authorRole,
+        itemKey: v.itemKey,
+        corrected: { type: v.type, content: v.content, ...(Object.keys(clientData).length > 0 ? { clientData } : {}) },
+        time: entry.time,
+        timePrecision: 'day',
+        ...(p.comment != null ? { comment: p.comment } : {})
+    }, opts);
+}
 /**
  * Whether `event` carries provenance `existing` (the same add, `sameAddCorrection`) lacks (data-model 4.64.0): who read
  * and checked it (`hdsExtraction`), or its box on her chart (`hdsSourceAnchor`). Such an add, sent before D76, is
@@ -33486,6 +33563,13 @@ function sentCandidates(conv, corrections, streamId) {
         if (pv.state === 'open')
             continue;
         const p = pv.item.content.proposal;
+        // D77: a not-read box sent as a typed value: an add on its box (grid and page), when it was sent with her chart
+        if (p == null && pv.item.content.reason === 'not-read') {
+            const c = pv.item.content;
+            if (adds.some(a => a.clientData?.hdsSourceGrid?.row === c.grid?.row && a.clientData?.hdsSourceGrid?.column === c.grid?.column && a.clientData?.hdsSourceAnchor?.page === c.anchor?.page))
+                out.add(pv.candidateId);
+            continue;
+        }
         if (p == null)
             continue;
         const time = typeof p.time === 'number' ? p.time : (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId)?.time;
@@ -33576,6 +33660,21 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
     const conv = (0, conversation_ts_1.conversationOf)(await (0, conversation_ts_1.listConversationItems)(readerConnection, streams, { about: params.about }), params.about);
     const refused = [];
     const accepted = [];
+    // D77 (2.98.0): values typed for boxes the Reader did not read, plain adds pointing at the box
+    for (const entry of params.entries ?? []) {
+        const reason = enteredRefusal(conv, entry, params);
+        if (reason != null) {
+            refused.push({ candidateId: entry?.candidateId, reason });
+            continue;
+        }
+        const pv = conv.proposedValues.find(p => p.candidateId === entry.candidateId);
+        try {
+            accepted.push({ pv, event: correctionOfEnteredValue(pv.item, entry, { streamId: to.streamId, authorRole: to.authorRole, source: params.source ?? null }) });
+        }
+        catch {
+            refused.push({ candidateId: entry.candidateId, reason: 'invalid-correction' });
+        }
+    }
     for (const decision of params.decisions ?? []) {
         const reason = handOverRefusal(conv, decision, params);
         if (reason != null) {
@@ -33618,7 +33717,7 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
         const id = found?.id ?? (await to.connection.apiOne('events.create', a.event, 'event')).id;
         sent.push({ candidateId: a.pv.candidateId, correctionId: id });
     }
-    const answer = await (0, conversation_ts_1.answerProposedValues)(readerConnection, readerRel, { about: params.about, candidateIds: sent.map(s => s.candidateId), action: 'skip', shownAt: params.shownAt });
+    const answer = await (0, conversation_ts_1.answerProposedValues)(readerConnection, readerRel, { about: params.about, candidateIds: [...new Set(sent.map(s => s.candidateId))], action: 'skip', shownAt: params.shownAt });
     return { answer, refused, sent };
 }
 
@@ -57969,6 +58068,62 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(again.sent[0].correctionId, fresh.id);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
+  });
+
+  describe('[HOV-U] D77: a value typed for a box the Reader did not read', () => {
+    const HER = 'ckher0000001';
+    const box = (column, row = 2) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const notRead = (column, row = 2) => ({ kind: 'proposed-value', about: DOC, candidateId: 'n-' + column, printed: { label: String(column) }, ...box(column, row), status: 'unmapped', reason: 'not-read', extraction });
+    const bleeding = { itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5 };
+    const entry = (over = {}) => ({ candidateId: 'n-5', value: bleeding, time: D, ...over });
+
+    it('[HOV12] refused: a read box, an unvouched engine, a bad day, another day than the box\'s read part, an invalid value', () => {
+      const pvOf = (content, state = 'open') => ({ candidateId: content.candidateId, state, item: { id: 'i-' + content.candidateId, modified: 10, content } });
+      const read = pvOf({ ...ferritin('c1'), ...box(6) });
+      const conv = { identity: 'open', proposedValues: [pvOf(notRead(5)), read, pvOf({ ...notRead(6), candidateId: 'n-6' }), pvOf(notRead(7), 'confirmed')], questions: [], received: [] };
+      const p = { shownAt: 100, engines: ENGINES, now: D + 86400 * 30 };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry(), p), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'c1' }), p), 'not-a-not-read-box');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'x' }), p), 'unknown-candidate');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'n-7' }), p), 'answered');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry(), { ...p, engines: ['another'] }), 'engine-not-vouched');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry(), { ...p, shownAt: 5 }), 'changed-since-shown');
+      for (const time of [D + 3600, D + 0.5, D + 86400 * 60, 'x']) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ time }), p), 'invalid-time', String(time));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'n-6', time: D + 86400 }), p), 'day-differs', 'the read part of box 6 is on D');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'n-6' }), p), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ value: { ...bleeding, type: 'mass/kg' } }), p), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, identity: 'not-mine' }, entry(), p), 'not-mine');
+    });
+
+    it('[HOV13] sent as a plain add pointing at the box (no hdsExtraction); once; applied as a plain add; shown as sent', async () => {
+      const { pro, rel, her, contact, conv } = await setup([notRead(5)]);
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+      const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+      const run = () => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [], entries: [entry()], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+      const out = await run();
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(out.refused, []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.sent.length, 1);
+      const add = her.events.get(out.sent[0].correctionId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(add, { writer: true }), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([add.content.kind, add.content.itemKey, add.content.corrected, add.content.about, add.time], ['add', 'body-vulva-bleeding', { type: 'ratio/proportion', content: 0.5 }, HER, D]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(add.clientData.hdsExtraction, undefined, 'the program did not read it');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(add.clientData.sourceKey, undefined);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(add.clientData.hdsSourceAnchor, { eventId: HER, attachmentId: 'herAtt', page: 1, bbox: [12.5, 22.4, 2.5, 12.9] });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(add.clientData.hdsSourceGrid, { row: 2, column: 5 });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(add.clientData.hdsTimePrecision, 'day');
+      // her app applies it as a plain add: the trace only (no box, no curation without hdsExtraction)
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf(add, { document: { id: HER, attachments: [{ id: 'herAtt' }] }, counts: true }), { clientData: { related: { [add.id]: true } }, document: null });
+      const c = await conv();
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state]), [['n-5', 'skipped']]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, [...her.events.values()], CORR)], ['n-5']);
+      // a second run writes nothing
+      const again = await run();
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(again.sent[0].correctionId, add.id);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 1);
+      // without her chart: no about, no anchor, no grid
+      const bare = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfEnteredValue({ content: notRead(5) }, entry(), { streamId: CORR, authorRole: 'other' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([bare.content.about, bare.clientData.hdsSourceAnchor, bare.clientData.hdsSourceGrid, bare.clientData.hdsExtraction], [undefined, undefined, undefined, undefined]);
+    });
   });
 
   it('[HOV8] no vouched engine (a relationship without its appCode): refused at once, nothing written', async () => {
