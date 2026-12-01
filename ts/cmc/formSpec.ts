@@ -32,6 +32,7 @@ import { CMC_APP_CODES, CMC_EVENT_TYPES, appSubScope, extractAppSubScopeSuffix }
 import type { Permission } from '../appTemplates/interfaces.ts';
 import type { localizableText } from '../localizeText.ts';
 import { cmcText } from './cmcText.ts';
+import { ensureProfileShare, profileEndpointOf } from '../appDescription.ts';
 import type {
   AppTemplateSection,
   CustomFieldDeclaration,
@@ -440,16 +441,29 @@ export async function createInviteWithFormSpec (
     consent?: localizableText;
     features?: { chat?: boolean; systemMessaging?: boolean };
     requesterMeta?: Record<string, any>;
+    /**
+     * Opt-in, recommended (APP-DESCRIPTION.md § The requester's profile, plan 147): point the invite at the
+     * requester's profile name and picture (`requesterMeta.hdsProfile`). `true` mints or reuses the account's profile
+     * share with this connection (`appDescription.ensureProfileShare`); a string is that share's endpoint, kept by the
+     * app (a group's members, whose tokens cannot mint it).
+     */
+    shareProfile?: boolean | string;
     to?: string | null;
   }
 ): Promise<{ inviteEventId: string; capabilityUrl: string; mode: string; expiresAt: number | null | undefined }> {
   if (params.expiresAt === null && params.mode !== 'open-link') {
     throw new Error('createInviteWithFormSpec: expiresAt null (no expiry) requires mode "open-link"');
   }
-  const requesterMeta = Object.assign(
+  const requesterMeta: Record<string, any> = Object.assign(
     { displayName: params.displayName, appId: params.appCode },
     params.requesterMeta ?? {}
   );
+  if (params.shareProfile) {
+    const apiEndpoint = typeof params.shareProfile === 'string'
+      ? params.shareProfile
+      : await ensureProfileShare(connection as any);
+    if (profileEndpointOf({ hdsProfile: { apiEndpoint } })) requesterMeta.hdsProfile = { apiEndpoint };
+  }
   const request: any = {
     title: cmcText(params.title ?? params.formSpec.title ?? { en: params.displayName }),
     description: cmcText(params.description ?? params.formSpec.description ?? { en: '' }),

@@ -62,6 +62,8 @@ export interface CmcAcceptedRelationship {
   hdsFormSpec?: FormSpec | null;
   /** The requester's own name, mirrored at accept (`appDescription.requesterNameOfAccept(content)`) */
   requesterName?: string | null;
+  /** The requester's profile share, mirrored at accept (`appDescription.profileEndpointOf(content)`, plan 147) */
+  profileEndpoint?: string | null;
 }
 
 /**
@@ -78,9 +80,13 @@ export interface CmcRelationship {
   acceptEventId: string | null;
   /** Counterparty identity */
   counterparty: { username: string; host: string };
-  /** Counterparty apiEndpoint — used to read doctor's chat + form-spec. Null until back-channel handshake completes. */
+  /**
+   * `clientData.cmc.counterparty.apiEndpoint`: since open-pryv.io 2.0.0-rc.94 it names the counterparty's endpoint
+   * WITHOUT its token, for every caller (the core keeps the token server-side), so nothing can be read through it.
+   * Identity only. The requester's chat reaches her through the platform; its profile through `profileEndpoint`.
+   */
   counterpartyApiEndpoint: string | null;
-  /** Doctor-side chat stream id (patient reads doctor's outgoing chat from here, via counterparty apiEndpoint) */
+  /** Doctor-side chat stream id (on the counterparty's account; not readable through `counterpartyApiEndpoint` since rc.94) */
   remoteChatStreamId: string | null;
   /** Doctor-side collector / form-spec stream id (form-spec template lives under here) */
   remoteCollectorStreamId: string | null;
@@ -100,6 +106,11 @@ export interface CmcRelationship {
   hdsFormSpec: FormSpec | null;
   /** The requester's own name mirrored on the accept event; null when none was mirrored (older accepts, app invites) */
   requesterName?: string | null;
+  /**
+   * The requester's profile share (`content.hdsProfile.apiEndpoint` on the accept event), to read its name and picture
+   * with `appDescription.readRequesterProfile(endpoint, counterparty, { pryv })`; null when the invite carried none.
+   */
+  profileEndpoint?: string | null;
 }
 
 /**
@@ -420,8 +431,9 @@ export class Contact {
   /**
    * Chat-stream descriptors, one per chat-enabled relationship.
    *
-   * `read` is the doctor-side stream id (read via `counterpartyApiEndpoint`
-   * — caller must construct a `pryv.Connection(counterpartyApiEndpoint)`).
+   * `read` is the doctor-side stream id. `counterpartyApiEndpoint` is kept
+   * for identity only: since open-pryv.io rc.94 it carries no token, so it
+   * cannot read that stream.
    * `write` is the patient-side stream id on the patient's own connection.
    */
   get cmcChatStreams (): Array<{
@@ -628,7 +640,8 @@ export class Contact {
         grantedPermissions: canonicalPermissions(access.permissions),
         acceptedAt: matchingAccept?.acceptedAt ?? null,
         hdsFormSpec: matchingAccept?.hdsFormSpec ?? null,
-        requesterName: matchingAccept?.requesterName ?? null
+        requesterName: matchingAccept?.requesterName ?? null,
+        profileEndpoint: matchingAccept?.profileEndpoint ?? null
       };
       contact.cmcRelationships.push(rel);
       contact.addAccessObject(access);
