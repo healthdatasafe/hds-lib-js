@@ -33219,10 +33219,8 @@ async function setReaderCheckConsent(connection, corrStreamId, consent, opts = {
         throw new errors_ts_1.HDSLibError('setReaderCheckConsent: no such child', { reason: 'unknown-stream' });
     const clientData = { ...(stream.clientData ?? {}) };
     const value = consent ? { consentedAt: Math.round(opts.now ?? Date.now() / 1000), textVersion: exports.READER_CHECK_TEXT_VERSION } : null;
-    if (value != null)
-        clientData[exports.READER_CHECK_KEY] = value;
-    else
-        delete clientData[exports.READER_CHECK_KEY];
+    // B-2026-12-01-20: a Pryv core merges `clientData` key by key on `streams.update`; only `null` removes a key
+    clientData[exports.READER_CHECK_KEY] = value;
     await connection.apiOne('streams.update', { id: corrStreamId, update: { clientData } }, 'stream');
     return value;
 }
@@ -57666,7 +57664,13 @@ function account (accessInfo = { type: 'personal' }) {
       case 'streams.update': {
         const s = state.streams.find(x => x.id === params.id);
         if (!s) throw apiError('unknown-resource');
-        Object.assign(s, structuredClone(params.update));
+        // as a Pryv core: clientData merged key by key, a key set to null removed (B-2026-12-01-20)
+        const { clientData, ...rest } = structuredClone(params.update);
+        Object.assign(s, rest);
+        if (clientData != null) {
+          s.clientData = { ...(s.clientData ?? {}), ...clientData };
+          for (const [k, v] of Object.entries(clientData)) if (v === null) delete s.clientData[k];
+        }
         return out('stream', structuredClone(s));
       }
       case 'events.create': {
@@ -57827,6 +57831,7 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.checkReaderCheckConsent(contact), { streamId: CORR, consent: { consentedAt: 1000, textVersion: 1 } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.readerCheckConsentOf({ clientData: { readerCheck: { consentedAt: 1, textVersion: 0 } } }), null, 'an older text asks again');
     await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, false);
+    // B-2026-12-01-20: withdrawn on a core that merges clientData (the key is sent as null, not left out)
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(child.clientData, { hdsEntryCorrections: { relationship: 'rel-pro' } });
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.checkReaderCheckConsent(contact), (err) => err.innerObject?.reason === 'person-consent-required');
     const noChild = Object.assign(Object.create(null), her, { accessInfo: async () => ({ permissions: [{ streamId: 'body', level: 'read' }] }) });
