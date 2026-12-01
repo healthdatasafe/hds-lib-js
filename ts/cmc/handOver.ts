@@ -1,0 +1,344 @@
+/**
+ * A professional checks a Reader's draft and hands the checked values to the person (plan 128 D70, the partner
+ * demonstrator; READER-FOR-CONTACTS.md Part A, hand-over W2). No data-model change: plain use of today's contracts.
+ *
+ * - The professional's own HDS account is the person of a conversation with the Reader (CONVERSATION.md): the picture is
+ *   a document of the professional's, the draft lands on the professional's `received` child, the professional answers on
+ *   its `sent` child. A value handed over is answered `skip` there: nothing was written on the professional's account.
+ * - The professional is also a CMC contact of hers (it invited her, she accepted): `read` on her items and its own `corr-`
+ *   child of `entry-corrections` (CORRECTIONS.md). A checked value goes to her as one `correction/entry-v1` `add` on that
+ *   child, written with the contact's access; her app saves it with her token. Nothing enters her record without her (D9).
+ * - Her one-time consent ("{name} may have my chart read by HDS Reader and send me what they checked") is the app key
+ *   `readerCheck` on her `corr-` child for that contact: written by her own session, read by the contact through its
+ *   grant before each share, removed to withdraw. **An app key for the demonstrator, not a data-model key** (provisional,
+ *   Fable, D64): the provenance minor (READER-FOR-CONTACTS § A3 step 5) documents or replaces it.
+ *
+ * The functions that decide (`correctionOfProposedValue`, `sameAddCorrection`, `sentCandidates`,
+ * `existingValueMatches`, `handOverRefusal`) are pure: the conversation, her events or corrections and the loaded pack,
+ * never a connection, so a later analysis session (Part B) feeds them as well.
+ */
+import { pryv } from '../patchedPryv.ts';
+import { HDSLibError } from '../errors.ts';
+import { getModel } from '../HDSModel/HDSModelInitAndSingleton.ts';
+import { ENTRY_CORRECTION, PROFESSIONAL_ROLES, buildCorrection, currentCorrections } from '../HDSModel/corrections.ts';
+import type { CorrectionLike, ProfessionalRole } from '../HDSModel/corrections.ts';
+import { isCorrectionStreamId } from './correctionIds.ts';
+import {
+  answerProposedValues, answeredDateOf, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, holdsProposedValue,
+  listConversationItems, onComparedDay, proposalRefusal
+} from './conversation.ts';
+import type {
+  AnsweredDate, AnswerWritten, ConversationItem, ConversationRelationship, Decision, DocumentConversation, ProposalRefusal,
+  ProposedValueView, ValueCorrection
+} from './conversation.ts';
+
+// ---- her consent (app key on her corr- child) ---- //
+
+/** The app key of her consent on her `corr-` child for one contact (D70, not a data-model key). */
+export const READER_CHECK_KEY = 'readerCheck';
+/** The version of the consent text she accepted; a new text asks again. */
+export const READER_CHECK_TEXT_VERSION = 1;
+
+export interface ReaderCheckConsent { consentedAt: number; textVersion: number }
+
+/** Her consent as a stream carries it (`streams.get`, either side), or null: absent, malformed or an older text. */
+export function readerCheckConsentOf (stream: { clientData?: Record<string, any> | null } | null | undefined): ReaderCheckConsent | null {
+  const c = stream?.clientData?.[READER_CHECK_KEY];
+  if (c == null || typeof c !== 'object' || typeof c.consentedAt !== 'number' || c.textVersion !== READER_CHECK_TEXT_VERSION) return null;
+  return { consentedAt: c.consentedAt, textVersion: c.textVersion };
+}
+
+async function streamOf (connection: pryv.Connection, streamId: string): Promise<any | null> {
+  const all = await connection.apiOne('streams.get', {} as any, 'streams') as any[];
+  const find = (list: any[]): any => {
+    for (const s of list ?? []) {
+      if (s.id === streamId) return s;
+      const f = find(s.children);
+      if (f != null) return f;
+    }
+    return null;
+  };
+  return find(all);
+}
+
+/**
+ * She gives (or, `false`, withdraws) her consent on her `corr-` child for one contact, with her own token: a delegate's is
+ * refused (`owner-grant-required`, as D69's grants). The child's other keys (`hdsEntryCorrections`) are kept.
+ */
+export async function setReaderCheckConsent (connection: pryv.Connection, corrStreamId: string, consent: boolean, opts: { now?: number } = {}): Promise<ReaderCheckConsent | null> {
+  if (!isCorrectionStreamId(corrStreamId)) throw new HDSLibError('setReaderCheckConsent: not a corr- child', { reason: 'not-a-correction-child' });
+  if (await delegatedAccessOf(connection) != null) throw new HDSLibError('setReaderCheckConsent: only the account owner consents', { reason: 'owner-grant-required' });
+  const stream = await streamOf(connection, corrStreamId);
+  if (stream == null) throw new HDSLibError('setReaderCheckConsent: no such child', { reason: 'unknown-stream' });
+  const clientData = { ...(stream.clientData ?? {}) };
+  const value = consent ? { consentedAt: Math.round(opts.now ?? Date.now() / 1000), textVersion: READER_CHECK_TEXT_VERSION } : null;
+  if (value != null) clientData[READER_CHECK_KEY] = value;
+  else delete clientData[READER_CHECK_KEY];
+  await connection.apiOne('streams.update', { id: corrStreamId, update: { clientData } } as any, 'stream');
+  return value;
+}
+
+/**
+ * The contact's side, before each share: its `corr-` child on her account (from its own `access-info`), and her consent
+ * read fresh on it. Throws `HDSLibError` with `reason`: `no-correction-child` (she gave the contact no child: no hand-over
+ * possible), `person-consent-required` (no consent, withdrawn, or an older text). Never cache the answer.
+ */
+export async function checkReaderCheckConsent (contactConnection: pryv.Connection): Promise<{ streamId: string; consent: ReaderCheckConsent }> {
+  const streamId = await handOverStreamOf(contactConnection);
+  if (streamId == null) throw new HDSLibError('checkReaderCheckConsent: the contact holds no corr- child', { reason: 'no-correction-child' });
+  const consent = readerCheckConsentOf(await streamOf(contactConnection, streamId));
+  if (consent == null) throw new HDSLibError('checkReaderCheckConsent: she has not consented', { reason: 'person-consent-required' });
+  return { streamId, consent };
+}
+
+/**
+ * The hand-over target of a contact's connection to her account: its `corr-` child (granted `contribute`), or null when
+ * the contact holds none. Reads `access-info`.
+ */
+export async function handOverStreamOf (contactConnection: pryv.Connection): Promise<string | null> {
+  const info = await contactConnection.accessInfo() as { permissions?: Array<{ streamId?: string; level?: string }> };
+  return (info?.permissions ?? []).find(p => isCorrectionStreamId(p.streamId) && p.level === 'contribute')?.streamId ?? null;
+}
+
+// ---- the people a professional checks for (the requester's side of CMC) ---- //
+
+export interface CheckedPerson {
+  /** The `consent/accept-cmc` event on the professional's `:_cmc:inbox`: the relationship, as the professional knows it */
+  acceptEventId: string;
+  username: string;
+  host: string;
+  /** Her data grant to the professional (holds a token: never store or log it) */
+  apiEndpoint: string;
+}
+
+/**
+ * The people who accepted an invite of this account and still hold the relationship: its `:_cmc:inbox` accepts, less
+ * those a `consent/revoke-cmc` ended (as doctor-dashboard reads them). The latest accept per person.
+ */
+export async function requestedRelationshipsOf (connection: pryv.Connection, cmc: { revocationFromEvent: (e: any) => any; revocationMatches: (r: any, rel: any) => boolean }): Promise<CheckedPerson[]> {
+  const events = await connection.apiOne('events.get', { streams: [':_cmc:inbox'], types: ['consent/accept-cmc', 'consent/revoke-cmc'], limit: 1000 } as any, 'events') as any[];
+  const revocations = events.filter(e => e.type === 'consent/revoke-cmc').map(e => cmc.revocationFromEvent(e));
+  const byPerson = new Map<string, CheckedPerson & { time: number }>();
+  for (const e of events.filter(x => x.type === 'consent/accept-cmc')) {
+    const c = e.content ?? {};
+    const from = c.from ?? c.acceptedBy;
+    const apiEndpoint = c.grantedAccess?.apiEndpoint ?? c.dataGrantApiEndpoint;
+    if (typeof from?.username !== 'string' || typeof from?.host !== 'string' || typeof apiEndpoint !== 'string') continue;
+    const rel = { accessId: c.backChannelAccessId ?? undefined, inviteEventId: c.inviteEventId ?? undefined, from: { username: from.username, host: from.host } };
+    if (revocations.some(r => (r.time ?? 0) >= (e.time ?? 0) && cmc.revocationMatches(r, rel))) continue;
+    const key = from.username + '@' + from.host;
+    const prev = byPerson.get(key);
+    if (prev == null || prev.time < (e.time ?? 0)) byPerson.set(key, { acceptEventId: e.id, username: from.username, host: from.host, apiEndpoint, time: e.time ?? 0 });
+  }
+  return [...byPerson.values()].map(({ time: _t, ...p }) => p).sort((a, b) => a.username.localeCompare(b.username));
+}
+
+// ---- the values (pure) ---- //
+
+export type HandOverRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'no-date' | 'no-correction' | 'invalid-correction';
+
+const CORRECTED_CLIENT_DATA = ['hdsComparator', 'hdsBasis'];
+
+/**
+ * Why a decision cannot be handed over, as her own app would refuse to write it (`acceptProposedValues`), less the
+ * identity gate: the professional bound the picture to her before sharing it, and answers `is-this-yours` with `skip`.
+ * Null when it can (pure).
+ */
+export function handOverRefusal (conv: DocumentConversation, decision: Decision, params: { shownAt: number; engines: readonly string[] }): HandOverRefusal | null {
+  const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
+  if (pv == null) return 'unknown-candidate';
+  if (pv.item.modified > params.shownAt) return 'changed-since-shown';
+  if (conv.identity === 'not-mine') return 'not-mine';
+  const refusal = proposalRefusal(pv, params.engines);
+  if (refusal != null) return refusal;
+  if (decision.action === 'correct') {
+    if (decision.correction == null) return 'no-correction';
+    const issue = checkValueProposal(decision.correction);
+    if (issue != null) return issue;
+  }
+  if (pv.item.content.proposal.time == null && answeredDateOf(conv, pv.candidateId)?.time == null) return 'no-date';
+  return null;
+}
+
+/**
+ * The `correction/entry-v1` `add` for one proposed value, as checked (pure; the pack must be loaded): the proposal's (or
+ * the correction's) type and content, its comparator, on the day of the proposal (or of `date`, a `which-date` answer).
+ * No `about` and no anchor: the picture is on the professional's account, never on hers. Throws an `HDSLibError` with
+ * `reason: 'no-date'` when the value has no day, and `buildCorrection`'s issues when it does not pass the writer's checks.
+ */
+export function correctionOfProposedValue (
+  pv: ConversationItem,
+  p: { streamId: string; authorRole: ProfessionalRole | string; correction?: ValueCorrection; date?: AnsweredDate | null; comment?: string },
+  opts: { model?: any } = {}
+): ReturnType<typeof buildCorrection> {
+  const proposal = pv.content.proposal;
+  const source = p.correction ?? proposal;
+  const carried: Record<string, any> = p.correction?.clientData ?? proposal.clientData ?? {};
+  const clientData: Record<string, any> = {};
+  for (const k of CORRECTED_CLIENT_DATA) if (carried[k] != null) clientData[k] = carried[k];
+  let time: number | undefined;
+  let timePrecision: any;
+  if (typeof proposal.time === 'number') {
+    time = proposal.time;
+    timePrecision = proposal.clientData?.hdsTimePrecision;
+  } else if (p.date != null && p.date.timePrecision !== 'unknown' && typeof p.date.time === 'number') {
+    time = p.date.time;
+    timePrecision = p.date.timePrecision;
+  }
+  if (time == null) throw new HDSLibError('correctionOfProposedValue: the value has no day', { reason: 'no-date', candidateId: pv.content.candidateId });
+  return buildCorrection({
+    streamId: p.streamId,
+    kind: 'add',
+    authorRole: p.authorRole,
+    itemKey: source.itemKey,
+    corrected: { type: source.type, content: source.content, ...(Object.keys(clientData).length > 0 ? { clientData } : {}) },
+    time,
+    ...(timePrecision != null ? { timePrecision } : {}),
+    ...(p.comment != null ? { comment: p.comment } : {})
+  }, opts);
+}
+
+/**
+ * Whether `existing` already says what `event` says: an `add` on the same child, for the same item, on the same moment
+ * and precision, with the same type and content (as § A value she already has compares them, the comparator too). A
+ * hand-over run again after a failure finds its earlier corrections this way and writes none twice (pure).
+ */
+export function sameAddCorrection (event: { streamIds: string[]; time: number; content: any; clientData?: any }, existing: CorrectionLike): boolean {
+  const a = event.content;
+  const b = existing?.content;
+  if (b?.kind !== 'add' || a?.kind !== 'add' || existing.streamIds?.[0] !== event.streamIds[0] || b.itemKey !== a.itemKey) return false;
+  if (existing.time !== event.time || (existing.clientData?.hdsTimePrecision ?? null) !== (event.clientData?.hdsTimePrecision ?? null)) return false;
+  if ((b.corrected?.clientData?.hdsComparator ?? null) !== (a.corrected?.clientData?.hdsComparator ?? null)) return false;
+  const proposal = { itemKey: a.itemKey, type: a.corrected?.type, content: a.corrected?.content, clientData: a.corrected?.clientData ?? {} };
+  return holdsProposedValue({ type: b.corrected?.type, content: b.corrected?.content, clientData: b.corrected?.clientData ?? {} }, { content: { proposal } } as any);
+}
+
+/**
+ * The candidates of `conv` already handed over: answered (`skip`) on the professional's side, with an `add` on `streamId`
+ * among `corrections` (current ones, trashed left out) for the same item and day holding the value as proposed or as
+ * corrected. What the professional's screen says "sent to {name}" (pure).
+ */
+export function sentCandidates (conv: DocumentConversation, corrections: CorrectionLike[], streamId: string): Set<string> {
+  const adds = currentCorrections(corrections ?? []).filter(c => c.content?.kind === 'add' && c.streamIds?.[0] === streamId);
+  const out = new Set<string>();
+  for (const pv of conv.proposedValues) {
+    if (pv.state === 'open') continue;
+    const p = pv.item.content.proposal;
+    if (p == null) continue;
+    const time = typeof p.time === 'number' ? p.time : answeredDateOf(conv, pv.candidateId)?.time;
+    if (typeof time !== 'number') continue;
+    if (adds.some(c => c.time === time && c.content?.itemKey === p.itemKey)) out.add(pv.candidateId);
+  }
+  return out;
+}
+
+/**
+ * CONVERSATION.md § A value she already has, as a pure function (pack loaded): which open proposed values of `conv` her
+ * `events` already hold, one event per candidate. Her events: of the item's stream and one of its types, not trashed,
+ * not written from document `about` (`sourceKey`), on the value's day (`onComparedDay`), holding the value. An event goes
+ * to one candidate: its own UTC day first, then the nearest, then the first candidate. For her events read through a
+ * contact's grant (a professional's check, D70); her own app keeps `autoMarkDuplicates`.
+ */
+export function existingValueMatches (
+  conv: DocumentConversation,
+  events: Array<{ id: string; type: string; time: number; streamIds?: string[]; trashed?: boolean; content?: any; clientData?: Record<string, any> }>,
+  opts: { about?: string } = {}
+): Array<{ candidateId: string; eventId: string }> {
+  const model = getModel();
+  const marker = opts.about != null ? `:document:${opts.about}:` : null;
+  const pairs: Array<{ candidateId: string; index: number; event: string; own: number; distance: number }> = [];
+  conv.proposedValues.forEach((pv: ProposedValueView, index) => {
+    const proposal = pv.item.content.proposal;
+    if (pv.state !== 'open' || proposal == null) return;
+    const time = typeof proposal.time === 'number' ? proposal.time : answeredDateOf(conv, pv.candidateId)?.time;
+    if (typeof time !== 'number') return;
+    const day = utcDay(time);
+    const itemDef = model.itemsDefs.forKey(proposal.itemKey, false);
+    if (itemDef == null) return;
+    const streamId = itemDef.data.streamId;
+    const noon = Date.parse(day + 'T12:00:00Z') / 1000;
+    for (const e of events ?? []) {
+      if (e.trashed === true || !(e.streamIds ?? []).includes(streamId) || !itemDef.eventTypes.includes(e.type)) continue;
+      if (marker != null && typeof e.clientData?.sourceKey === 'string' && e.clientData.sourceKey.includes(marker)) continue;
+      if (!onComparedDay(e, day) || !holdsProposedValue(e, pv.item)) continue;
+      pairs.push({ candidateId: pv.candidateId, index, event: e.id, own: utcDay(e.time) === day ? 0 : 1, distance: Math.abs(e.time - noon) });
+    }
+  });
+  pairs.sort((a, b) => a.own - b.own || a.distance - b.distance || a.index - b.index);
+  const taken = new Set<string>();
+  const out = new Map<string, string>();
+  for (const p of pairs) {
+    if (taken.has(p.event) || out.has(p.candidateId)) continue;
+    taken.add(p.event);
+    out.set(p.candidateId, p.event);
+  }
+  return [...out].map(([candidateId, eventId]) => ({ candidateId, eventId }));
+}
+
+function utcDay (t: number): string {
+  return new Date(t * 1000).toISOString().slice(0, 10);
+}
+
+// ---- the hand-over ---- //
+
+/** Where checked values go: her account through the contact's access, its `corr-` child, the role it writes as. */
+export interface HandOverTarget {
+  /** The contact's connection to her account (the relationship's data grant) */
+  connection: pryv.Connection;
+  /** The contact's own `corr-` child on her account */
+  streamId: string;
+  authorRole: ProfessionalRole;
+}
+
+/**
+ * The professional hands the values it checked to her (D70, W2). For each decision (`confirm`, or `correct` with the
+ * value as corrected): the professional's conversation is read again and the decision refused as `handOverRefusal` says;
+ * her consent is read fresh first (`checkReaderCheckConsent`, throws `person-consent-required`). An accepted decision
+ * becomes one `add` on `to.streamId`, written through `to.connection` unless that child already holds the same
+ * (`sameAddCorrection`: a second run writes none twice). Then one `skip` answer on the professional's `sent` child for the
+ * candidates sent (nothing was written on the professional's account), so the Reader can finish the document.
+ */
+export async function handOverProposedValues (
+  readerConnection: pryv.Connection,
+  readerRel: ConversationRelationship,
+  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget }
+): Promise<{ answer: AnswerWritten | null; refused: Array<{ candidateId: string; reason: HandOverRefusal }>; sent: Array<{ candidateId: string; correctionId: string }> }> {
+  if (!readerRel?.accessId) throw new HDSLibError('handOverProposedValues: the Reader relationship\'s accessId is required');
+  if (typeof params?.shownAt !== 'number') throw new HDSLibError('handOverProposedValues: shownAt is required');
+  const to = params.to;
+  if (to?.connection == null || !isCorrectionStreamId(to.streamId)) throw new HDSLibError('handOverProposedValues: `to` needs the contact\'s connection and its corr- child', { reason: 'no-hand-over-target' });
+  if (!(PROFESSIONAL_ROLES as readonly string[]).includes(to.authorRole)) throw new HDSLibError(`handOverProposedValues: unknown role ${to.authorRole}`, { reason: 'invalid-role' });
+  const consent = await checkReaderCheckConsent(to.connection);
+  if (consent.streamId !== to.streamId) throw new HDSLibError('handOverProposedValues: not the contact\'s corr- child', { reason: 'no-hand-over-target' });
+  const streams = await conversationStreamsFor(readerConnection, readerRel.accessId);
+  if (streams == null) throw new HDSLibError('handOverProposedValues: no conversation children', { reason: 'no-conversation' });
+  const conv = conversationOf(await listConversationItems(readerConnection, streams, { about: params.about }), params.about);
+  const refused: Array<{ candidateId: string; reason: HandOverRefusal }> = [];
+  const accepted: Array<{ pv: ProposedValueView; event: ReturnType<typeof buildCorrection> }> = [];
+  for (const decision of params.decisions ?? []) {
+    const reason = handOverRefusal(conv, decision, params);
+    if (reason != null) { refused.push({ candidateId: decision.candidateId, reason }); continue; }
+    const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId)!;
+    try {
+      const event = correctionOfProposedValue(pv.item, {
+        streamId: to.streamId,
+        authorRole: to.authorRole,
+        correction: decision.action === 'correct' ? decision.correction : undefined,
+        date: answeredDateOf(conv, pv.candidateId)
+      });
+      accepted.push({ pv, event });
+    } catch (e) {
+      refused.push({ candidateId: decision.candidateId, reason: (e as any)?.innerObject?.reason === 'no-date' ? 'no-date' : 'invalid-correction' });
+    }
+  }
+  if (accepted.length === 0) return { answer: null, refused, sent: [] };
+  const existing = currentCorrections(await to.connection.apiOne('events.get', { streams: [to.streamId], types: [ENTRY_CORRECTION], state: 'all', limit: 2000 } as any, 'events') as CorrectionLike[]);
+  const sent: Array<{ candidateId: string; correctionId: string }> = [];
+  for (const a of accepted) {
+    const found = existing.find(c => sameAddCorrection(a.event, c));
+    const id = found?.id ?? (await to.connection.apiOne('events.create', a.event as any, 'event') as { id: string }).id;
+    sent.push({ candidateId: a.pv.candidateId, correctionId: id });
+  }
+  const answer = await answerProposedValues(readerConnection, readerRel, { about: params.about, candidateIds: sent.map(s => s.candidateId), action: 'skip', shownAt: params.shownAt });
+  return { answer, refused, sent };
+}
