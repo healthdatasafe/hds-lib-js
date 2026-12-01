@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [2.97.3] - 2026-12-01
+
+### Fixed
+
+- **The Reader's done-cleanup keeps the row dates still needed** (B-2026-12-01-29, plan 128 D70, Easy-Monitor's walk):
+  `cmcConversation.itemsToDeleteAtDone` deleted every answered question at `done`, a row's `which-row-date` too, while a
+  box of that row (a not-read box) was still open: the row then had no first day and its days could not be saved. An
+  answered row date now stays while an open value of its row remains. Test `[CNV-DONE]`. Takes effect in
+  hds-reader-engine once it ships this version (lib-bridge-js `cleanupDocument`).
+
 ## [2.97.2] - 2026-12-01
 
 ### Fixed

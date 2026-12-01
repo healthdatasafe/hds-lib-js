@@ -827,9 +827,13 @@ export function itemsToDeleteAtDone (conv: DocumentConversation): string[] {
   const shown = new Set(conv.proposedValues.map(p => p.item.id));
   for (const pv of conv.proposedValues) if (pv.state !== 'open') out.add(pv.item.id);
   for (const i of conv.received) if (i.kind === 'proposed-value' && !shown.has(i.id)) out.add(i.id);
+  // B-2026-12-01-29: a row's answered first day stays while a box of the row is still open (a not-read box she, or a
+  // professional checking for her, may still fill): without it the row's days cannot be saved
+  const openRows = new Set(conv.proposedValues.filter(p => p.state === 'open').map(p => gridRowKeyOf(p.item.content.anchor, p.item.content.grid)).filter((k): k is string => k != null));
   for (const q of conv.questions) {
     // the two document questions go with their proposed document (`proposedDocumentItemsToDelete`), which outlives `done`
     if (DOCUMENT_CODES.has(q.code)) continue;
+    if (q.code === QUESTION_CODES.WHICH_ROW_DATE && q.state === 'answered' && openRows.has(gridRowKeyOf(q.item.content.context?.anchor, q.item.content.context?.grid) ?? '')) continue;
     if (q.state !== 'open' || (q.code === QUESTION_CODES.IS_THIS_YOURS && q.item.content.context?.identity != null)) out.add(q.item.id);
   }
   return [...out];
@@ -1542,6 +1546,11 @@ export function isTableByColumn (conv: DocumentConversation): boolean {
  */
 export function isDatedPerPage (conv: DocumentConversation): boolean {
   return conv.questions.some(q => q.code === QUESTION_CODES.WHICH_PAGE_DATE);
+}
+
+/** The row of a dated grid a proposed value or a `which-row-date` names: `attachmentId|page|row`, or null. */
+function gridRowKeyOf (anchor: any, grid: any): string | null {
+  return grid != null && Number.isInteger(grid.row) ? [anchor?.attachmentId, anchor?.page, grid.row].join('|') : null;
 }
 
 /** The page a `which-page-date` question or a proposed value's anchor names: `attachmentId|page`. */
