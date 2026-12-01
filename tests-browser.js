@@ -33169,6 +33169,7 @@ exports.requestedRelationshipsOf = requestedRelationshipsOf;
 exports.handOverRefusal = handOverRefusal;
 exports.correctionOfProposedValue = correctionOfProposedValue;
 exports.sameAddCorrection = sameAddCorrection;
+exports.provenanceAdded = provenanceAdded;
 exports.addProvenanceOf = addProvenanceOf;
 exports.sentCandidates = sentCandidates;
 exports.existingValueMatches = existingValueMatches;
@@ -33401,6 +33402,16 @@ function gridOf(g) {
     const ok = (n) => Number.isInteger(n) && n >= 1 && n <= 99;
     return g != null && typeof g === 'object' && ok(g.row) && ok(g.column) ? { row: g.row, column: g.column } : null;
 }
+/**
+ * Whether `event` carries provenance `existing` (the same add, `sameAddCorrection`) lacks (data-model 4.64.0): who read
+ * and checked it (`hdsExtraction`), or its box on her chart (`hdsSourceAnchor`). Such an add, sent before D76, is
+ * superseded rather than reused (B-2026-12-01-24). Pure.
+ */
+function provenanceAdded(existing, event) {
+    const had = existing?.clientData ?? {};
+    const has = event?.clientData ?? {};
+    return (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null);
+}
 const EXTRACTION_STRING_FIELDS = ['engine', 'engineVersion', 'kbVersion', 'backend'];
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const isPercent = (n) => typeof n === 'number' && n >= 0 && n <= 100;
@@ -33583,6 +33594,18 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
     const sent = [];
     for (const a of accepted) {
         const found = existing.find(c => sameAddCorrection(a.event, c));
+        if (found != null && found.id != null && provenanceAdded(found, a.event)) {
+            // 2.97.2 (B-2026-12-01-24): an add sent before D76 holds the value without its provenance: superseded
+            // (CORRECTIONS.md § Lifecycle), the new one names it in `replaces`, then the old one is trashed
+            const event = { ...a.event, content: { ...a.event.content, replaces: found.id }, clientData: { ...a.event.clientData, related: { ...(a.event.clientData.related ?? {}), [found.id]: true } } };
+            const created = await to.connection.apiOne('events.create', event, 'event');
+            try {
+                await to.connection.apiOne('events.delete', { id: found.id });
+            }
+            catch { /* superseded anyway */ }
+            sent.push({ candidateId: a.pv.candidateId, correctionId: created.id });
+            continue;
+        }
         const id = found?.id ?? (await to.connection.apiOne('events.create', a.event, 'event')).id;
         sent.push({ candidateId: a.pv.candidateId, correctionId: id });
     }
@@ -57701,6 +57724,14 @@ function account (accessInfo = { type: 'personal' }) {
           .map(e => structuredClone(e)).slice(0, params.limit ?? Infinity));
       case 'accesses.get':
         return out('accesses', []);
+      case 'events.delete': {
+        // the first delete trashes, a second deletes for good (as a Pryv core)
+        const e = state.events.get(params.id);
+        if (!e) throw apiError('unknown-resource');
+        if (e.trashed) state.events.delete(params.id);
+        else Object.assign(e, { trashed: true, modified: tick() });
+        return out('event', structuredClone(e));
+      }
       default:
         throw new Error('unexpected ' + method);
     }
@@ -57860,6 +57891,33 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
     c = await conv();
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, adds, CORR).has('c3'), 'still open');
+  });
+
+  it('[HOV11] B-2026-12-01-24: an add sent before D76 (no provenance) is superseded by the one with it, never reused', async () => {
+    const HER = 'ckher0000001';
+    const { pro, rel, her, contact } = await setup([ferritin('c1', 48, { grid: { row: 2, column: 14 } })]);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    // the add as hds-lib 2.96 wrote it: the same value, no hdsExtraction, no about, no anchor
+    const old = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue({ content: ferritin('c1', 48) }, { streamId: CORR, authorRole: 'health-educator' });
+    delete old.clientData.hdsExtraction;
+    const oldId = (await contact.apiOne('events.create', old, 'event')).id;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.provenanceAdded(her.events.get(oldId), { clientData: { hdsExtraction: extraction } }), true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const out = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.sent.length, 1);
+    const fresh = her.events.get(out.sent[0].correctionId);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notStrictEqual(fresh.id, oldId);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(fresh.content.replaces, oldId);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(fresh.clientData.related[oldId], true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(fresh.clientData.hdsSourceAnchor && fresh.clientData.hdsSourceGrid && fresh.clientData.hdsExtraction);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(fresh, { writer: true }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(her.events.get(oldId).trashed, true);
+    const all = [...her.events.values()].filter(e => e.type === 'correction/entry-v1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.currentCorrections(all).map(e => e.id), [fresh.id], 'only the new one is current');
+    // a second run reuses the new one (same provenance), writes nothing
+    const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(again.sent[0].correctionId, fresh.id);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
   });
 
   it('[HOV8] no vouched engine (a relationship without its appCode): refused at once, nothing written', async () => {
