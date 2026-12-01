@@ -269,6 +269,94 @@ function gridOf (g: any): { row: number; column: number } | null {
   return g != null && typeof g === 'object' && ok(g.row) && ok(g.column) ? { row: g.row, column: g.column } : null;
 }
 
+// ---- D77: a value typed for a box the Reader did not read (pure) ---- //
+
+/**
+ * A value the professional typed for a `not-read` box of a dated grid (D77, perki "Go, hds-lib only"): what it is
+ * (`value`, as a correction: item, type, content) and its day (`time`, 12:00 UTC: the caller's, from the row's answered
+ * first day and the box's column, as ChartReview's `day.date`). Several may name one box (mucus, bleeding, a mark).
+ */
+export interface EnteredValue {
+  candidateId: string;
+  value: ValueCorrection;
+  time: number;
+}
+
+export type EnteredRefusal = 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'not-a-not-read-box' | 'answered' |
+  'engine-not-vouched' | 'invalid-time' | 'day-differs' | ProposalRefusal;
+
+const DAY_S = 86400;
+
+/** Two proposed values of one box: same attachment, page, row and column */
+function sameBox (a: any, b: any): boolean {
+  return a?.grid != null && b?.grid != null && a.grid.row === b.grid.row && a.grid.column === b.grid.column &&
+    a.anchor?.attachmentId === b.anchor?.attachmentId && a.anchor?.page === b.anchor?.page;
+}
+
+/**
+ * Why a typed value cannot be sent for a box (D77), null when it can (pure): the candidate is a `not-read` box of a dated
+ * grid (with `grid` and `anchor`), open or skipped, not changed since `shownAt`, the conversation not `not-mine`; the
+ * engine that placed the box is vouched for (the box is its claim); the value passes `checkValueProposal`; `time` is
+ * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day.
+ */
+export function enteredRefusal (conv: DocumentConversation, entry: EnteredValue, params: { shownAt: number; engines: readonly string[]; now?: number }): EnteredRefusal | null {
+  const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
+  if (pv == null) return 'unknown-candidate';
+  if (pv.item.modified > params.shownAt) return 'changed-since-shown';
+  if (conv.identity === 'not-mine') return 'not-mine';
+  const c = pv.item.content;
+  if (c.reason !== 'not-read' || c.grid == null || c.anchor == null) return 'not-a-not-read-box';
+  if (pv.state !== 'open' && pv.state !== 'skipped') return 'answered';
+  if (!(params.engines ?? []).includes(c.extraction?.engine)) return 'engine-not-vouched';
+  const issue = checkValueProposal(entry.value);
+  if (issue != null) return issue;
+  const t = entry.time;
+  const now = params.now ?? Date.now() / 1000;
+  if (!Number.isInteger(t) || ((t % DAY_S) + DAY_S) % DAY_S !== DAY_S / 2 || t > now + DAY_S) return 'invalid-time';
+  const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== 'not-read' && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
+  if (read != null && read.item.content.proposal.time !== t) return 'day-differs';
+  return null;
+}
+
+/**
+ * The `correction/entry-v1` `add` for a typed value (D77, pure; the pack must be loaded): the value on its day
+ * (`hdsTimePrecision: day`), and with `source` (her original chart) `about`, the anchor on her attachment and the grid of
+ * the box. **No `hdsExtraction`**: the program did not read it (CORRECTIONS.md § A value a contact checked: "a value a
+ * program read"); her app applies it as a plain add. Never a `sourceKey` or a candidate id.
+ */
+export function correctionOfEnteredValue (
+  pv: ConversationItem,
+  entry: EnteredValue,
+  p: { streamId: string; authorRole: ProfessionalRole | string; source?: HandOverSource | null; comment?: string },
+  opts: { model?: any } = {}
+): ReturnType<typeof buildCorrection> {
+  const v = entry.value;
+  const clientData: Record<string, any> = {};
+  for (const k of CORRECTED_CLIENT_DATA) if (v.clientData?.[k] != null) clientData[k] = v.clientData[k];
+  const provenance: Record<string, any> = {};
+  if (p.source != null && typeof p.source.about === 'string') {
+    provenance.about = p.source.about;
+    const a = pv.content.anchor;
+    const herAttachment = a != null ? p.source.attachments?.[a.attachmentId] : undefined;
+    if (a != null && typeof herAttachment === 'string' && Number.isInteger(a.page)) {
+      provenance.anchor = { attachmentId: herAttachment, page: a.page, ...(Array.isArray(a.bbox) ? { bbox: a.bbox } : {}) };
+      const grid = gridOf(pv.content.grid);
+      if (grid != null) provenance.grid = grid;
+    }
+  }
+  return buildCorrection({
+    ...provenance,
+    streamId: p.streamId,
+    kind: 'add',
+    authorRole: p.authorRole,
+    itemKey: v.itemKey,
+    corrected: { type: v.type, content: v.content, ...(Object.keys(clientData).length > 0 ? { clientData } : {}) },
+    time: entry.time,
+    timePrecision: 'day',
+    ...(p.comment != null ? { comment: p.comment } : {})
+  }, opts);
+}
+
 /**
  * Whether `event` carries provenance `existing` (the same add, `sameAddCorrection`) lacks (data-model 4.64.0): who read
  * and checked it (`hdsExtraction`), or its box on her chart (`hdsSourceAnchor`). Such an add, sent before D76, is
@@ -344,6 +432,12 @@ export function sentCandidates (conv: DocumentConversation, corrections: Correct
   for (const pv of conv.proposedValues) {
     if (pv.state === 'open') continue;
     const p = pv.item.content.proposal;
+    // D77: a not-read box sent as a typed value: an add on its box (grid and page), when it was sent with her chart
+    if (p == null && pv.item.content.reason === 'not-read') {
+      const c = pv.item.content;
+      if (adds.some(a => a.clientData?.hdsSourceGrid?.row === c.grid?.row && a.clientData?.hdsSourceGrid?.column === c.grid?.column && a.clientData?.hdsSourceAnchor?.page === c.anchor?.page)) out.add(pv.candidateId);
+      continue;
+    }
     if (p == null) continue;
     const time = typeof p.time === 'number' ? p.time : answeredDateOf(conv, pv.candidateId)?.time;
     if (typeof time !== 'number') continue;
@@ -421,8 +515,8 @@ export interface HandOverTarget {
 export async function handOverProposedValues (
   readerConnection: pryv.Connection,
   readerRel: ConversationRelationship,
-  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget; source?: HandOverSource | null }
-): Promise<{ answer: AnswerWritten | null; refused: Array<{ candidateId: string; reason: HandOverRefusal }>; sent: Array<{ candidateId: string; correctionId: string }> }> {
+  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget; source?: HandOverSource | null; entries?: EnteredValue[] }
+): Promise<{ answer: AnswerWritten | null; refused: Array<{ candidateId: string; reason: HandOverRefusal | EnteredRefusal }>; sent: Array<{ candidateId: string; correctionId: string }> }> {
   if (!readerRel?.accessId) throw new HDSLibError('handOverProposedValues: the Reader relationship\'s accessId is required');
   if (typeof params?.shownAt !== 'number') throw new HDSLibError('handOverProposedValues: shownAt is required');
   const to = params.to;
@@ -438,8 +532,19 @@ export async function handOverProposedValues (
   const streams = await conversationStreamsFor(readerConnection, readerRel.accessId);
   if (streams == null) throw new HDSLibError('handOverProposedValues: no conversation children', { reason: 'no-conversation' });
   const conv = conversationOf(await listConversationItems(readerConnection, streams, { about: params.about }), params.about);
-  const refused: Array<{ candidateId: string; reason: HandOverRefusal }> = [];
+  const refused: Array<{ candidateId: string; reason: HandOverRefusal | EnteredRefusal }> = [];
   const accepted: Array<{ pv: ProposedValueView; event: ReturnType<typeof buildCorrection> }> = [];
+  // D77 (2.98.0): values typed for boxes the Reader did not read, plain adds pointing at the box
+  for (const entry of params.entries ?? []) {
+    const reason = enteredRefusal(conv, entry, params);
+    if (reason != null) { refused.push({ candidateId: entry?.candidateId, reason }); continue; }
+    const pv = conv.proposedValues.find(p => p.candidateId === entry.candidateId)!;
+    try {
+      accepted.push({ pv, event: correctionOfEnteredValue(pv.item, entry, { streamId: to.streamId, authorRole: to.authorRole, source: params.source ?? null }) });
+    } catch {
+      refused.push({ candidateId: entry.candidateId, reason: 'invalid-correction' });
+    }
+  }
   for (const decision of params.decisions ?? []) {
     const reason = handOverRefusal(conv, decision, params);
     if (reason != null) { refused.push({ candidateId: decision.candidateId, reason }); continue; }
@@ -474,6 +579,6 @@ export async function handOverProposedValues (
     const id = found?.id ?? (await to.connection.apiOne('events.create', a.event as any, 'event') as { id: string }).id;
     sent.push({ candidateId: a.pv.candidateId, correctionId: id });
   }
-  const answer = await answerProposedValues(readerConnection, readerRel, { about: params.about, candidateIds: sent.map(s => s.candidateId), action: 'skip', shownAt: params.shownAt });
+  const answer = await answerProposedValues(readerConnection, readerRel, { about: params.about, candidateIds: [...new Set(sent.map(s => s.candidateId))], action: 'skip', shownAt: params.shownAt });
   return { answer, refused, sent };
 }

@@ -1,6 +1,6 @@
 {
   "name": "hds-lib",
-  "version": "2.97.3",
+  "version": "2.98.0",
   "description": "Health Data Safe - Library",
   "type": "module",
   "engines": {
