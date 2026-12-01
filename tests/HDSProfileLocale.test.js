@@ -12,11 +12,14 @@ import { resetPreferredLocales, getPreferredLocales, setPreferredLocales } from 
  *
  * These drive the real `load()` side-effect path with a fake connection — no pryv service.
  */
+// streams.get answers a `profile` root: without it HDSProfile does not read the profile at all
+const PROFILE_TREE = [{ id: 'profile', parentId: null, children: [] }];
+
 function fakeConnection (events, { throwOnGet = false } = {}) {
   return {
-    apiOne: async () => {
+    apiOne: async (method) => {
       if (throwOnGet) throw new Error('no profile access');
-      return events;
+      return method === 'streams.get' ? PROFILE_TREE : events;
     },
   };
 }
@@ -81,9 +84,10 @@ describe('[HDSPL] HDSProfile locale side effect (L1)', () => {
 function flakyConnection (events) {
   let calls = 0;
   return {
-    // Only the profile reads count: the hook's streams.get (root-stream heal, B-2026-11-12-3) answers no stream.
+    // Only the profile reads count: streams.get (the hook's root-stream heal, B-2026-11-12-3, and the check that
+    // `profile` exists before reading it) answers the profile root.
     apiOne: async (method) => {
-      if (method !== 'events.get') return [];
+      if (method !== 'events.get') return PROFILE_TREE;
       calls += 1;
       if (calls > 1) throw new Error('transient network error');
       return events;

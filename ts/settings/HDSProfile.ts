@@ -223,16 +223,31 @@ const STREAM_NAMES: Record<string, string> = { [PREFERENCES_STREAM_ID]: 'Account
  * stored preferences looked unset and were written again. Move it under `profile` (same id, so its events and the
  * grants on it are kept). Best effort: an access that cannot see or manage it leaves it where it is.
  */
-async function healRootPreferencesStream (): Promise<void> {
-  if (!_connection) return;
+async function healRootPreferencesStream (roots: StreamNode[] | null): Promise<void> {
+  if (!_connection || roots == null) return;
   try {
-    const roots = await _connection.apiOne('streams.get', {}, 'streams') as Array<{ id?: string; parentId?: string | null }>;
-    if (!roots?.some((s) => s.id === PREFERENCES_STREAM_ID && s.parentId == null)) return;
+    if (!roots.some((s) => s.id === PREFERENCES_STREAM_ID && s.parentId == null)) return;
     await _connection.apiOne('streams.create', { id: 'profile', name: 'Profile' }, 'stream').catch(() => { /* exists */ });
     await _connection.apiOne('streams.update', { id: PREFERENCES_STREAM_ID, update: { parentId: 'profile' } }, 'stream');
   } catch {
     // best effort
   }
+}
+
+type StreamNode = { id?: string; parentId?: string | null; children?: StreamNode[] };
+
+/** The streams the hooked connection sees, as a tree; null when the call fails. */
+async function fetchStreamTree (): Promise<StreamNode[] | null> {
+  if (!_connection) return null;
+  try {
+    return await _connection.apiOne('streams.get', {}, 'streams') as StreamNode[];
+  } catch {
+    return null;
+  }
+}
+
+function treeHas (nodes: StreamNode[] | undefined, id: string): boolean {
+  return (nodes ?? []).some((s) => s.id === id || treeHas(s.children, id));
 }
 
 /**
@@ -259,16 +274,24 @@ async function ensureStream (streamId: string): Promise<void> {
   }
 }
 
-async function load (): Promise<void> {
+/**
+ * @param tree the stream tree, when the caller already holds it; fetched otherwise. When it is known and holds no
+ *   `profile`, nothing is read: `events.get` on a stream that does not exist fails, and the core logs that failure in
+ *   the account's audit trail, where the person sees it (an account that never saved its profile got one per load).
+ */
+async function load (tree?: StreamNode[] | null): Promise<void> {
   if (!_connection) return;
 
   let events: any[];
   try {
-    events = await _connection.apiOne(
-      'events.get',
-      { streams: ['profile'], limit: 100 },
-      'events'
-    );
+    const streams = tree === undefined ? await fetchStreamTree() : tree;
+    events = streams != null && !treeHas(streams, 'profile')
+      ? []
+      : await _connection.apiOne(
+        'events.get',
+        { streams: ['profile'], limit: 100 },
+        'events'
+      );
   } catch {
     // Connection may not have access to profile/ streams (e.g. app-scoped permission), or a
     // transient fetch error. Either way, do NOT wipe already-loaded values (P1): a failed
@@ -348,8 +371,11 @@ const HDSProfile = {
    */
   async hookToConnection (connection: Connection): Promise<void> {
     _connection = connection;
-    await healRootPreferencesStream();
-    await load();
+    const tree = await fetchStreamTree();
+    await healRootPreferencesStream(tree);
+    // The heal may have created `profile`: then fetch the tree again
+    const healed = tree != null && tree.some((s) => s.id === PREFERENCES_STREAM_ID && s.parentId == null);
+    await load(healed ? undefined : tree);
   },
 
   /**
