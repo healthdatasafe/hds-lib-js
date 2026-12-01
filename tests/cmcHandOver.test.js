@@ -40,7 +40,13 @@ function account (accessInfo = { type: 'personal' }) {
       case 'streams.update': {
         const s = state.streams.find(x => x.id === params.id);
         if (!s) throw apiError('unknown-resource');
-        Object.assign(s, structuredClone(params.update));
+        // as a Pryv core: clientData merged key by key, a key set to null removed (B-2026-12-01-20)
+        const { clientData, ...rest } = structuredClone(params.update);
+        Object.assign(s, rest);
+        if (clientData != null) {
+          s.clientData = { ...(s.clientData ?? {}), ...clientData };
+          for (const [k, v] of Object.entries(clientData)) if (v === null) delete s.clientData[k];
+        }
         return out('stream', structuredClone(s));
       }
       case 'events.create': {
@@ -201,6 +207,7 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.deepStrictEqual(await ho.checkReaderCheckConsent(contact), { streamId: CORR, consent: { consentedAt: 1000, textVersion: 1 } });
     assert.strictEqual(ho.readerCheckConsentOf({ clientData: { readerCheck: { consentedAt: 1, textVersion: 0 } } }), null, 'an older text asks again');
     await ho.setReaderCheckConsent(her, CORR, false);
+    // B-2026-12-01-20: withdrawn on a core that merges clientData (the key is sent as null, not left out)
     assert.deepStrictEqual(child.clientData, { hdsEntryCorrections: { relationship: 'rel-pro' } });
     await assert.rejects(ho.checkReaderCheckConsent(contact), (err) => err.innerObject?.reason === 'person-consent-required');
     const noChild = Object.assign(Object.create(null), her, { accessInfo: async () => ({ permissions: [{ streamId: 'body', level: 'read' }] }) });

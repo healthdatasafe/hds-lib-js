@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [2.97.1] - 2026-12-01
+
+### Fixed
+
+- **Her Reader-check consent could not be withdrawn** (B-2026-12-01-20, plan 128 D70):
+  `cmcHandOver.setReaderCheckConsent(conn, corr, false)` left `readerCheck` out of the `clientData` it sent, and a Pryv
+  core merges `clientData` key by key on `streams.update`, so the consent stayed. It now sends `readerCheck: null`. The
+  test's fake core merges `clientData` as the core does.
+
 ## [2.97.0] - 2026-12-01
 
 ### Added
