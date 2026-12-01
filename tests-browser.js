@@ -32951,6 +32951,340 @@ function isChatOnlyFormSpec(formSpec) {
 
 /***/ },
 
+/***/ "./ts/cmc/handOver.ts"
+/*!****************************!*\
+  !*** ./ts/cmc/handOver.ts ***!
+  \****************************/
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.READER_CHECK_TEXT_VERSION = exports.READER_CHECK_KEY = void 0;
+exports.readerCheckConsentOf = readerCheckConsentOf;
+exports.setReaderCheckConsent = setReaderCheckConsent;
+exports.checkReaderCheckConsent = checkReaderCheckConsent;
+exports.handOverStreamOf = handOverStreamOf;
+exports.requestedRelationshipsOf = requestedRelationshipsOf;
+exports.handOverRefusal = handOverRefusal;
+exports.correctionOfProposedValue = correctionOfProposedValue;
+exports.sameAddCorrection = sameAddCorrection;
+exports.sentCandidates = sentCandidates;
+exports.existingValueMatches = existingValueMatches;
+exports.handOverProposedValues = handOverProposedValues;
+const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
+const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ../HDSModel/HDSModelInitAndSingleton.js */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
+const correctionIds_ts_1 = __webpack_require__(/*! ./correctionIds.js */ "./ts/cmc/correctionIds.ts");
+const conversation_ts_1 = __webpack_require__(/*! ./conversation.js */ "./ts/cmc/conversation.ts");
+// ---- her consent (app key on her corr- child) ---- //
+/** The app key of her consent on her `corr-` child for one contact (D70, not a data-model key). */
+exports.READER_CHECK_KEY = 'readerCheck';
+/** The version of the consent text she accepted; a new text asks again. */
+exports.READER_CHECK_TEXT_VERSION = 1;
+/** Her consent as a stream carries it (`streams.get`, either side), or null: absent, malformed or an older text. */
+function readerCheckConsentOf(stream) {
+    const c = stream?.clientData?.[exports.READER_CHECK_KEY];
+    if (c == null || typeof c !== 'object' || typeof c.consentedAt !== 'number' || c.textVersion !== exports.READER_CHECK_TEXT_VERSION)
+        return null;
+    return { consentedAt: c.consentedAt, textVersion: c.textVersion };
+}
+async function streamOf(connection, streamId) {
+    const all = await connection.apiOne('streams.get', {}, 'streams');
+    const find = (list) => {
+        for (const s of list ?? []) {
+            if (s.id === streamId)
+                return s;
+            const f = find(s.children);
+            if (f != null)
+                return f;
+        }
+        return null;
+    };
+    return find(all);
+}
+/**
+ * She gives (or, `false`, withdraws) her consent on her `corr-` child for one contact, with her own token: a delegate's is
+ * refused (`owner-grant-required`, as D69's grants). The child's other keys (`hdsEntryCorrections`) are kept.
+ */
+async function setReaderCheckConsent(connection, corrStreamId, consent, opts = {}) {
+    if (!(0, correctionIds_ts_1.isCorrectionStreamId)(corrStreamId))
+        throw new errors_ts_1.HDSLibError('setReaderCheckConsent: not a corr- child', { reason: 'not-a-correction-child' });
+    if (await (0, conversation_ts_1.delegatedAccessOf)(connection) != null)
+        throw new errors_ts_1.HDSLibError('setReaderCheckConsent: only the account owner consents', { reason: 'owner-grant-required' });
+    const stream = await streamOf(connection, corrStreamId);
+    if (stream == null)
+        throw new errors_ts_1.HDSLibError('setReaderCheckConsent: no such child', { reason: 'unknown-stream' });
+    const clientData = { ...(stream.clientData ?? {}) };
+    const value = consent ? { consentedAt: Math.round(opts.now ?? Date.now() / 1000), textVersion: exports.READER_CHECK_TEXT_VERSION } : null;
+    if (value != null)
+        clientData[exports.READER_CHECK_KEY] = value;
+    else
+        delete clientData[exports.READER_CHECK_KEY];
+    await connection.apiOne('streams.update', { id: corrStreamId, update: { clientData } }, 'stream');
+    return value;
+}
+/**
+ * The contact's side, before each share: its `corr-` child on her account (from its own `access-info`), and her consent
+ * read fresh on it. Throws `HDSLibError` with `reason`: `no-correction-child` (she gave the contact no child: no hand-over
+ * possible), `person-consent-required` (no consent, withdrawn, or an older text). Never cache the answer.
+ */
+async function checkReaderCheckConsent(contactConnection) {
+    const streamId = await handOverStreamOf(contactConnection);
+    if (streamId == null)
+        throw new errors_ts_1.HDSLibError('checkReaderCheckConsent: the contact holds no corr- child', { reason: 'no-correction-child' });
+    const consent = readerCheckConsentOf(await streamOf(contactConnection, streamId));
+    if (consent == null)
+        throw new errors_ts_1.HDSLibError('checkReaderCheckConsent: she has not consented', { reason: 'person-consent-required' });
+    return { streamId, consent };
+}
+/**
+ * The hand-over target of a contact's connection to her account: its `corr-` child (granted `contribute`), or null when
+ * the contact holds none. Reads `access-info`.
+ */
+async function handOverStreamOf(contactConnection) {
+    const info = await contactConnection.accessInfo();
+    return (info?.permissions ?? []).find(p => (0, correctionIds_ts_1.isCorrectionStreamId)(p.streamId) && p.level === 'contribute')?.streamId ?? null;
+}
+/**
+ * The people who accepted an invite of this account and still hold the relationship: its `:_cmc:inbox` accepts, less
+ * those a `consent/revoke-cmc` ended (as doctor-dashboard reads them). The latest accept per person.
+ */
+async function requestedRelationshipsOf(connection, cmc) {
+    const events = await connection.apiOne('events.get', { streams: [':_cmc:inbox'], types: ['consent/accept-cmc', 'consent/revoke-cmc'], limit: 1000 }, 'events');
+    const revocations = events.filter(e => e.type === 'consent/revoke-cmc').map(e => cmc.revocationFromEvent(e));
+    const byPerson = new Map();
+    for (const e of events.filter(x => x.type === 'consent/accept-cmc')) {
+        const c = e.content ?? {};
+        const from = c.from ?? c.acceptedBy;
+        const apiEndpoint = c.grantedAccess?.apiEndpoint ?? c.dataGrantApiEndpoint;
+        if (typeof from?.username !== 'string' || typeof from?.host !== 'string' || typeof apiEndpoint !== 'string')
+            continue;
+        const rel = { accessId: c.backChannelAccessId ?? undefined, inviteEventId: c.inviteEventId ?? undefined, from: { username: from.username, host: from.host } };
+        if (revocations.some(r => (r.time ?? 0) >= (e.time ?? 0) && cmc.revocationMatches(r, rel)))
+            continue;
+        const key = from.username + '@' + from.host;
+        const prev = byPerson.get(key);
+        if (prev == null || prev.time < (e.time ?? 0))
+            byPerson.set(key, { acceptEventId: e.id, username: from.username, host: from.host, apiEndpoint, time: e.time ?? 0 });
+    }
+    return [...byPerson.values()].map(({ time: _t, ...p }) => p).sort((a, b) => a.username.localeCompare(b.username));
+}
+const CORRECTED_CLIENT_DATA = ['hdsComparator', 'hdsBasis'];
+/**
+ * Why a decision cannot be handed over, as her own app would refuse to write it (`acceptProposedValues`), less the
+ * identity gate: the professional bound the picture to her before sharing it, and answers `is-this-yours` with `skip`.
+ * Null when it can (pure).
+ */
+function handOverRefusal(conv, decision, params) {
+    const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
+    if (pv == null)
+        return 'unknown-candidate';
+    if (pv.item.modified > params.shownAt)
+        return 'changed-since-shown';
+    if (conv.identity === 'not-mine')
+        return 'not-mine';
+    const refusal = (0, conversation_ts_1.proposalRefusal)(pv, params.engines);
+    if (refusal != null)
+        return refusal;
+    if (decision.action === 'correct') {
+        if (decision.correction == null)
+            return 'no-correction';
+        const issue = (0, conversation_ts_1.checkValueProposal)(decision.correction);
+        if (issue != null)
+            return issue;
+    }
+    if (pv.item.content.proposal.time == null && (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId)?.time == null)
+        return 'no-date';
+    return null;
+}
+/**
+ * The `correction/entry-v1` `add` for one proposed value, as checked (pure; the pack must be loaded): the proposal's (or
+ * the correction's) type and content, its comparator, on the day of the proposal (or of `date`, a `which-date` answer).
+ * No `about` and no anchor: the picture is on the professional's account, never on hers. Throws an `HDSLibError` with
+ * `reason: 'no-date'` when the value has no day, and `buildCorrection`'s issues when it does not pass the writer's checks.
+ */
+function correctionOfProposedValue(pv, p, opts = {}) {
+    const proposal = pv.content.proposal;
+    const source = p.correction ?? proposal;
+    const carried = p.correction?.clientData ?? proposal.clientData ?? {};
+    const clientData = {};
+    for (const k of CORRECTED_CLIENT_DATA)
+        if (carried[k] != null)
+            clientData[k] = carried[k];
+    let time;
+    let timePrecision;
+    if (typeof proposal.time === 'number') {
+        time = proposal.time;
+        timePrecision = proposal.clientData?.hdsTimePrecision;
+    }
+    else if (p.date != null && p.date.timePrecision !== 'unknown' && typeof p.date.time === 'number') {
+        time = p.date.time;
+        timePrecision = p.date.timePrecision;
+    }
+    if (time == null)
+        throw new errors_ts_1.HDSLibError('correctionOfProposedValue: the value has no day', { reason: 'no-date', candidateId: pv.content.candidateId });
+    return (0, corrections_ts_1.buildCorrection)({
+        streamId: p.streamId,
+        kind: 'add',
+        authorRole: p.authorRole,
+        itemKey: source.itemKey,
+        corrected: { type: source.type, content: source.content, ...(Object.keys(clientData).length > 0 ? { clientData } : {}) },
+        time,
+        ...(timePrecision != null ? { timePrecision } : {}),
+        ...(p.comment != null ? { comment: p.comment } : {})
+    }, opts);
+}
+/**
+ * Whether `existing` already says what `event` says: an `add` on the same child, for the same item, on the same moment
+ * and precision, with the same type and content (as § A value she already has compares them, the comparator too). A
+ * hand-over run again after a failure finds its earlier corrections this way and writes none twice (pure).
+ */
+function sameAddCorrection(event, existing) {
+    const a = event.content;
+    const b = existing?.content;
+    if (b?.kind !== 'add' || a?.kind !== 'add' || existing.streamIds?.[0] !== event.streamIds[0] || b.itemKey !== a.itemKey)
+        return false;
+    if (existing.time !== event.time || (existing.clientData?.hdsTimePrecision ?? null) !== (event.clientData?.hdsTimePrecision ?? null))
+        return false;
+    if ((b.corrected?.clientData?.hdsComparator ?? null) !== (a.corrected?.clientData?.hdsComparator ?? null))
+        return false;
+    const proposal = { itemKey: a.itemKey, type: a.corrected?.type, content: a.corrected?.content, clientData: a.corrected?.clientData ?? {} };
+    return (0, conversation_ts_1.holdsProposedValue)({ type: b.corrected?.type, content: b.corrected?.content, clientData: b.corrected?.clientData ?? {} }, { content: { proposal } });
+}
+/**
+ * The candidates of `conv` already handed over: answered (`skip`) on the professional's side, with an `add` on `streamId`
+ * among `corrections` (current ones, trashed left out) for the same item and day holding the value as proposed or as
+ * corrected. What the professional's screen says "sent to {name}" (pure).
+ */
+function sentCandidates(conv, corrections, streamId) {
+    const adds = (0, corrections_ts_1.currentCorrections)(corrections ?? []).filter(c => c.content?.kind === 'add' && c.streamIds?.[0] === streamId);
+    const out = new Set();
+    for (const pv of conv.proposedValues) {
+        if (pv.state === 'open')
+            continue;
+        const p = pv.item.content.proposal;
+        if (p == null)
+            continue;
+        const time = typeof p.time === 'number' ? p.time : (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId)?.time;
+        if (typeof time !== 'number')
+            continue;
+        if (adds.some(c => c.time === time && c.content?.itemKey === p.itemKey))
+            out.add(pv.candidateId);
+    }
+    return out;
+}
+/**
+ * CONVERSATION.md § A value she already has, as a pure function (pack loaded): which open proposed values of `conv` her
+ * `events` already hold, one event per candidate. Her events: of the item's stream and one of its types, not trashed,
+ * not written from document `about` (`sourceKey`), on the value's day (`onComparedDay`), holding the value. An event goes
+ * to one candidate: its own UTC day first, then the nearest, then the first candidate. For her events read through a
+ * contact's grant (a professional's check, D70); her own app keeps `autoMarkDuplicates`.
+ */
+function existingValueMatches(conv, events, opts = {}) {
+    const model = (0, HDSModelInitAndSingleton_ts_1.getModel)();
+    const marker = opts.about != null ? `:document:${opts.about}:` : null;
+    const pairs = [];
+    conv.proposedValues.forEach((pv, index) => {
+        const proposal = pv.item.content.proposal;
+        if (pv.state !== 'open' || proposal == null)
+            return;
+        const time = typeof proposal.time === 'number' ? proposal.time : (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId)?.time;
+        if (typeof time !== 'number')
+            return;
+        const day = utcDay(time);
+        const itemDef = model.itemsDefs.forKey(proposal.itemKey, false);
+        if (itemDef == null)
+            return;
+        const streamId = itemDef.data.streamId;
+        const noon = Date.parse(day + 'T12:00:00Z') / 1000;
+        for (const e of events ?? []) {
+            if (e.trashed === true || !(e.streamIds ?? []).includes(streamId) || !itemDef.eventTypes.includes(e.type))
+                continue;
+            if (marker != null && typeof e.clientData?.sourceKey === 'string' && e.clientData.sourceKey.includes(marker))
+                continue;
+            if (!(0, conversation_ts_1.onComparedDay)(e, day) || !(0, conversation_ts_1.holdsProposedValue)(e, pv.item))
+                continue;
+            pairs.push({ candidateId: pv.candidateId, index, event: e.id, own: utcDay(e.time) === day ? 0 : 1, distance: Math.abs(e.time - noon) });
+        }
+    });
+    pairs.sort((a, b) => a.own - b.own || a.distance - b.distance || a.index - b.index);
+    const taken = new Set();
+    const out = new Map();
+    for (const p of pairs) {
+        if (taken.has(p.event) || out.has(p.candidateId))
+            continue;
+        taken.add(p.event);
+        out.set(p.candidateId, p.event);
+    }
+    return [...out].map(([candidateId, eventId]) => ({ candidateId, eventId }));
+}
+function utcDay(t) {
+    return new Date(t * 1000).toISOString().slice(0, 10);
+}
+/**
+ * The professional hands the values it checked to her (D70, W2). For each decision (`confirm`, or `correct` with the
+ * value as corrected): the professional's conversation is read again and the decision refused as `handOverRefusal` says;
+ * her consent is read fresh first (`checkReaderCheckConsent`, throws `person-consent-required`). An accepted decision
+ * becomes one `add` on `to.streamId`, written through `to.connection` unless that child already holds the same
+ * (`sameAddCorrection`: a second run writes none twice). Then one `skip` answer on the professional's `sent` child for the
+ * candidates sent (nothing was written on the professional's account), so the Reader can finish the document.
+ */
+async function handOverProposedValues(readerConnection, readerRel, params) {
+    if (!readerRel?.accessId)
+        throw new errors_ts_1.HDSLibError('handOverProposedValues: the Reader relationship\'s accessId is required');
+    if (typeof params?.shownAt !== 'number')
+        throw new errors_ts_1.HDSLibError('handOverProposedValues: shownAt is required');
+    const to = params.to;
+    if (to?.connection == null || !(0, correctionIds_ts_1.isCorrectionStreamId)(to.streamId))
+        throw new errors_ts_1.HDSLibError('handOverProposedValues: `to` needs the contact\'s connection and its corr- child', { reason: 'no-hand-over-target' });
+    if (!corrections_ts_1.PROFESSIONAL_ROLES.includes(to.authorRole))
+        throw new errors_ts_1.HDSLibError(`handOverProposedValues: unknown role ${to.authorRole}`, { reason: 'invalid-role' });
+    const consent = await checkReaderCheckConsent(to.connection);
+    if (consent.streamId !== to.streamId)
+        throw new errors_ts_1.HDSLibError('handOverProposedValues: not the contact\'s corr- child', { reason: 'no-hand-over-target' });
+    const streams = await (0, conversation_ts_1.conversationStreamsFor)(readerConnection, readerRel.accessId);
+    if (streams == null)
+        throw new errors_ts_1.HDSLibError('handOverProposedValues: no conversation children', { reason: 'no-conversation' });
+    const conv = (0, conversation_ts_1.conversationOf)(await (0, conversation_ts_1.listConversationItems)(readerConnection, streams, { about: params.about }), params.about);
+    const refused = [];
+    const accepted = [];
+    for (const decision of params.decisions ?? []) {
+        const reason = handOverRefusal(conv, decision, params);
+        if (reason != null) {
+            refused.push({ candidateId: decision.candidateId, reason });
+            continue;
+        }
+        const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
+        try {
+            const event = correctionOfProposedValue(pv.item, {
+                streamId: to.streamId,
+                authorRole: to.authorRole,
+                correction: decision.action === 'correct' ? decision.correction : undefined,
+                date: (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId)
+            });
+            accepted.push({ pv, event });
+        }
+        catch (e) {
+            refused.push({ candidateId: decision.candidateId, reason: e?.innerObject?.reason === 'no-date' ? 'no-date' : 'invalid-correction' });
+        }
+    }
+    if (accepted.length === 0)
+        return { answer: null, refused, sent: [] };
+    const existing = (0, corrections_ts_1.currentCorrections)(await to.connection.apiOne('events.get', { streams: [to.streamId], types: [corrections_ts_1.ENTRY_CORRECTION], state: 'all', limit: 2000 }, 'events'));
+    const sent = [];
+    for (const a of accepted) {
+        const found = existing.find(c => sameAddCorrection(a.event, c));
+        const id = found?.id ?? (await to.connection.apiOne('events.create', a.event, 'event')).id;
+        sent.push({ candidateId: a.pv.candidateId, correctionId: id });
+    }
+    const answer = await (0, conversation_ts_1.answerProposedValues)(readerConnection, readerRel, { about: params.about, candidateIds: sent.map(s => s.candidateId), action: 'skip', shownAt: params.shownAt });
+    return { answer, refused, sent };
+}
+
+
+/***/ },
+
 /***/ "./ts/cmc/itemReminders.ts"
 /*!*********************************!*\
   !*** ./ts/cmc/itemReminders.ts ***!
@@ -34242,7 +34576,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
-exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
+exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -34372,6 +34706,8 @@ const cmcItemReminders = __importStar(__webpack_require__(/*! ./cmc/itemReminder
 exports.cmcItemReminders = cmcItemReminders;
 const cmcConversation = __importStar(__webpack_require__(/*! ./cmc/conversation.js */ "./ts/cmc/conversation.ts"));
 exports.cmcConversation = cmcConversation;
+const cmcHandOver = __importStar(__webpack_require__(/*! ./cmc/handOver.js */ "./ts/cmc/handOver.ts"));
+exports.cmcHandOver = cmcHandOver;
 const curation = __importStar(__webpack_require__(/*! ./cmc/curation.js */ "./ts/cmc/curation.ts"));
 exports.curation = curation;
 const correctionsHelpers = __importStar(__webpack_require__(/*! ./HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts"));
@@ -34482,6 +34818,7 @@ const HDSLib = {
     cmcDocuments,
     cmcItemReminders,
     cmcConversation,
+    cmcHandOver,
     cmcText: cmcText_ts_1.cmcText,
     appDescription,
     researchEligibility,
@@ -56968,6 +57305,233 @@ describe('[CFSV] validateFormSpecItemKeys', function () {
 
 /***/ },
 
+/***/ "./tests/cmcHandOver.test.js"
+/*!***********************************!*\
+  !*** ./tests/cmcHandOver.test.js ***!
+  \***********************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+/**
+ * Plan 128 D70: a professional hands the values it checked in a Reader draft to the person, as `correction/entry-v1`
+ * `add`s on its `corr-` child of her account, after her one-time consent (`readerCheck` on that child). Needs the
+ * published pack (HDS_TEST_MODEL_BASE to override).
+ */
+
+
+
+
+const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
+const COLLECTORS = ':_cmc:apps:hds-patient:collectors:reader--api-x';
+const CHANNEL = [{ streamId: ':_cmc:inbox', level: 'create-only' }, { streamId: COLLECTORS, level: 'contribute' }];
+const ENGINES = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.vouchedEnginesFor('hds-bridge-reader');
+const DOC = 'ckdoc0000001';
+const CORR = 'corr-abcdefghijkl';
+const D = 1773316800; // 2026-03-12T12:00:00Z
+
+function apiError (id) { const e = new Error(id); e.innerObject = { id }; return e; }
+
+/** An account in memory (the calls these helpers make). */
+function account (accessInfo = { type: 'personal' }) {
+  const state = { streams: [], events: new Map(), grant: null, n: 0, clock: 1000 };
+  const tick = () => ++state.clock;
+  state.accessInfo = async () => accessInfo;
+  const tree = () => {
+    const byParent = (p) => state.streams.filter(s => (s.parentId ?? null) === p).map(s => ({ ...structuredClone(s), children: byParent(s.id) }));
+    return byParent(null);
+  };
+  state.apiOne = async function (method, params, key) {
+    const out = (k, v) => key ? v : { [k]: v };
+    switch (method) {
+      case 'streams.get':
+        if (params.parentId && !state.streams.find(s => s.id === params.parentId)) throw apiError('unknown-referenced-resource');
+        return out('streams', params.parentId ? state.streams.filter(s => s.parentId === params.parentId) : tree());
+      case 'streams.create': {
+        if (state.streams.find(s => s.id === params.id)) throw apiError('item-already-exists');
+        state.streams.push({ parentId: null, ...structuredClone(params) });
+        return out('stream', params);
+      }
+      case 'streams.update': {
+        const s = state.streams.find(x => x.id === params.id);
+        if (!s) throw apiError('unknown-resource');
+        Object.assign(s, structuredClone(params.update));
+        return out('stream', structuredClone(s));
+      }
+      case 'events.create': {
+        const now = tick();
+        const e = { id: 'ev-' + (++state.n), time: now, ...structuredClone(params), created: now, modified: now };
+        state.events.set(e.id, e);
+        return out('event', structuredClone(e));
+      }
+      case 'events.getOne': {
+        const e = state.events.get(params.id);
+        if (!e) throw apiError('unknown-resource');
+        if (e.type === 'consent/scope-update-cmc' && e.content.applied == null) {
+          e.content = { ...e.content, applied: true, status: 'completed' };
+          state.grant = e.content.newPermissions;
+        }
+        return out('event', structuredClone(e));
+      }
+      case 'events.update': {
+        const e = state.events.get(params.id);
+        Object.assign(e, structuredClone(params.update), { modified: tick() });
+        return out('event', structuredClone(e));
+      }
+      case 'events.get':
+        return out('events', [...state.events.values()]
+          .filter(e => params.state === 'all' || !e.trashed)
+          .filter(e => e.streamIds.some(id => params.streams.includes(id)))
+          .filter(e => !params.types || params.types.includes(e.type))
+          .map(e => structuredClone(e)).slice(0, params.limit ?? Infinity));
+      case 'accesses.get':
+        return out('accesses', []);
+      default:
+        throw new Error('unexpected ' + method);
+    }
+  };
+  return state;
+}
+
+const extraction = { engine: 'hds-reader', engineVersion: '0.43.0', kbVersion: '0.21.0', backend: 'vision' };
+const ferritin = (candidateId, content = 48, over = {}) => ({
+  kind: 'proposed-value',
+  about: DOC,
+  candidateId,
+  printed: { label: 'Ferritine', value: String(content), unit: 'µg/l' },
+  anchor: { attachmentId: 'att1', page: 1, bbox: [8.5, 41.2, 83, 2.1] },
+  proposal: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content, time: D, clientData: { hdsTimePrecision: 'day' } },
+  status: 'clear',
+  extraction,
+  ...over
+});
+const streamOf = (itemKey) => (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().itemsDefs.forKey(itemKey).data.streamId;
+
+/** The professional's Reader conversation (as a person), and her account as the professional's contact reaches it. */
+async function setup (values) {
+  const pro = account();
+  const r = { accessId: 'acc-1:2', localCollectorStreamId: COLLECTORS, grantedPermissions: CHANNEL };
+  await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ensureConversationStreams(pro, r);
+  const streams = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationStreamsOf(pro.grant);
+  const rel = { ...r, grantedPermissions: pro.grant.concat(CHANNEL) };
+  if (values.length > 0) await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(pro, streams, DOC, values);
+  const her = account({ type: 'personal' });
+  her.streams.push({ id: 'entry-corrections', name: 'Corrections', parentId: null }, { id: CORR, name: CORR, parentId: 'entry-corrections', clientData: { hdsEntryCorrections: { relationship: 'rel-pro' } } });
+  // the contact's access to her account: read on her items, contribute on its corr- child
+  const contact = Object.assign(Object.create(null), her, { accessInfo: async () => ({ type: 'shared', permissions: [{ streamId: 'body', level: 'read' }, { streamId: CORR, level: 'contribute' }] }) });
+  const conv = async () => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(pro, streams, { about: DOC }), DOC);
+  return { pro, rel, streams, her, contact, conv };
+}
+
+describe('[HOV] a professional hands checked values to her (plan 128 D70)', function () {
+  before(async function () {
+    this.timeout(20000);
+    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().load(`${MODEL_BASE}/pack.json`);
+  });
+
+  it('[HOV1] an add per value: its day, its value or the correction, no document named; a value with no day refused', async () => {
+    const pv = { content: ferritin('c1', 48, { proposal: { ...ferritin('c1').proposal, clientData: { hdsTimePrecision: 'day', hdsComparator: '<', hdsFlag: 'H' } } }) };
+    const e = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(e, { writer: true }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(e.time, D);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.clientData, { hdsTimePrecision: 'day' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.content, { kind: 'add', authorRole: 'health-educator', itemKey: 'body-blood-serum-ferritin', corrected: { type: 'concentration/ug-l', content: 48, clientData: { hdsComparator: '<' } } });
+    const c = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue({ content: ferritin('c1') }, { streamId: CORR, authorRole: 'other', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 84 } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.content.corrected.content, 84);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.content.about, undefined);
+    const undated = { content: ferritin('c2', 48, { proposal: { ...ferritin('c2').proposal, time: undefined, clientData: {} } }) };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(undated, { streamId: CORR, authorRole: 'other' }), (err) => err.innerObject?.reason === 'no-date');
+    const dated = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(undated, { streamId: CORR, authorRole: 'other', date: { time: D + 86400, timePrecision: 'day' } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(dated.time, D + 86400);
+  });
+
+  it('[HOV2] her consent: on her corr- child, her own session only, read fresh by the contact; withdrawn by removing it', async () => {
+    const { her, contact } = await setup([]);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.checkReaderCheckConsent(contact), (err) => err.innerObject?.reason === 'person-consent-required');
+    const delegated = Object.assign(Object.create(null), her, { accessInfo: async () => ({ id: 'acc-d', type: 'personal', delegation: { isDelegatedAccess: true, delegate: { username: 'd' } } }) });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(delegated, CORR, true), (err) => err.innerObject?.reason === 'owner-grant-required');
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true, { now: 1000 });
+    const child = her.streams.find(s => s.id === CORR);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(child.clientData, { hdsEntryCorrections: { relationship: 'rel-pro' }, readerCheck: { consentedAt: 1000, textVersion: 1 } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.checkReaderCheckConsent(contact), { streamId: CORR, consent: { consentedAt: 1000, textVersion: 1 } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.readerCheckConsentOf({ clientData: { readerCheck: { consentedAt: 1, textVersion: 0 } } }), null, 'an older text asks again');
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(child.clientData, { hdsEntryCorrections: { relationship: 'rel-pro' } });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.checkReaderCheckConsent(contact), (err) => err.innerObject?.reason === 'person-consent-required');
+    const noChild = Object.assign(Object.create(null), her, { accessInfo: async () => ({ permissions: [{ streamId: 'body', level: 'read' }] }) });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.checkReaderCheckConsent(noChild), (err) => err.innerObject?.reason === 'no-correction-child');
+  });
+
+  it('[HOV3] handed over: one add per value on her child, a skip on the professional\'s side, none twice on a second run', async () => {
+    const { pro, rel, her, contact, conv } = await setup([ferritin('c1', 48), ferritin('c2', 84), ferritin('c3', 12)]);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 86 } }];
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to }), (err) => err.innerObject?.reason === 'person-consent-required');
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    const out = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(out.refused, []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.sent.length, 2);
+    const adds = [...her.events.values()].filter(e => e.type === 'correction/entry-v1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(adds.map(e => [e.streamIds[0], e.content.kind, e.content.corrected.content, e.time]), [[CORR, 'add', 48, D], [CORR, 'add', 86, D]]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...pro.events.values()].filter(e => e.streamIds.includes(streamOf('body-blood-serum-ferritin'))).length, 0, 'nothing on the professional\'s record');
+    let c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state]), [['c1', 'skipped'], ['c2', 'skipped'], ['c3', 'open']]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.answer.action, 'skip');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, adds, CORR)].sort(), ['c1', 'c2']);
+    // a second run (a retry after a failure) finds them
+    const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(again.sent.map(s => s.correctionId), out.sent.map(s => s.correctionId));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
+    c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, adds, CORR).has('c3'), 'still open');
+  });
+
+  it('[HOV4] refusals as her app\'s, but no identity gate: changed since shown, not-mine, another engine, an invalid correction', async () => {
+    const { pro, rel, streams, conv } = await setup([ferritin('c1', 48), ferritin('c2', 48, { extraction: { ...extraction, engine: 'other-engine' } })]);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(pro, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
+    let c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.identity, 'open');
+    const at = pro.clock;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'c1', action: 'confirm' }, { shownAt: at, engines: ENGINES }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'c1', action: 'confirm' }, { shownAt: 0, engines: ENGINES }), 'changed-since-shown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'c2', action: 'confirm' }, { shownAt: at, engines: ENGINES }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'c1', action: 'correct' }, { shownAt: at, engines: ENGINES }), 'no-correction');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'zz', action: 'confirm' }, { shownAt: at, engines: ENGINES }), 'unknown-candidate');
+    const q = c.questions.find(x => x.code === 'is-this-yours');
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(pro, rel, { questionId: q.item.id, action: 'not-mine', shownAt: pro.clock });
+    c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'c1', action: 'confirm' }, { shownAt: pro.clock, engines: ENGINES }), 'not-mine');
+  });
+
+  it('[HOV5] a value she already has, from her events read through the grant: one event for one candidate, not this document\'s', async () => {
+    const { conv } = await setup([ferritin('c1', 48), ferritin('c2', 84), ferritin('c3', 48)]);
+    const c = await conv();
+    const ev = (id, content, clientData = { hdsTimePrecision: 'day' }) => ({ id, type: 'concentration/ug-l', content, time: D, streamIds: [streamOf('body-blood-serum-ferritin')], clientData });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.existingValueMatches(c, [ev('e1', 48)], { about: DOC }), [{ candidateId: 'c1', eventId: 'e1' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.existingValueMatches(c, [ev('e1', 48, { hdsTimePrecision: 'day', sourceKey: `hds-reader:document:${DOC}:c9` })], { about: DOC }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.existingValueMatches(c, [ev('e1', 48), ev('e2', 48), ev('e3', 84)], { about: DOC }).map(m => m.candidateId).sort(), ['c1', 'c2', 'c3']);
+  });
+
+  it('[HOV6] the people a professional checks for: its inbox accepts, the latest per person, less those revoked', async () => {
+    const pro = account();
+    pro.streams.push({ id: ':_cmc:inbox', name: 'inbox' });
+    const accept = (time, username, extra = {}) => pro.apiOne('events.create', { streamIds: [':_cmc:inbox'], type: 'consent/accept-cmc', time, content: { from: { username, host: 'demo.datasafe.dev' }, inviteEventId: 'inv-' + username, backChannelAccessId: 'bc-' + username, grantedAccess: { apiEndpoint: `https://tok@${username}.demo.datasafe.dev/` }, ...extra } }, 'event');
+    await accept(10, 'alice');
+    await accept(20, 'alice');
+    await accept(10, 'bob');
+    await pro.apiOne('events.create', { streamIds: [':_cmc:inbox'], type: 'consent/revoke-cmc', time: 30, content: { username: 'bob' } }, 'event');
+    const fakeCmc = { revocationFromEvent: (e) => ({ time: e.time, username: e.content.username }), revocationMatches: (r, rel) => r.username === rel.from.username };
+    const people = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.requestedRelationshipsOf(pro, fakeCmc);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(people.map(p => [p.username, p.acceptEventId]), [['alice', 'ev-2']]);
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/cmcItemReminders.test.js"
 /*!****************************************!*\
   !*** ./tests/cmcItemReminders.test.js ***!
@@ -69196,70 +69760,72 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _cmcItemReminders_test_js__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(/*! ./cmcItemReminders.test.js */ "./tests/cmcItemReminders.test.js");
 /* harmony import */ var _cmcConversation_test_js__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! ./cmcConversation.test.js */ "./tests/cmcConversation.test.js");
 /* harmony import */ var _cmcConversationExisting_test_js__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! ./cmcConversationExisting.test.js */ "./tests/cmcConversationExisting.test.js");
-/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
-/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
-/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
-/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
-/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
-/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
-/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
-/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
-/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
-/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
-/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
-/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
-/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
-/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
-/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
-/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
-/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
-/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
-/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
-/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
-/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
-/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
-/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
-/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
-/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
-/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
-/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
-/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
-/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
-/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
-/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
-/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
-/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
-/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
-/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
-/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _cmcHandOver_test_js__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ./cmcHandOver.test.js */ "./tests/cmcHandOver.test.js");
+/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
+/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
+/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
+/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
+/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
+/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
+/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
+/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
+/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
+/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
+/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
+/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
+/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
+/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
+/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
+/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
+/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
+/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
+/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
+/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
+/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
+/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
+/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
+/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
+/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
+/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
+/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
+/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
+/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
+/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
+/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
+/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
+/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
+/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
+/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
+/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
