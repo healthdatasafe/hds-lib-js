@@ -363,6 +363,16 @@ const errorIds = Object.freeze({
   // `consent/invalidate-link-cmc` written on a stream that does not hold the
   // invite it names (or the invite cannot be found).
   INVALIDATE_LINK_SCOPE_MISMATCH: 'cmc-invalidate-link-scope-mismatch',
+  // Accepter side, on the accept trigger: a queued retry of an accept whose
+  // consent ended meanwhile (its accept carries `withdrawal` or was deleted)
+  // or that a newer accept for the same counterparty and scope replaced.
+  // Nothing is minted or delivered again; never retried (open-pryv.io
+  // 2.0.0-rc.90+).
+  ACCEPT_WITHDRAWN: 'cmc-accept-withdrawn',
+  // Requester side: an accept received before the one the relationship is
+  // paired with (a later accept replaced it), refused when retried; never
+  // retried (open-pryv.io 2.0.0-rc.90+).
+  INCOMING_ACCEPT_SUPERSEDED: 'cmc-incoming-accept-superseded',
   // An app or shared access wrote a protocol record outside the plugin's own
   // paths (answered 403 `forbidden` with this `data.id`).
   PROTECTED_EVENT_WRITE: 'cmc-protected-event-write',
@@ -12194,6 +12204,9 @@ module.exports = {
  * @param {string} [settings.authRequest.authUrl] Your own auth page for this request; honoured only
  *   when it matches the platform's `access:trustedAuthUrls`
  * @param {string} [settings.authRequest.referer] To track registration source
+ * @param {Object} [settings.authRequest.requesterDisplay] `{ name, logoUri?, purpose? }`: how the auth
+ *   page may name the app when the platform's catalog does not know it (shown as self-declared); sent
+ *   as given, see `Service.startAccessRequest`
  * @param {string} settings.spanButtonID set and <span> id in DOM to insert default login button or null for custom
  * @param {Function} settings.onStateChange
  * @param {string} serviceInfoUrl
@@ -15011,9 +15024,23 @@ class Service {
    * @param {boolean} [authRequest.actAsManagedOnly] - true: the access must
    *   be granted for an account the user manages; requires `actAs: 'allow'`
    *   or a username.
-   * @returns {Promise<{ key: string, authUrl: string, poll: string, pollRateMs: number, consent?: Object, cmcInvites?: Array<Object>, actAsManagedOnly?: true }>}
-   *   `consent`, `cmcInvites` and `actAsManagedOnly` are echoed back only by
-   *   a core that understood them, which is how you detect support.
+   * @param {Object} [authRequest.requesterDisplay] - How the auth page may
+   *   name your app when the platform's app catalog does not know
+   *   `requestingAppId`. Shown as self-declared (with the app id and a
+   *   "not verified" note), never in place of a catalog entry.
+   * @param {string|Object<string, string>} authRequest.requesterDisplay.name -
+   *   text, or texts by language code (1 to 64 characters each).
+   * @param {string} [authRequest.requesterDisplay.logoUri] - https URL; shown
+   *   only when its host is on the platform's `access:logoHosts` list, else
+   *   dropped (the request still succeeds).
+   * @param {string|Object<string, string>} [authRequest.requesterDisplay.purpose] -
+   *   one line of text, or texts by language code (1 to 140 characters each).
+   * @returns {Promise<{ key: string, authUrl: string, poll: string, pollRateMs: number, consent?: Object, cmcInvites?: Array<Object>, actAsManagedOnly?: true, requesterDisplay?: Object }>}
+   *   `consent`, `cmcInvites`, `actAsManagedOnly` and `requesterDisplay` are
+   *   echoed back only by a core that understood them, which is how you
+   *   detect support. `requesterDisplay` comes back in the form the core
+   *   stored (without `logoUri` when the logo host is not allowed), and is
+   *   absent when the platform does not show declared names.
    * @throws {PryvError} on non-2xx
    */
   async startAccessRequest (authRequest) {
@@ -15047,6 +15074,9 @@ class Service {
     // Echoed only by a core that understood `actAsManagedOnly`: an older core
     // drops the field, and the auth page then behaves per `actAs` alone.
     if (body.actAsManagedOnly === true) envelope.actAsManagedOnly = true;
+    // Echoed in its stored form only by a core that stored it: absent from an
+    // older core, or when the platform does not show declared names.
+    if (body.requesterDisplay != null) envelope.requesterDisplay = body.requesterDisplay;
     // polling by key (pollAccessRequest, connectFromKey) then reaches the
     // core that holds the request
     pollUrls.remember(envelope.key, envelope.poll);
@@ -30930,7 +30960,6 @@ async function releaseUnclaimedCorrectionStreams(connection, streamIds, existing
                 continue;
             for (let i = 0; i < 2; i++) {
                 try {
-                    // pryv's typings know `streams.delete` by its first answer only
                     await connection.apiOne('streams.delete', { id, mergeEventsWithParent: false });
                 }
                 catch (e) {
@@ -36455,7 +36484,6 @@ async function deleteForGood(connection, id) {
     const first = await connection.apiOne('events.delete', { id });
     if (first?.eventDeletion != null)
         return;
-    // pryv's typings know only the trashing answer (`event`) of events.delete, hence the cast
     await connection.apiOne('events.delete', { id }, 'eventDeletion');
 }
 /** @internal */
@@ -69629,7 +69657,7 @@ const validate = validate10;/* harmony default export */ const __WEBPACK_DEFAULT
 (module) {
 
 "use strict";
-module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.20.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
+module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.21.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
 
 /***/ }
 
