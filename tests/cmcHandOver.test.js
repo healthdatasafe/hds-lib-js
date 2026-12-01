@@ -4,7 +4,8 @@
  * published pack (HDS_TEST_MODEL_BASE to override).
  */
 import { assert } from './test-utils/deps-node.js';
-import { cmcConversation as cv, cmcHandOver as ho, corrections, curation } from '../ts/index.ts';
+import { cmcConversation as cv, cmcHandOver as ho, corrections, curation, readerSession } from '../ts/index.ts';
+import { LAB } from './test-utils/readerSessionDrafts.js';
 import { getModel } from '../ts/HDSModel/HDSModelInitAndSingleton.ts';
 
 const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
@@ -271,6 +272,28 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const again = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
     assert.strictEqual(again.sent[0].correctionId, fresh.id);
     assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
+  });
+
+  it('[HOV14] 2.100.0: a Reader session\'s draft handed over as a conversation: no Reader account, no answer written, her box', async () => {
+    const HER = 'ckher0000001';
+    const { her, contact } = await setup([]);
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const at = 1800000000;
+    const view = LAB[1].results;
+    const conversation = readerSession.toDocumentConversation(view, HER, { at });
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { candidateId: 'unknown', action: 'confirm' }];
+    const source = { about: HER, attachments: { [view.values[0].anchor.attachmentId]: 'herAtt' } };
+    const out = await ho.handOverProposedValues(null, null, { about: HER, decisions, shownAt: at, engines: ENGINES, to, source, conversation });
+    assert.deepStrictEqual([out.answer, out.refused, out.sent.length], [null, [{ candidateId: 'unknown', reason: 'unknown-candidate' }], 1]);
+    const add = her.events.get(out.sent[0].correctionId);
+    assert.deepStrictEqual(corrections.checkCorrection(add, { writer: true }), []);
+    assert.deepStrictEqual([add.content.itemKey, add.content.corrected.content, add.time, add.content.about], ['body-blood-serum-glucose-fasting', 5.1, 1710244800, HER]);
+    assert.deepStrictEqual(add.clientData.hdsSourceAnchor, { eventId: HER, attachmentId: 'herAtt', page: 1, bbox: [5, 14, 90, 2] });
+    // a second run finds it; a conversation about another document is refused
+    assert.strictEqual((await ho.handOverProposedValues(null, null, { about: HER, decisions: decisions.slice(0, 1), shownAt: at, engines: ENGINES, to, source, conversation })).sent[0].correctionId, add.id);
+    await assert.rejects(ho.handOverProposedValues(null, null, { about: 'other', decisions, shownAt: at, engines: ENGINES, to, conversation }), (err) => err.innerObject?.reason === 'bad-request');
+    await assert.rejects(ho.handOverProposedValues(null, null, { about: HER, decisions, shownAt: at, engines: ENGINES, to }), /accessId is required/);
   });
 
   describe('[HOV-U] D77: a value typed for a box the Reader did not read', () => {
