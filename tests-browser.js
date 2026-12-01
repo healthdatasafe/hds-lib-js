@@ -28865,9 +28865,14 @@ function itemsToDeleteAtDone(conv) {
     for (const i of conv.received)
         if (i.kind === 'proposed-value' && !shown.has(i.id))
             out.add(i.id);
+    // B-2026-12-01-29: a row's answered first day stays while a box of the row is still open (a not-read box she, or a
+    // professional checking for her, may still fill): without it the row's days cannot be saved
+    const openRows = new Set(conv.proposedValues.filter(p => p.state === 'open').map(p => gridRowKeyOf(p.item.content.anchor, p.item.content.grid)).filter((k) => k != null));
     for (const q of conv.questions) {
         // the two document questions go with their proposed document (`proposedDocumentItemsToDelete`), which outlives `done`
         if (DOCUMENT_CODES.has(q.code))
+            continue;
+        if (q.code === exports.QUESTION_CODES.WHICH_ROW_DATE && q.state === 'answered' && openRows.has(gridRowKeyOf(q.item.content.context?.anchor, q.item.content.context?.grid) ?? ''))
             continue;
         if (q.state !== 'open' || (q.code === exports.QUESTION_CODES.IS_THIS_YOURS && q.item.content.context?.identity != null))
             out.add(q.item.id);
@@ -29676,6 +29681,10 @@ function isTableByColumn(conv) {
  */
 function isDatedPerPage(conv) {
     return conv.questions.some(q => q.code === exports.QUESTION_CODES.WHICH_PAGE_DATE);
+}
+/** The row of a dated grid a proposed value or a `which-row-date` names: `attachmentId|page|row`, or null. */
+function gridRowKeyOf(anchor, grid) {
+    return grid != null && Number.isInteger(grid.row) ? [anchor?.attachmentId, anchor?.page, grid.row].join('|') : null;
 }
 /** The page a `which-page-date` question or a proposed value's anchor names: `attachmentId|page`. */
 function pageKeyOf(anchor) {
@@ -55757,6 +55766,48 @@ describe('[CNVD] a document\'s date and kind, her note, the document\'s values (
 
 /***/ },
 
+/***/ "./tests/cmcConversationDone.test.js"
+/*!*******************************************!*\
+  !*** ./tests/cmcConversationDone.test.js ***!
+  \*******************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+
+
+
+// B-2026-12-01-29: at `done`, a row's answered first day stays while a box of that row is still open.
+
+const anchor = (page = 1) => ({ eventId: 'doc', attachmentId: 'att', page, bbox: [1, 1, 1, 1] });
+const pv = (id, row, state, extra = {}) => ({ candidateId: id, state, item: { id: 'pv-' + id, kind: 'proposed-value', content: { grid: { row, column: 3 }, anchor: anchor(), ...extra } } });
+const rowQ = (id, row, state) => ({ code: 'which-row-date', state, item: { id, content: { code: 'which-row-date', context: { grid: { row, column: 1 }, anchor: anchor() } } } });
+
+describe('[CNV-DONE] itemsToDeleteAtDone keeps the day of a row still open (B-2026-12-01-29)', () => {
+  it('[CNV-DONE-1] an answered row date stays while a box of its row is open; the others go', () => {
+    const conv = {
+      received: [],
+      proposedValues: [pv('a', 1, 'skipped'), pv('b', 1, 'open', { reason: 'not-read' }), pv('c', 2, 'confirmed')],
+      questions: [rowQ('q1', 1, 'answered'), rowQ('q2', 2, 'answered'), rowQ('q3', 3, 'skipped')]
+    };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.itemsToDeleteAtDone(conv).sort(), ['pv-a', 'pv-c', 'q2', 'q3']);
+  });
+
+  it('[CNV-DONE-2] once nothing of the row is open, its day goes too; another page\'s row is another row', () => {
+    const conv = {
+      received: [],
+      proposedValues: [pv('a', 1, 'skipped'), { ...pv('b', 1, 'open'), item: { id: 'pv-b', kind: 'proposed-value', content: { grid: { row: 1, column: 3 }, anchor: anchor(2) } } }],
+      questions: [rowQ('q1', 1, 'answered')]
+    };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.itemsToDeleteAtDone(conv).sort(), ['pv-a', 'q1']);
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/cmcConversationExisting.test.js"
 /*!***********************************************!*\
   !*** ./tests/cmcConversationExisting.test.js ***!
@@ -70361,71 +70412,73 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _cmcConversation_test_js__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! ./cmcConversation.test.js */ "./tests/cmcConversation.test.js");
 /* harmony import */ var _cmcConversationExisting_test_js__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! ./cmcConversationExisting.test.js */ "./tests/cmcConversationExisting.test.js");
 /* harmony import */ var _cmcHandOver_test_js__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ./cmcHandOver.test.js */ "./tests/cmcHandOver.test.js");
-/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
-/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
-/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
-/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
-/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
-/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
-/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
-/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
-/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
-/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
-/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
-/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
-/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
-/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
-/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
-/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
-/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
-/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
-/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
-/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
-/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
-/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
-/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
-/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
-/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
-/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
-/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
-/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
-/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
-/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
-/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
-/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
-/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
-/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
-/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
-/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
+/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
+/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
+/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
+/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
+/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
+/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
+/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
+/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
+/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
+/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
+/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
+/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
+/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
+/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
+/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
+/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
+/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
+/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
+/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
+/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
+/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
+/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
+/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
+/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
+/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
+/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
+/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
+/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
+/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
+/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
+/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
+/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
+/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
+/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
+/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
+/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
