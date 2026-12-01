@@ -1,0 +1,212 @@
+/**
+ * Plan 128 D70: a professional hands the values it checked in a Reader draft to the person, as `correction/entry-v1`
+ * `add`s on its `corr-` child of her account, after her one-time consent (`readerCheck` on that child). Needs the
+ * published pack (HDS_TEST_MODEL_BASE to override).
+ */
+import { assert } from './test-utils/deps-node.js';
+import { cmcConversation as cv, cmcHandOver as ho, corrections } from '../ts/index.ts';
+import { getModel } from '../ts/HDSModel/HDSModelInitAndSingleton.ts';
+
+const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
+const COLLECTORS = ':_cmc:apps:hds-patient:collectors:reader--api-x';
+const CHANNEL = [{ streamId: ':_cmc:inbox', level: 'create-only' }, { streamId: COLLECTORS, level: 'contribute' }];
+const ENGINES = cv.vouchedEnginesFor('hds-bridge-reader');
+const DOC = 'ckdoc0000001';
+const CORR = 'corr-abcdefghijkl';
+const D = 1773316800; // 2026-03-12T12:00:00Z
+
+function apiError (id) { const e = new Error(id); e.innerObject = { id }; return e; }
+
+/** An account in memory (the calls these helpers make). */
+function account (accessInfo = { type: 'personal' }) {
+  const state = { streams: [], events: new Map(), grant: null, n: 0, clock: 1000 };
+  const tick = () => ++state.clock;
+  state.accessInfo = async () => accessInfo;
+  const tree = () => {
+    const byParent = (p) => state.streams.filter(s => (s.parentId ?? null) === p).map(s => ({ ...structuredClone(s), children: byParent(s.id) }));
+    return byParent(null);
+  };
+  state.apiOne = async function (method, params, key) {
+    const out = (k, v) => key ? v : { [k]: v };
+    switch (method) {
+      case 'streams.get':
+        if (params.parentId && !state.streams.find(s => s.id === params.parentId)) throw apiError('unknown-referenced-resource');
+        return out('streams', params.parentId ? state.streams.filter(s => s.parentId === params.parentId) : tree());
+      case 'streams.create': {
+        if (state.streams.find(s => s.id === params.id)) throw apiError('item-already-exists');
+        state.streams.push({ parentId: null, ...structuredClone(params) });
+        return out('stream', params);
+      }
+      case 'streams.update': {
+        const s = state.streams.find(x => x.id === params.id);
+        if (!s) throw apiError('unknown-resource');
+        Object.assign(s, structuredClone(params.update));
+        return out('stream', structuredClone(s));
+      }
+      case 'events.create': {
+        const now = tick();
+        const e = { id: 'ev-' + (++state.n), time: now, ...structuredClone(params), created: now, modified: now };
+        state.events.set(e.id, e);
+        return out('event', structuredClone(e));
+      }
+      case 'events.getOne': {
+        const e = state.events.get(params.id);
+        if (!e) throw apiError('unknown-resource');
+        if (e.type === 'consent/scope-update-cmc' && e.content.applied == null) {
+          e.content = { ...e.content, applied: true, status: 'completed' };
+          state.grant = e.content.newPermissions;
+        }
+        return out('event', structuredClone(e));
+      }
+      case 'events.update': {
+        const e = state.events.get(params.id);
+        Object.assign(e, structuredClone(params.update), { modified: tick() });
+        return out('event', structuredClone(e));
+      }
+      case 'events.get':
+        return out('events', [...state.events.values()]
+          .filter(e => params.state === 'all' || !e.trashed)
+          .filter(e => e.streamIds.some(id => params.streams.includes(id)))
+          .filter(e => !params.types || params.types.includes(e.type))
+          .map(e => structuredClone(e)).slice(0, params.limit ?? Infinity));
+      case 'accesses.get':
+        return out('accesses', []);
+      default:
+        throw new Error('unexpected ' + method);
+    }
+  };
+  return state;
+}
+
+const extraction = { engine: 'hds-reader', engineVersion: '0.43.0', kbVersion: '0.21.0', backend: 'vision' };
+const ferritin = (candidateId, content = 48, over = {}) => ({
+  kind: 'proposed-value',
+  about: DOC,
+  candidateId,
+  printed: { label: 'Ferritine', value: String(content), unit: 'µg/l' },
+  anchor: { attachmentId: 'att1', page: 1, bbox: [8.5, 41.2, 83, 2.1] },
+  proposal: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content, time: D, clientData: { hdsTimePrecision: 'day' } },
+  status: 'clear',
+  extraction,
+  ...over
+});
+const streamOf = (itemKey) => getModel().itemsDefs.forKey(itemKey).data.streamId;
+
+/** The professional's Reader conversation (as a person), and her account as the professional's contact reaches it. */
+async function setup (values) {
+  const pro = account();
+  const r = { accessId: 'acc-1:2', localCollectorStreamId: COLLECTORS, grantedPermissions: CHANNEL };
+  await cv.ensureConversationStreams(pro, r);
+  const streams = cv.conversationStreamsOf(pro.grant);
+  const rel = { ...r, grantedPermissions: pro.grant.concat(CHANNEL) };
+  if (values.length > 0) await cv.writeProposedValues(pro, streams, DOC, values);
+  const her = account({ type: 'personal' });
+  her.streams.push({ id: 'entry-corrections', name: 'Corrections', parentId: null }, { id: CORR, name: CORR, parentId: 'entry-corrections', clientData: { hdsEntryCorrections: { relationship: 'rel-pro' } } });
+  // the contact's access to her account: read on her items, contribute on its corr- child
+  const contact = Object.assign(Object.create(null), her, { accessInfo: async () => ({ type: 'shared', permissions: [{ streamId: 'body', level: 'read' }, { streamId: CORR, level: 'contribute' }] }) });
+  const conv = async () => cv.conversationOf(await cv.listConversationItems(pro, streams, { about: DOC }), DOC);
+  return { pro, rel, streams, her, contact, conv };
+}
+
+describe('[HOV] a professional hands checked values to her (plan 128 D70)', function () {
+  before(async function () {
+    this.timeout(20000);
+    await getModel().load(`${MODEL_BASE}/pack.json`);
+  });
+
+  it('[HOV1] an add per value: its day, its value or the correction, no document named; a value with no day refused', async () => {
+    const pv = { content: ferritin('c1', 48, { proposal: { ...ferritin('c1').proposal, clientData: { hdsTimePrecision: 'day', hdsComparator: '<', hdsFlag: 'H' } } }) };
+    const e = ho.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator' });
+    assert.deepStrictEqual(corrections.checkCorrection(e, { writer: true }), []);
+    assert.strictEqual(e.time, D);
+    assert.deepStrictEqual(e.clientData, { hdsTimePrecision: 'day' });
+    assert.deepStrictEqual(e.content, { kind: 'add', authorRole: 'health-educator', itemKey: 'body-blood-serum-ferritin', corrected: { type: 'concentration/ug-l', content: 48, clientData: { hdsComparator: '<' } } });
+    const c = ho.correctionOfProposedValue({ content: ferritin('c1') }, { streamId: CORR, authorRole: 'other', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 84 } });
+    assert.strictEqual(c.content.corrected.content, 84);
+    assert.strictEqual(c.content.about, undefined);
+    const undated = { content: ferritin('c2', 48, { proposal: { ...ferritin('c2').proposal, time: undefined, clientData: {} } }) };
+    assert.throws(() => ho.correctionOfProposedValue(undated, { streamId: CORR, authorRole: 'other' }), (err) => err.innerObject?.reason === 'no-date');
+    const dated = ho.correctionOfProposedValue(undated, { streamId: CORR, authorRole: 'other', date: { time: D + 86400, timePrecision: 'day' } });
+    assert.strictEqual(dated.time, D + 86400);
+  });
+
+  it('[HOV2] her consent: on her corr- child, her own session only, read fresh by the contact; withdrawn by removing it', async () => {
+    const { her, contact } = await setup([]);
+    await assert.rejects(ho.checkReaderCheckConsent(contact), (err) => err.innerObject?.reason === 'person-consent-required');
+    const delegated = Object.assign(Object.create(null), her, { accessInfo: async () => ({ id: 'acc-d', type: 'personal', delegation: { isDelegatedAccess: true, delegate: { username: 'd' } } }) });
+    await assert.rejects(ho.setReaderCheckConsent(delegated, CORR, true), (err) => err.innerObject?.reason === 'owner-grant-required');
+    await ho.setReaderCheckConsent(her, CORR, true, { now: 1000 });
+    const child = her.streams.find(s => s.id === CORR);
+    assert.deepStrictEqual(child.clientData, { hdsEntryCorrections: { relationship: 'rel-pro' }, readerCheck: { consentedAt: 1000, textVersion: 1 } });
+    assert.deepStrictEqual(await ho.checkReaderCheckConsent(contact), { streamId: CORR, consent: { consentedAt: 1000, textVersion: 1 } });
+    assert.strictEqual(ho.readerCheckConsentOf({ clientData: { readerCheck: { consentedAt: 1, textVersion: 0 } } }), null, 'an older text asks again');
+    await ho.setReaderCheckConsent(her, CORR, false);
+    assert.deepStrictEqual(child.clientData, { hdsEntryCorrections: { relationship: 'rel-pro' } });
+    await assert.rejects(ho.checkReaderCheckConsent(contact), (err) => err.innerObject?.reason === 'person-consent-required');
+    const noChild = Object.assign(Object.create(null), her, { accessInfo: async () => ({ permissions: [{ streamId: 'body', level: 'read' }] }) });
+    await assert.rejects(ho.checkReaderCheckConsent(noChild), (err) => err.innerObject?.reason === 'no-correction-child');
+  });
+
+  it('[HOV3] handed over: one add per value on her child, a skip on the professional\'s side, none twice on a second run', async () => {
+    const { pro, rel, her, contact, conv } = await setup([ferritin('c1', 48), ferritin('c2', 84), ferritin('c3', 12)]);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 86 } }];
+    await assert.rejects(ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to }), (err) => err.innerObject?.reason === 'person-consent-required');
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const out = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+    assert.deepStrictEqual(out.refused, []);
+    assert.strictEqual(out.sent.length, 2);
+    const adds = [...her.events.values()].filter(e => e.type === 'correction/entry-v1');
+    assert.deepStrictEqual(adds.map(e => [e.streamIds[0], e.content.kind, e.content.corrected.content, e.time]), [[CORR, 'add', 48, D], [CORR, 'add', 86, D]]);
+    assert.strictEqual([...pro.events.values()].filter(e => e.streamIds.includes(streamOf('body-blood-serum-ferritin'))).length, 0, 'nothing on the professional\'s record');
+    let c = await conv();
+    assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state]), [['c1', 'skipped'], ['c2', 'skipped'], ['c3', 'open']]);
+    assert.strictEqual(out.answer.action, 'skip');
+    assert.deepStrictEqual([...ho.sentCandidates(c, adds, CORR)].sort(), ['c1', 'c2']);
+    // a second run (a retry after a failure) finds them
+    const again = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+    assert.deepStrictEqual(again.sent.map(s => s.correctionId), out.sent.map(s => s.correctionId));
+    assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
+    c = await conv();
+    assert.ok(!ho.sentCandidates(c, adds, CORR).has('c3'), 'still open');
+  });
+
+  it('[HOV4] refusals as her app\'s, but no identity gate: changed since shown, not-mine, another engine, an invalid correction', async () => {
+    const { pro, rel, streams, conv } = await setup([ferritin('c1', 48), ferritin('c2', 48, { extraction: { ...extraction, engine: 'other-engine' } })]);
+    await cv.writeQuestion(pro, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
+    let c = await conv();
+    assert.strictEqual(c.identity, 'open');
+    const at = pro.clock;
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'c1', action: 'confirm' }, { shownAt: at, engines: ENGINES }), null);
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'c1', action: 'confirm' }, { shownAt: 0, engines: ENGINES }), 'changed-since-shown');
+    assert.notStrictEqual(ho.handOverRefusal(c, { candidateId: 'c2', action: 'confirm' }, { shownAt: at, engines: ENGINES }), null);
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'c1', action: 'correct' }, { shownAt: at, engines: ENGINES }), 'no-correction');
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'zz', action: 'confirm' }, { shownAt: at, engines: ENGINES }), 'unknown-candidate');
+    const q = c.questions.find(x => x.code === 'is-this-yours');
+    await cv.answerQuestion(pro, rel, { questionId: q.item.id, action: 'not-mine', shownAt: pro.clock });
+    c = await conv();
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'c1', action: 'confirm' }, { shownAt: pro.clock, engines: ENGINES }), 'not-mine');
+  });
+
+  it('[HOV5] a value she already has, from her events read through the grant: one event for one candidate, not this document\'s', async () => {
+    const { conv } = await setup([ferritin('c1', 48), ferritin('c2', 84), ferritin('c3', 48)]);
+    const c = await conv();
+    const ev = (id, content, clientData = { hdsTimePrecision: 'day' }) => ({ id, type: 'concentration/ug-l', content, time: D, streamIds: [streamOf('body-blood-serum-ferritin')], clientData });
+    assert.deepStrictEqual(ho.existingValueMatches(c, [ev('e1', 48)], { about: DOC }), [{ candidateId: 'c1', eventId: 'e1' }]);
+    assert.deepStrictEqual(ho.existingValueMatches(c, [ev('e1', 48, { hdsTimePrecision: 'day', sourceKey: `hds-reader:document:${DOC}:c9` })], { about: DOC }), []);
+    assert.deepStrictEqual(ho.existingValueMatches(c, [ev('e1', 48), ev('e2', 48), ev('e3', 84)], { about: DOC }).map(m => m.candidateId).sort(), ['c1', 'c2', 'c3']);
+  });
+
+  it('[HOV6] the people a professional checks for: its inbox accepts, the latest per person, less those revoked', async () => {
+    const pro = account();
+    pro.streams.push({ id: ':_cmc:inbox', name: 'inbox' });
+    const accept = (time, username, extra = {}) => pro.apiOne('events.create', { streamIds: [':_cmc:inbox'], type: 'consent/accept-cmc', time, content: { from: { username, host: 'demo.datasafe.dev' }, inviteEventId: 'inv-' + username, backChannelAccessId: 'bc-' + username, grantedAccess: { apiEndpoint: `https://tok@${username}.demo.datasafe.dev/` }, ...extra } }, 'event');
+    await accept(10, 'alice');
+    await accept(20, 'alice');
+    await accept(10, 'bob');
+    await pro.apiOne('events.create', { streamIds: [':_cmc:inbox'], type: 'consent/revoke-cmc', time: 30, content: { username: 'bob' } }, 'event');
+    const fakeCmc = { revocationFromEvent: (e) => ({ time: e.time, username: e.content.username }), revocationMatches: (r, rel) => r.username === rel.from.username };
+    const people = await ho.requestedRelationshipsOf(pro, fakeCmc);
+    assert.deepStrictEqual(people.map(p => [p.username, p.acceptEventId]), [['alice', 'ev-2']]);
+  });
+});
