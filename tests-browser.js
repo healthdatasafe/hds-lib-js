@@ -35726,12 +35726,11 @@ const STREAM_NAMES = { [PREFERENCES_STREAM_ID]: 'Account preferences' };
  * stored preferences looked unset and were written again. Move it under `profile` (same id, so its events and the
  * grants on it are kept). Best effort: an access that cannot see or manage it leaves it where it is.
  */
-async function healRootPreferencesStream() {
-    if (!_connection)
+async function healRootPreferencesStream(roots) {
+    if (!_connection || roots == null)
         return;
     try {
-        const roots = await _connection.apiOne('streams.get', {}, 'streams');
-        if (!roots?.some((s) => s.id === PREFERENCES_STREAM_ID && s.parentId == null))
+        if (!roots.some((s) => s.id === PREFERENCES_STREAM_ID && s.parentId == null))
             return;
         await _connection.apiOne('streams.create', { id: 'profile', name: 'Profile' }, 'stream').catch(() => { });
         await _connection.apiOne('streams.update', { id: PREFERENCES_STREAM_ID, update: { parentId: 'profile' } }, 'stream');
@@ -35739,6 +35738,20 @@ async function healRootPreferencesStream() {
     catch {
         // best effort
     }
+}
+/** The streams the hooked connection sees, as a tree; null when the call fails. */
+async function fetchStreamTree() {
+    if (!_connection)
+        return null;
+    try {
+        return await _connection.apiOne('streams.get', {}, 'streams');
+    }
+    catch {
+        return null;
+    }
+}
+function treeHas(nodes, id) {
+    return (nodes ?? []).some((s) => s.id === id || treeHas(s.children, id));
 }
 /**
  * Ensure a profile child stream exists, creating the parent `profile` stream and the child if needed.
@@ -35757,12 +35770,20 @@ async function ensureStream(streamId) {
         // best effort — the subsequent events.create will fail with a clear error if stream is truly missing
     }
 }
-async function load() {
+/**
+ * @param tree the stream tree, when the caller already holds it; fetched otherwise. When it is known and holds no
+ *   `profile`, nothing is read: `events.get` on a stream that does not exist fails, and the core logs that failure in
+ *   the account's audit trail, where the person sees it (an account that never saved its profile got one per load).
+ */
+async function load(tree) {
     if (!_connection)
         return;
     let events;
     try {
-        events = await _connection.apiOne('events.get', { streams: ['profile'], limit: 100 }, 'events');
+        const streams = tree === undefined ? await fetchStreamTree() : tree;
+        events = streams != null && !treeHas(streams, 'profile')
+            ? []
+            : await _connection.apiOne('events.get', { streams: ['profile'], limit: 100 }, 'events');
     }
     catch {
         // Connection may not have access to profile/ streams (e.g. app-scoped permission), or a
@@ -35838,8 +35859,11 @@ const HDSProfile = {
      */
     async hookToConnection(connection) {
         _connection = connection;
-        await healRootPreferencesStream();
-        await load();
+        const tree = await fetchStreamTree();
+        await healRootPreferencesStream(tree);
+        // The heal may have created `profile`: then fetch the tree again
+        const healed = tree != null && tree.some((s) => s.id === PREFERENCES_STREAM_ID && s.parentId == null);
+        await load(healed ? undefined : tree);
     },
     /**
      * Get the current value for a profile field.
@@ -50043,6 +50067,24 @@ describe('[HDSP] HDSProfile (dev API)', function () {
       // Should not pick up the event from other-stream
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.get('displayName'), null);
     });
+
+    it('[HDSP-H3] an account with no profile stream is not read (no failed call in its audit trail), then reads once saved', async () => {
+      const other = await (0,_test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__.createUser)();
+      const conn = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.pryv.Connection(other.apiEndpoint);
+      const calls = [];
+      const apiOne = conn.apiOne.bind(conn);
+      conn.apiOne = (method, params, ...rest) => { calls.push({ method, params }); return apiOne(method, params, ...rest); };
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.hookToConnection(conn);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.isHooked, true);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.get('displayName'), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(calls.filter((c) => c.method === 'events.get'), [], 'no events.get on a missing profile');
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.reload();
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(calls.filter((c) => c.method === 'events.get'), [], 'nor on a reload');
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.set('displayName', 'Bea');
+      _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.unhook();
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.hookToConnection(conn);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSProfile.get('displayName'), 'Bea');
+    });
   });
 
   describe('[HDSP-S] set profile fields', () => {
@@ -50416,11 +50458,14 @@ __webpack_require__.r(__webpack_exports__);
  *
  * These drive the real `load()` side-effect path with a fake connection — no pryv service.
  */
+// streams.get answers a `profile` root: without it HDSProfile does not read the profile at all
+const PROFILE_TREE = [{ id: 'profile', parentId: null, children: [] }];
+
 function fakeConnection (events, { throwOnGet = false } = {}) {
   return {
-    apiOne: async () => {
+    apiOne: async (method) => {
       if (throwOnGet) throw new Error('no profile access');
-      return events;
+      return method === 'streams.get' ? PROFILE_TREE : events;
     },
   };
 }
@@ -50485,9 +50530,10 @@ describe('[HDSPL] HDSProfile locale side effect (L1)', () => {
 function flakyConnection (events) {
   let calls = 0;
   return {
-    // Only the profile reads count: the hook's streams.get (root-stream heal, B-2026-11-12-3) answers no stream.
+    // Only the profile reads count: streams.get (the hook's root-stream heal, B-2026-11-12-3, and the check that
+    // `profile` exists before reading it) answers the profile root.
     apiOne: async (method) => {
-      if (method !== 'events.get') return [];
+      if (method !== 'events.get') return PROFILE_TREE;
       calls += 1;
       if (calls > 1) throw new Error('transient network error');
       return events;
