@@ -20153,7 +20153,7 @@ function chartStampText(content) {
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.CORRECTIONS_ROOT_ID = exports.TEXT_FORMAT_MARKDOWN = exports.TEXT_FORMAT_KEY = exports.PROFESSIONAL_ROLE_VOCABULARY = exports.PROFESSIONAL_ROLES = exports.CORRECTION_KINDS = exports.ENTRY_CORRECTION_ITEM = exports.ENTRY_CORRECTION = void 0;
+exports.CORRECTIONS_ROOT_ID = exports.ADD_PROVENANCE_KEYS = exports.TEXT_FORMAT_MARKDOWN = exports.TEXT_FORMAT_KEY = exports.PROFESSIONAL_ROLE_VOCABULARY = exports.PROFESSIONAL_ROLES = exports.CORRECTION_KINDS = exports.ENTRY_CORRECTION_ITEM = exports.ENTRY_CORRECTION = void 0;
 exports.correctionEventIds = correctionEventIds;
 exports.checkCorrection = checkCorrection;
 exports.buildCorrection = buildCorrection;
@@ -20280,6 +20280,15 @@ function checkCorrection(event, opts = {}) {
     const anchor = event.clientData?.hdsSourceAnchor;
     if (anchor != null && (typeof c.about !== 'string' || anchor.eventId !== c.about))
         issues.push({ code: 'anchor-not-about' });
+    // 4.64.0: a reader ignores the provenance keys of a change or a remove; a writer never puts them there, nor a grid
+    // without an anchor
+    if (opts.writer === true) {
+        for (const k of exports.ADD_PROVENANCE_KEYS)
+            if (event.clientData?.[k] != null && kind !== 'add')
+                issues.push({ code: 'field-for-kind', field: 'clientData.' + k });
+        if (event.clientData?.hdsSourceGrid != null && anchor == null)
+            issues.push({ code: 'field-for-kind', field: 'clientData.hdsSourceGrid' });
+    }
     const model = opts.model ?? ((0, HDSModelInitAndSingleton_ts_1.getModel)().isLoaded ? (0, HDSModelInitAndSingleton_ts_1.getModel)() : null);
     const item = model ? itemOf(c.itemKey, model) : null;
     if (model && item == null)
@@ -20321,6 +20330,8 @@ function knownRole(role, model) {
         return false;
     }
 }
+/** The provenance keys an `add` may carry on its event (data-model 4.64.0, CORRECTIONS.md § A value a contact checked). */
+exports.ADD_PROVENANCE_KEYS = ['hdsSourceGrid', 'hdsExtraction'];
 /**
  * The event to create for a correction: `time` from the entry (or `time` for `add`), `entryModified` from the entry,
  * every id in content mirrored in `clientData.related`. Throws an `HDSLibError` (with `issues`) when `checkCorrection`
@@ -20364,6 +20375,16 @@ function buildCorrection(p, opts = {}) {
         if (p.about == null)
             throw new errors_ts_1.HDSLibError('buildCorrection: an anchor needs `about`');
         clientData.hdsSourceAnchor = { eventId: p.about, ...p.anchor };
+    }
+    // 4.64.0: never a grid without an anchor; on an add only
+    if (p.grid != null) {
+        if (p.anchor == null)
+            throw new errors_ts_1.HDSLibError('buildCorrection: a grid needs an anchor');
+        clientData.hdsSourceGrid = { row: p.grid.row, column: p.grid.column };
+    }
+    if (p.extraction != null) {
+        const { engine, engineVersion, kbVersion, backend } = p.extraction;
+        clientData.hdsExtraction = { engine, engineVersion, kbVersion, backend, confirmedBy: 'contact', ...(p.extraction.corrected === true ? { corrected: true } : {}) };
     }
     if (p.markdown === true)
         clientData[exports.TEXT_FORMAT_KEY] = exports.TEXT_FORMAT_MARKDOWN;
@@ -30220,7 +30241,8 @@ async function markPrintedIn(connection, about, eventIds) {
     for (const id of eventIds) {
         await bestEffort(async () => {
             const e = await readEvent(connection, id);
-            if (e == null || e.trashed === true || e.clientData?.[exports.PRINTED_IN_KEY]?.[about] === true)
+            // 4.64.0: never the document the value is related to (a contact's checked add she applied names it)
+            if (e == null || e.trashed === true || e.clientData?.[exports.PRINTED_IN_KEY]?.[about] === true || e.clientData?.related?.[about] === true)
                 return;
             await connection.apiOne('events.update', { id, update: { clientData: { [exports.PRINTED_IN_KEY]: { ...(e.clientData?.[exports.PRINTED_IN_KEY] ?? {}), [about]: true } } } }, 'event');
             done.push(id);
@@ -31264,6 +31286,9 @@ function curationOf(event) {
 function curationBadgeOf(curation) {
     if (curation.activity === 'correct')
         return 'corrected';
+    // 4.64.0: a contact checked the value, she applied it ("Checked by {role}")
+    if (curation.activity === 'confirm' && curation.appliedBy === 'person')
+        return 'checked';
     if (curation.activity === 'confirm')
         return 'confirmed';
     return curation.changed.length > 0 ? 'changed' : 'checked';
@@ -33144,6 +33169,7 @@ exports.requestedRelationshipsOf = requestedRelationshipsOf;
 exports.handOverRefusal = handOverRefusal;
 exports.correctionOfProposedValue = correctionOfProposedValue;
 exports.sameAddCorrection = sameAddCorrection;
+exports.addProvenanceOf = addProvenanceOf;
 exports.sentCandidates = sentCandidates;
 exports.existingValueMatches = existingValueMatches;
 exports.handOverProposedValues = handOverProposedValues;
@@ -33152,6 +33178,7 @@ const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ../HDSModel/HDSMod
 const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
 const correctionIds_ts_1 = __webpack_require__(/*! ./correctionIds.js */ "./ts/cmc/correctionIds.ts");
 const conversation_ts_1 = __webpack_require__(/*! ./conversation.js */ "./ts/cmc/conversation.ts");
+const curation_ts_1 = __webpack_require__(/*! ./curation.js */ "./ts/cmc/curation.ts");
 // ---- her consent (app key on her corr- child) ---- //
 /** The app key of her consent on her `corr-` child for one contact (D70, not a data-model key). */
 exports.READER_CHECK_KEY = 'readerCheck';
@@ -33299,8 +33326,10 @@ function handOverRefusal(conv, decision, params) {
 }
 /**
  * The `correction/entry-v1` `add` for one proposed value, as checked (pure; the pack must be loaded): the proposal's (or
- * the correction's) type and content, its comparator, on the day of the proposal (or of `date`, a `which-date` answer).
- * No `about` and no anchor: the picture is on the professional's account, never on hers. Throws an `HDSLibError` with
+ * the correction's) type and content, its comparator, on the day of the proposal (or of `date`, a `which-date` answer);
+ * 4.64.0: `hdsExtraction` (the program, `confirmedBy: 'contact'`, `corrected` with a correction) and, with `source`, her
+ * document as `about`, the anchor on her attachment and the grid beside it (CORRECTIONS.md § A value a contact checked).
+ * Without `source`, no `about`, no anchor, no grid. Never a `sourceKey` or a candidate id. Throws an `HDSLibError` with
  * `reason: 'no-date'` when the value has no day, and `buildCorrection`'s issues when it does not pass the writer's checks.
  */
 function correctionOfProposedValue(pv, p, opts = {}) {
@@ -33323,7 +33352,25 @@ function correctionOfProposedValue(pv, p, opts = {}) {
     }
     if (time == null)
         throw new errors_ts_1.HDSLibError('correctionOfProposedValue: the value has no day', { reason: 'no-date', candidateId: pv.content.candidateId });
+    const x = pv.content.extraction;
+    const extraction = x != null && typeof x.engine === 'string'
+        ? { engine: x.engine, engineVersion: x.engineVersion, kbVersion: x.kbVersion, backend: x.backend, ...(p.correction != null ? { corrected: true } : {}) }
+        : undefined;
+    const provenance = {};
+    if (p.source != null && typeof p.source.about === 'string') {
+        provenance.about = p.source.about;
+        const a = pv.content.anchor;
+        const herAttachment = a != null ? p.source.attachments?.[a.attachmentId] : undefined;
+        if (a != null && typeof herAttachment === 'string' && Number.isInteger(a.page)) {
+            provenance.anchor = { attachmentId: herAttachment, page: a.page, ...(Array.isArray(a.bbox) ? { bbox: a.bbox } : {}) };
+            const grid = gridOf(pv.content.grid);
+            if (grid != null)
+                provenance.grid = grid;
+        }
+    }
     return (0, corrections_ts_1.buildCorrection)({
+        ...provenance,
+        ...(extraction != null ? { extraction } : {}),
         streamId: p.streamId,
         kind: 'add',
         authorRole: p.authorRole,
@@ -33350,6 +33397,64 @@ function sameAddCorrection(event, existing) {
         return false;
     const proposal = { itemKey: a.itemKey, type: a.corrected?.type, content: a.corrected?.content, clientData: a.corrected?.clientData ?? {} };
     return (0, conversation_ts_1.holdsProposedValue)({ type: b.corrected?.type, content: b.corrected?.content, clientData: b.corrected?.clientData ?? {} }, { content: { proposal } });
+}
+/** A dated grid's box (data-model 4.51.0 bounds, 1 to 99), or null. */
+function gridOf(g) {
+    const ok = (n) => Number.isInteger(n) && n >= 1 && n <= 99;
+    return g != null && typeof g === 'object' && ok(g.row) && ok(g.column) ? { row: g.row, column: g.column } : null;
+}
+const EXTRACTION_STRING_FIELDS = ['engine', 'engineVersion', 'kbVersion', 'backend'];
+const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const isPercent = (n) => typeof n === 'number' && n >= 0 && n <= 100;
+/**
+ * What her app writes on the entry when she applies a checked `add` (data-model 4.64.0, CORRECTIONS.md § Applying a
+ * checked add), pure, beside the entry's own `type`, `content`, `time` and `corrected.clientData`:
+ * - `related`: the correction's id, and `about` when `document` (her document as she reads it, null when she cannot) is
+ *   `about`;
+ * - `hdsSourceAnchor`, only when its `eventId` is `about`, she reads `about` and it holds its attachment; otherwise
+ *   dropped, with the grid;
+ * - `hdsSourceGrid`, only with the anchor;
+ * - `hdsExtraction`, copied as it is, only with `confirmedBy: 'contact'`; then `hdsCuration` `confirm`, `appliedBy:
+ *   person`, `basedOn` the correction, `role` its `authorRole` when it `counts`, else `other`. One that is not
+ *   `contact` or fails its shape is ignored whole: a plain add, no anchor, no grid (never `person` from a correction).
+ * Her app calls it only when she writes the entry exactly as the add says, and never in a managed session.
+ * `document` names the document to index (`hdsDocumentValues`) once the entry is written, null when none. Throws on
+ * anything but an `add` with an id.
+ */
+function addProvenanceOf(correction, p) {
+    const c = correction?.content;
+    if (c?.kind !== 'add' || typeof correction.id !== 'string')
+        throw new errors_ts_1.HDSLibError('addProvenanceOf: an add with its id', { reason: 'not-an-add' });
+    if (!ID_RE.test(correction.id))
+        throw new errors_ts_1.HDSLibError('addProvenanceOf: the correction id is not an event id', { reason: 'invalid-id' });
+    const cd = correction.clientData ?? {};
+    const clientData = { related: { [correction.id]: true } };
+    const x = cd.hdsExtraction;
+    const extractionOk = x != null && typeof x === 'object' && x.confirmedBy === 'contact' &&
+        EXTRACTION_STRING_FIELDS.every(f => typeof x[f] === 'string' && x[f] !== '' && x[f].length <= 128) &&
+        (x.corrected == null || x.corrected === true);
+    // a plain add: anything but a contact's valid extraction is ignored whole
+    if (!extractionOk)
+        return { clientData, document: null };
+    clientData.hdsExtraction = { ...Object.fromEntries(EXTRACTION_STRING_FIELDS.map(f => [f, x[f]])), confirmedBy: 'contact', ...(x.corrected === true ? { corrected: true } : {}) };
+    const role = p.counts && corrections_ts_1.PROFESSIONAL_ROLES.includes(c.authorRole) ? c.authorRole : 'other';
+    const curation = { activity: 'confirm', role, appliedBy: 'person', basedOn: correction.id, recorded: p.now ?? Math.round(Date.now() / 1000), changed: [] };
+    clientData[curation_ts_1.CURATION_KEY] = curation;
+    const about = typeof c.about === 'string' ? c.about : null;
+    if (about == null || p.document?.id !== about)
+        return { clientData, document: null };
+    clientData.related[about] = true;
+    const a = cd.hdsSourceAnchor;
+    const anchorOk = a != null && a.eventId === about && typeof a.attachmentId === 'string' &&
+        (p.document.attachments ?? []).some(d => d.id === a.attachmentId) && Number.isInteger(a.page) && a.page >= 1 &&
+        (a.bbox == null || (Array.isArray(a.bbox) && a.bbox.length === 4 && a.bbox.every(isPercent)));
+    if (anchorOk) {
+        clientData.hdsSourceAnchor = { eventId: about, attachmentId: a.attachmentId, page: a.page, ...(a.bbox != null ? { bbox: a.bbox } : {}) };
+        const grid = gridOf(cd.hdsSourceGrid);
+        if (grid != null)
+            clientData.hdsSourceGrid = grid;
+    }
+    return { clientData, document: about };
 }
 /**
  * The candidates of `conv` already handed over: answered (`skip`) on the professional's side, with an `add` on `streamId`
@@ -33465,7 +33570,8 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
                 streamId: to.streamId,
                 authorRole: to.authorRole,
                 correction: decision.action === 'correct' ? decision.correction : undefined,
-                date: (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId)
+                date: (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId),
+                source: params.source ?? null
             });
             accepted.push({ pv, event });
         }
@@ -57639,15 +57745,75 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const e = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(e, { writer: true }), []);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(e.time, D);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.clientData, { hdsTimePrecision: 'day' });
+    // 2.97.0 (data-model 4.64.0): who read it and that the contact checked it, with no source no about/anchor/grid
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.clientData, { hdsTimePrecision: 'day', hdsExtraction: { ...extraction, confirmedBy: 'contact' } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.content, { kind: 'add', authorRole: 'health-educator', itemKey: 'body-blood-serum-ferritin', corrected: { type: 'concentration/ug-l', content: 48, clientData: { hdsComparator: '<' } } });
     const c = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue({ content: ferritin('c1') }, { streamId: CORR, authorRole: 'other', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 84 } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.content.corrected.content, 84);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.content.about, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.clientData.hdsExtraction.corrected, true);
     const undated = { content: ferritin('c2', 48, { proposal: { ...ferritin('c2').proposal, time: undefined, clientData: {} } }) };
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(undated, { streamId: CORR, authorRole: 'other' }), (err) => err.innerObject?.reason === 'no-date');
     const dated = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(undated, { streamId: CORR, authorRole: 'other', date: { time: D + 86400, timePrecision: 'day' } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(dated.time, D + 86400);
+  });
+
+  it('[HOV9] D76: with her original chart, about, the anchor on her attachment and the grid; never a grid without an anchor', async () => {
+    const HER = 'ckher0000001';
+    const pv = { content: ferritin('c1', 48, { grid: { row: 2, column: 14 } }) };
+    const e = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator', source: { about: HER, attachments: { att1: 'herAtt' } } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(e, { writer: true }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(e.content.about, HER);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.clientData.related, { [HER]: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.clientData.hdsSourceAnchor, { eventId: HER, attachmentId: 'herAtt', page: 1, bbox: [8.5, 41.2, 83, 2.1] });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.clientData.hdsSourceGrid, { row: 2, column: 14 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(e.clientData.sourceKey, undefined);
+    // an attachment not in the map: about, but no anchor and no grid
+    const unmapped = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator', source: { about: HER, attachments: {} } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(unmapped.content.about, HER);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(unmapped.clientData.hdsSourceAnchor, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(unmapped.clientData.hdsSourceGrid, undefined);
+    // a writer never puts a grid without an anchor, nor provenance keys on a change
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.buildCorrection({ streamId: CORR, kind: 'add', authorRole: 'other', itemKey: 'body-blood-serum-ferritin', corrected: { type: 'concentration/ug-l', content: 1 }, time: D, grid: { row: 1, column: 1 } }));
+    const change = { streamIds: [CORR], type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.ENTRY_CORRECTION, time: D, content: { kind: 'change', authorRole: 'other', itemKey: 'body-blood-serum-ferritin', entryId: 'e1', entryModified: 1, corrected: { type: 'concentration/ug-l', content: 1 } }, clientData: { related: { e1: true }, hdsExtraction: { ...extraction, confirmedBy: 'contact' } } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(change, { writer: true }).some(i => i.field === 'clientData.hdsExtraction'));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(change).some(i => i.field === 'clientData.hdsExtraction'), 'a reader tolerates it');
+  });
+
+  it('[HOV10] D76: applying a checked add copies the provenance, hdsCuration confirm by person; anything else is a plain add', () => {
+    const HER = 'ckher0000001';
+    const pv = { content: ferritin('c1', 48, { grid: { row: 2, column: 14 } }) };
+    const add = { id: 'ckcorr000001', ..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue(pv, { streamId: CORR, authorRole: 'health-educator', source: { about: HER, attachments: { att1: 'herAtt' } } }) };
+    const doc = { id: HER, attachments: [{ id: 'herAtt' }] };
+    const r = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf(add, { document: doc, counts: true, now: 1773400000 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(r.document, HER);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(r.clientData.related, { ckcorr000001: true, [HER]: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(r.clientData.hdsSourceAnchor, add.clientData.hdsSourceAnchor);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(r.clientData.hdsSourceGrid, { row: 2, column: 14 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(r.clientData.hdsExtraction, add.clientData.hdsExtraction);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(r.clientData.hdsCuration, { activity: 'confirm', role: 'health-educator', appliedBy: 'person', basedOn: 'ckcorr000001', recorded: 1773400000, changed: [] });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(r.clientData.sourceKey, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationBadgeOf(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationOf({ clientData: r.clientData })), 'checked');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ clientData: r.clientData }));
+    // not counted: role other
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf(add, { document: doc, counts: false }).clientData.hdsCuration.role, 'other');
+    // her document not readable: no about, no anchor, no grid; the extraction and the curation stay
+    const unread = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf(add, { document: null, counts: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(unread.clientData.related, { ckcorr000001: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(unread.clientData.hdsSourceAnchor, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(unread.document, null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(unread.clientData.hdsExtraction);
+    // readable but the attachment is gone: about kept, no anchor
+    const noAtt = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf(add, { document: { id: HER, attachments: [] }, counts: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(noAtt.clientData.related[HER], true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(noAtt.clientData.hdsSourceAnchor, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(noAtt.clientData.hdsSourceGrid, undefined);
+    // a contact stamping person (or nothing valid): ignored whole, a plain add
+    for (const x of [{ ...extraction, confirmedBy: 'person' }, { ...extraction, confirmedBy: 'delegate' }, { engine: 'hds-reader', confirmedBy: 'contact' }]) {
+      const forged = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf({ ...add, clientData: { ...add.clientData, hdsExtraction: x } }, { document: doc, counts: true });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(forged, { clientData: { related: { ckcorr000001: true } }, document: null }, JSON.stringify(x));
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf({ ...add, content: { ...add.content, kind: 'change' } }, { document: doc, counts: true }));
   });
 
   it('[HOV2] her consent: on her corr- child, her own session only, read fresh by the contact; withdrawn by removing it', async () => {
