@@ -113,7 +113,8 @@ describe('[RQPF] requester profile (plan 147)', function () {
       const conn = new pryv.Connection(user.apiEndpoint);
       await HDSProfile.hookToConnection(conn);
       await HDSProfile.set('displayName', 'Probe Group');
-      await HDSProfile.setAvatarFromFile(Buffer.from(PNG_B64, 'base64'), 'avatar.png');
+      const png = Uint8Array.from(atob(PNG_B64), c => c.charCodeAt(0));
+      await HDSProfile.setAvatarFromFile(new Blob([png], { type: 'image/png' }), 'avatar.png');
       HDSProfile.unhook();
       const ep1 = await ensureProfileShare(conn);
       const ep2 = await ensureProfileShare(conn);
