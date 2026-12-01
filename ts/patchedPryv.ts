@@ -32,10 +32,9 @@ type PryvAugmented = typeof _PryvTypes & {
   ) => Promise<_PryvTypes.Connection>;
 };
 
-// eslint-disable-next-line import-x/export -- declaration merging: value + type namespace
 export const pryv = _pryv as unknown as PryvAugmented;
 
-// eslint-disable-next-line @typescript-eslint/no-namespace, import-x/export -- declaration merging
+// eslint-disable-next-line @typescript-eslint/no-namespace -- declaration merging: value + type namespace
 export namespace pryv {
   export type Connection = _PryvTypes.Connection;
   export type Service = _PryvTypes.Service;

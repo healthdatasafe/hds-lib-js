@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Development
+
+- Lint toolchain: eslint 10, neostandard 0.14.1 and typescript-eslint 8.74 (dev only, no release). neostandard 0.14
+  no longer ships `eslint-plugin-import-x`, so the two `import-x/export` disable directives in `ts/patchedPryv.ts` are
+  gone (comment-only change). `npm audit` goes from 16 findings to 9.
+
 ## [2.95.0] - 2026-12-01
 
 ### Changed: pryv 3.21.0, @pryv/cmc 3.25.0
