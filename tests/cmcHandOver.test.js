@@ -171,6 +171,16 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.ok(!ho.sentCandidates(c, adds, CORR).has('c3'), 'still open');
   });
 
+  it('[HOV8] no vouched engine (a relationship without its appCode): refused at once, nothing written', async () => {
+    const { pro, rel, her, contact } = await setup([ferritin('c1', 48)]);
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'other' };
+    for (const engines of [[], undefined, cv.vouchedEnginesFor(undefined)]) {
+      await assert.rejects(ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines, to }), (err) => err.innerObject?.reason === 'no-vouched-engine');
+    }
+    assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 0);
+  });
+
   it('[HOV4] refusals as her app\'s, but no identity gate: changed since shown, not-mine, another engine, an invalid correction', async () => {
     const { pro, rel, streams, conv } = await setup([ferritin('c1', 48), ferritin('c2', 48, { extraction: { ...extraction, engine: 'other-engine' } })]);
     await cv.writeQuestion(pro, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
