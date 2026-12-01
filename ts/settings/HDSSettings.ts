@@ -100,8 +100,7 @@ function findDynamicPrefix (key: string): { prefix: string; eventType: string; c
 export async function deleteForGood (connection: pryv.Connection, id: string): Promise<void> {
   const first = await connection.apiOne('events.delete', { id }) as { event?: unknown; eventDeletion?: unknown };
   if (first?.eventDeletion != null) return;
-  // pryv's typings know only the trashing answer (`event`) of events.delete, hence the cast
-  await (connection as any).apiOne('events.delete', { id }, 'eventDeletion');
+  await connection.apiOne('events.delete', { id }, 'eventDeletion');
 }
 
 /** @internal */

@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.95.0] - 2026-12-01
+
+### Changed: pryv 3.21.0, @pryv/cmc 3.25.0
+
+- **`pryv` 3.21.0** with `@pryv/socket.io`, `@pryv/monitor`, `@pryv/delegation` and `@pryv/encryption` 3.21.0 (exact
+  pins, in lockstep). The `streams.delete` / `events.delete` typings are fixed upstream (pryv/lib-js#83), so the three
+  `as any` casts around them are gone (`deleteForGood`, the correction and share stream deletions). `authRequest` takes
+  the typed `requesterDisplay` (`AuthRequesterDisplay`), passed on by `startAccessRequest` and the sign-in button;
+  cores ignore it until open-pryv.io rc.94. New typings: `AccountInformation.emails` and delegation records' `origin`.
+- **`@pryv/cmc` 3.25.0**: errorIds `ACCEPT_WITHDRAWN` and `INCOMING_ACCEPT_SUPERSEDED`, reached as before through
+  `cmc.errorIds`.
+
 ## [2.94.0] - 2026-12-01
 
 ### Added: a professional hands a Reader draft to the person (plan 128 D70, the partner demonstrator)
