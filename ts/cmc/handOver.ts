@@ -76,8 +76,8 @@ export async function setReaderCheckConsent (connection: pryv.Connection, corrSt
   if (stream == null) throw new HDSLibError('setReaderCheckConsent: no such child', { reason: 'unknown-stream' });
   const clientData = { ...(stream.clientData ?? {}) };
   const value = consent ? { consentedAt: Math.round(opts.now ?? Date.now() / 1000), textVersion: READER_CHECK_TEXT_VERSION } : null;
-  if (value != null) clientData[READER_CHECK_KEY] = value;
-  else delete clientData[READER_CHECK_KEY];
+  // B-2026-12-01-20: a Pryv core merges `clientData` key by key on `streams.update`; only `null` removes a key
+  clientData[READER_CHECK_KEY] = value;
   await connection.apiOne('streams.update', { id: corrStreamId, update: { clientData } } as any, 'stream');
   return value;
 }
