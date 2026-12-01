@@ -33077,14 +33077,38 @@ async function handOverStreamOf(contactConnection) {
 }
 /**
  * The people who accepted an invite of this account and still hold the relationship: its `:_cmc:inbox` accepts, less
- * those a `consent/revoke-cmc` ended (as doctor-dashboard reads them). The latest accept per person.
+ * those a `consent/revoke-cmc` ended (as doctor-dashboard reads them), and less the acceptance of a **group membership**
+ * this account asked for (2.95.1, B-2026-12-01-8: a group is not a person followed): an accept stamped `membership: true`,
+ * or whose invite (this account's own trigger) carries `request.membership: true`. The latest accept per person.
  */
 async function requestedRelationshipsOf(connection, cmc) {
     const events = await connection.apiOne('events.get', { streams: [':_cmc:inbox'], types: ['consent/accept-cmc', 'consent/revoke-cmc'], limit: 1000 }, 'events');
     const revocations = events.filter(e => e.type === 'consent/revoke-cmc').map(e => cmc.revocationFromEvent(e));
     const byPerson = new Map();
+    const membershipInvite = new Map();
+    const isMembership = async (c) => {
+        if (c.membership === true)
+            return true;
+        const id = c.inviteEventId;
+        if (typeof id !== 'string')
+            return false;
+        if (!membershipInvite.has(id)) {
+            // the trigger is this account's own event; an access that cannot read it keeps the accept (as before)
+            let invite = null;
+            try {
+                invite = await connection.apiOne('events.getOne', { id }, 'event');
+            }
+            catch {
+                invite = null;
+            }
+            membershipInvite.set(id, invite?.content?.request?.membership === true || invite?.content?.membership === true);
+        }
+        return membershipInvite.get(id) === true;
+    };
     for (const e of events.filter(x => x.type === 'consent/accept-cmc')) {
         const c = e.content ?? {};
+        if (await isMembership(c))
+            continue;
         const from = c.from ?? c.acceptedBy;
         const apiEndpoint = c.grantedAccess?.apiEndpoint ?? c.dataGrantApiEndpoint;
         if (typeof from?.username !== 'string' || typeof from?.host !== 'string' || typeof apiEndpoint !== 'string')
@@ -35097,7 +35121,6 @@ const _delegation = __importStar(__webpack_require__(/*! @pryv/delegation */ "./
 (0, monitor_1.default)(pryv_1.default);
 // @ts-expect-error CJS plugin pattern: module.exports = function(pryv) { ... }
 (0, socket_io_1.default)(pryv_1.default);
-// eslint-disable-next-line import-x/export -- declaration merging: value + type namespace
 exports.pryv = pryv_1.default;
 exports.cmc = _cmc;
 // Official client-side encryption add-on (EventsCipher + Keyring, WebCrypto, zero runtime deps).
@@ -57554,6 +57577,19 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const fakeCmc = { revocationFromEvent: (e) => ({ time: e.time, username: e.content.username }), revocationMatches: (r, rel) => r.username === rel.from.username };
     const people = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.requestedRelationshipsOf(pro, fakeCmc);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(people.map(p => [p.username, p.acceptEventId]), [['alice', 'ev-2']]);
+  });
+
+  it('[HOV7] B-2026-12-01-8: an accepted group membership is not a person followed (stamped, or its own invite says so)', async () => {
+    const pro = account();
+    pro.streams.push({ id: ':_cmc:inbox', name: 'inbox' }, { id: ':_cmc:apps:mf', name: 'mf' });
+    const trigger = async (membership) => (await pro.apiOne('events.create', { streamIds: [':_cmc:apps:mf'], type: 'consent/request-cmc', content: { request: membership ? { membership: true } : {} } }, 'event')).id;
+    const accept = (username, inviteEventId, extra = {}) => pro.apiOne('events.create', { streamIds: [':_cmc:inbox'], type: 'consent/accept-cmc', time: 10, content: { from: { username, host: 'demo.datasafe.dev' }, inviteEventId, grantedAccess: { apiEndpoint: `https://tok@${username}.demo.datasafe.dev/` }, ...extra } }, 'event');
+    await accept('her', await trigger(false));
+    await accept('the-group', await trigger(true));
+    await accept('another-group', 'unknown-trigger', { membership: true });
+    await accept('old-core-group', await trigger(true), {});
+    const fakeCmc = { revocationFromEvent: (e) => e, revocationMatches: () => false };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.requestedRelationshipsOf(pro, fakeCmc)).map(p => p.username), ['her']);
   });
 });
 
