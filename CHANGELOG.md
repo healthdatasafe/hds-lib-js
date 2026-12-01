@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.94.0] - 2026-12-01
+
+### Added: a professional hands a Reader draft to the person (plan 128 D70, the partner demonstrator)
+
+- **`cmcHandOver`**, no data-model change. A professional's own HDS account talks to the HDS Reader as any person does;
+  the values it checks go to her as `correction/entry-v1` `add`s on its `corr-` child of her account, which she saves
+  herself. `handOverProposedValues(readerConnection, readerRel, { about, decisions, shownAt, engines, to })` reads the
+  conversation again, refuses as her app would (`handOverRefusal`: changed since shown, `not-mine`, R9, no day; no
+  identity gate, the professional bound the picture to her), writes one `add` per value (none twice:
+  `sameAddCorrection`), then answers `skip` on the professional's side (nothing written there). `[HOV3]`, `[HOV4]`.
+- **Pure helpers** (the conversation, her events or corrections, the pack; never a connection):
+  `correctionOfProposedValue` (the `add` for a proposed value or her correction, on its day, no `about`),
+  `sameAddCorrection`, `sentCandidates` (what a screen marks "sent"), `existingValueMatches` (§ A value she already
+  has, over her events read through a contact's grant). `[HOV1]`, `[HOV5]`.
+- **Her one-time consent** on the contact's `corr-` child, app key `readerCheck` (not a data-model key; the provenance
+  minor documents or replaces it): `setReaderCheckConsent` (her own session only, a delegate gets
+  `owner-grant-required`), `readerCheckConsentOf`, and the contact's check before each share,
+  `checkReaderCheckConsent` (`person-consent-required`, `no-correction-child`). `[HOV2]`.
+- **`requestedRelationshipsOf(connection, cmc)`**: the people who accepted this account's invites (its `:_cmc:inbox`
+  accepts, less those revoked), with their data grant; `handOverStreamOf(contactConnection)`. `[HOV6]`.
+
 ## [2.93.1] - 2026-12-01
 
 ### Fixed
