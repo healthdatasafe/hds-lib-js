@@ -10,6 +10,7 @@ import { ENCOUNTER_VISIT, PROVIDER_PRACTITIONER, PROVIDER_ORGANIZATION, encounte
 import { GENETIC_VARIANT_CODED, geneticVariantText } from './genetics.ts';
 import { CHART_STAMP, chartStampText } from './chartStamp.ts';
 import { medicationStatusText } from './medication.ts';
+import { IMMUNIZATION_CODED, immunizationText } from './immunization.ts';
 import { singleComponentValue } from '../converters/EuclidianDistanceEngine.ts';
 
 /** A calendar day: year, month (1-12), day of month. */
@@ -377,6 +378,13 @@ function shortTextWithOrigin (event: any): ShortTextResult {
   // item would otherwise fall to the generic object path.
   if (event.type === GENETIC_VARIANT_CODED) {
     const text = geneticVariantText(content);
+    if (text) return { text, origin: null };
+  }
+
+  // A vaccination (data-model 4.65.0): eventType-driven, "MMR (lot AB123)"; the `imported` item would otherwise fall to
+  // the generic object path.
+  if (event.type === IMMUNIZATION_CODED) {
+    const text = immunizationText(content);
     if (text) return { text, origin: null };
   }
 
