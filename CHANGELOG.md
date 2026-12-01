@@ -8,6 +8,15 @@
   no longer ships `eslint-plugin-import-x`, so the two `import-x/export` disable directives in `ts/patchedPryv.ts` are
   gone (comment-only change). `npm audit` goes from 16 findings to 9.
 
+## [2.95.1] - 2026-12-01
+
+### Fixed
+
+- **`cmcHandOver.requestedRelationshipsOf` no longer lists a group membership as a person followed** (B-2026-12-01-8,
+  plan 128 D70): an accepted membership request (the account asked to join a group) is left out, by the accept's
+  `membership: true` stamp or by the account's own invite (`request.membership: true`). Found in Mater Fecunda's walk:
+  the researcher's "Read a chart for someone you follow" offered only its group. `[HOV7]`.
+
 ## [2.95.0] - 2026-12-01
 
 ### Changed: pryv 3.21.0, @pryv/cmc 3.25.0
