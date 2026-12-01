@@ -77,6 +77,14 @@ function account (accessInfo = { type: 'personal' }) {
           .map(e => structuredClone(e)).slice(0, params.limit ?? Infinity));
       case 'accesses.get':
         return out('accesses', []);
+      case 'events.delete': {
+        // the first delete trashes, a second deletes for good (as a Pryv core)
+        const e = state.events.get(params.id);
+        if (!e) throw apiError('unknown-resource');
+        if (e.trashed) state.events.delete(params.id);
+        else Object.assign(e, { trashed: true, modified: tick() });
+        return out('event', structuredClone(e));
+      }
       default:
         throw new Error('unexpected ' + method);
     }
@@ -236,6 +244,33 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
     c = await conv();
     assert.ok(!ho.sentCandidates(c, adds, CORR).has('c3'), 'still open');
+  });
+
+  it('[HOV11] B-2026-12-01-24: an add sent before D76 (no provenance) is superseded by the one with it, never reused', async () => {
+    const HER = 'ckher0000001';
+    const { pro, rel, her, contact } = await setup([ferritin('c1', 48, { grid: { row: 2, column: 14 } })]);
+    await ho.setReaderCheckConsent(her, CORR, true);
+    // the add as hds-lib 2.96 wrote it: the same value, no hdsExtraction, no about, no anchor
+    const old = ho.correctionOfProposedValue({ content: ferritin('c1', 48) }, { streamId: CORR, authorRole: 'health-educator' });
+    delete old.clientData.hdsExtraction;
+    const oldId = (await contact.apiOne('events.create', old, 'event')).id;
+    assert.strictEqual(ho.provenanceAdded(her.events.get(oldId), { clientData: { hdsExtraction: extraction } }), true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const out = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+    assert.strictEqual(out.sent.length, 1);
+    const fresh = her.events.get(out.sent[0].correctionId);
+    assert.notStrictEqual(fresh.id, oldId);
+    assert.strictEqual(fresh.content.replaces, oldId);
+    assert.strictEqual(fresh.clientData.related[oldId], true);
+    assert.ok(fresh.clientData.hdsSourceAnchor && fresh.clientData.hdsSourceGrid && fresh.clientData.hdsExtraction);
+    assert.deepStrictEqual(corrections.checkCorrection(fresh, { writer: true }), []);
+    assert.strictEqual(her.events.get(oldId).trashed, true);
+    const all = [...her.events.values()].filter(e => e.type === 'correction/entry-v1');
+    assert.deepStrictEqual(corrections.currentCorrections(all).map(e => e.id), [fresh.id], 'only the new one is current');
+    // a second run reuses the new one (same provenance), writes nothing
+    const again = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+    assert.strictEqual(again.sent[0].correctionId, fresh.id);
+    assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
   });
 
   it('[HOV8] no vouched engine (a relationship without its appCode): refused at once, nothing written', async () => {
