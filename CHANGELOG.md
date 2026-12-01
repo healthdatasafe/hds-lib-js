@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [2.96.0] - 2026-12-01
+
+### Added
+
+- **The CMC requester's profile, name and picture from its own account** (plan 147, data-model APP-DESCRIPTION.md
+  § The requester's profile; opt-in, recommended, on in every HDS app). Requester side: `appDescription.ensureProfileShare
+  (connection)` mints or reuses one `shared` read access on `profile-display-name` and `profile-avatar`, and
+  `cmcFormSpec.createInviteWithFormSpec({ shareProfile: true | <endpoint> })` puts it in the invite
+  (`requesterMeta.hdsProfile`). Person side: `appDescription.readRequesterProfile(endpoint, counterparty, { pryv })`
+  returns `{ displayName, pictureUrl }`, read once per session, binding-checked (host, `access-info` username, a
+  `shared` access reading exactly the two streams) and raster-only (PNG, JPEG, WebP, at most 512 KB; `picture/url` and
+  SVG refused); `mirrorRequesterMetaOnAcceptEvent(..., { profileBound: true })` mirrors it as `content.hdsProfile`;
+  `CmcAcceptedRelationship.profileEndpoint` → `CmcRelationship.profileEndpoint`. `profileEndpointOf`,
+  `PROFILE_SHARE_NAME`, `PROFILE_SHARE_STREAMS`, `MAX_PROFILE_PICTURE_BYTES`. `[RQPF1-6]`, `[RQPF-D1]` (demo).
+
+### Changed
+
+- `CmcRelationship.counterpartyApiEndpoint` documented as identity only: since open-pryv.io 2.0.0-rc.94 it carries no
+  token, so nothing can be read through it (`cmcChatStreams` doc too). No behaviour change.
+
 ### Development
 
 - Lint toolchain: eslint 10, neostandard 0.14.1 and typescript-eslint 8.74 (dev only, no release). neostandard 0.14

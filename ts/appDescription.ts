@@ -7,7 +7,12 @@
  * accept event, read through `clientData.cmc.acceptEventId`). Pure but for `loadAppManifest` (one fetch per URL per
  * session, never throws), `manifestPointerOfAccess` (reads the accept event) and `mirrorAppPointerOnAcceptEvent`.
  * The words shown around a description ("not listed by Health Data Safe") are the apps'.
+ *
+ * Also the CMC requester's profile (plan 147): `profileEndpointOf`, `readRequesterProfile` (person-side, binding-
+ * checked) and `ensureProfileShare` (requester-side).
  */
+
+import { getAttachmentUrl } from './toolkit/getAttachmentUrl.ts';
 
 export type LocalizedMap = Record<string, string> & { en: string };
 
@@ -329,19 +334,164 @@ export function requesterNameOfAccept (content: unknown): string | null {
  * relationship). Writes nothing (and returns false) when there is nothing to keep. Supersedes
  * `mirrorAppPointerOnAcceptEvent`.
  */
-export async function mirrorRequesterMetaOnAcceptEvent (connection: ConnectionLike, acceptEventId: string, requesterMeta: unknown): Promise<boolean> {
+export async function mirrorRequesterMetaOnAcceptEvent (
+  connection: ConnectionLike,
+  acceptEventId: string,
+  requesterMeta: unknown,
+  /** `profileBound: true` once `readRequesterProfile` read the invite's `hdsProfile` (binding passed): only then is it mirrored */
+  opts?: { profileBound?: boolean }
+): Promise<boolean> {
   const meta = requesterMeta as { hdsApp?: unknown; displayName?: unknown } | null | undefined;
-  let add: Record<string, unknown>;
+  const add: Record<string, unknown> = {};
   if (meta?.hdsApp != null) {
     const manifest = manifestPointerOf(meta);
-    if (!manifest) return false;
-    add = { hdsApp: { manifest } };
+    if (manifest) add.hdsApp = { manifest };
   } else {
     const requesterName = personName(meta?.displayName);
-    if (!requesterName) return false;
-    add = { requesterName };
+    if (requesterName) add.requesterName = requesterName;
   }
+  const profile = opts?.profileBound === true ? profileEndpointOf(meta) : null;
+  if (profile) add.hdsProfile = { apiEndpoint: profile };
+  if (Object.keys(add).length === 0) return false;
   const current = await connection.apiOne('events.getOne', { id: acceptEventId }, 'event') as { content?: Record<string, unknown> } | null;
   await connection.apiOne('events.update', { id: acceptEventId, update: { content: { ...(current?.content ?? {}), ...add } } }, 'event');
   return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The requester's profile (APP-DESCRIPTION.md § The requester's profile, plan 147): a CMC requester (a group or a user
+// account) points its invites at a `shared` read access on its `profile-display-name` and `profile-avatar`, as
+// `requesterMeta.hdsProfile = { apiEndpoint }`, mirrored as `content.hdsProfile` on her accept event. Opt-in.
+
+/** The access name `ensureProfileShare` gives the requester's profile share */
+export const PROFILE_SHARE_NAME = 'hds-requester-profile';
+/** The two streams the share reads: never `profile` itself, which also holds the account's name, birth date and sex */
+export const PROFILE_SHARE_STREAMS = ['profile-display-name', 'profile-avatar'] as const;
+/** The largest picture shown, in bytes */
+export const MAX_PROFILE_PICTURE_BYTES = 512 * 1024;
+const RASTER = /^image\/(png|jpeg|webp)$/;
+const RASTER_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+export interface RequesterProfile {
+  /** The requester's profile display name, cleaned as a self-given name; null when none */
+  displayName: string | null;
+  /** An address an `<img>` loads (the attachment's, token included, or a raster `data:` URL); null when none */
+  pictureUrl: string | null;
+}
+
+/** The requester-profile endpoint in an `hdsProfile` holder (an invite's `requesterMeta`, an accept event's content), or null */
+export function profileEndpointOf (holder: unknown): string | null {
+  const raw = (holder as { hdsProfile?: { apiEndpoint?: unknown } } | null | undefined)?.hdsProfile?.apiEndpoint;
+  if (typeof raw !== 'string' || raw.length > 2048) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' || url.username === '' || url.password !== '' || url.search !== '' || url.hash !== '') return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether an endpoint's host belongs to the counterparty's host: the same host, or one under it (`<user>.<host>`) */
+function hostBinds (endpoint: string, counterpartyHost: string): boolean {
+  const host = new URL(endpoint).hostname.toLowerCase();
+  const cp = counterpartyHost.toLowerCase();
+  return host === cp || host.endsWith('.' + cp);
+}
+
+const profileReads = new Map<string, Promise<RequesterProfile | null>>();
+
+/**
+ * Person-side: read the requester's profile name and picture through its `hdsProfile` endpoint, once per endpoint per
+ * session (a failed read is not retried in the session). Binding: the endpoint must belong to the counterparty the
+ * platform stamped (`counterparty.host`), and its `access-info` must name `counterparty.username`; otherwise null.
+ * Raster pictures only (PNG, JPEG, WebP), at most `MAX_PROFILE_PICTURE_BYTES`. Never throws: anything unreadable is null.
+ */
+export function readRequesterProfile (
+  apiEndpoint: string,
+  counterparty: { username: string; host: string },
+  deps: { pryv: { Connection: new (endpoint: string) => any } }
+): Promise<RequesterProfile | null> {
+  const endpoint = profileEndpointOf({ hdsProfile: { apiEndpoint } });
+  if (!endpoint || !counterparty?.username || !counterparty?.host) return Promise.resolve(null);
+  const key = endpoint + '|' + counterparty.username.toLowerCase() + '@' + counterparty.host.toLowerCase();
+  let read = profileReads.get(key);
+  if (!read) {
+    read = readProfileOnce(endpoint, counterparty, deps).catch(() => null);
+    profileReads.set(key, read);
+  }
+  return read;
+}
+
+async function readProfileOnce (
+  endpoint: string,
+  counterparty: { username: string; host: string },
+  deps: { pryv: { Connection: new (endpoint: string) => any } }
+): Promise<RequesterProfile | null> {
+  if (!hostBinds(endpoint, counterparty.host)) return null;
+  const conn = new deps.pryv.Connection(endpoint);
+  const info = await conn.accessInfo();
+  if (info?.user?.username?.toLowerCase() !== counterparty.username.toLowerCase()) return null;
+  if (!isProfileShare(info)) return null;
+  const events = await conn.apiOne('events.get', { streams: [...PROFILE_SHARE_STREAMS], limit: 20 }, 'events') as any[];
+  let displayName: string | null = null;
+  let pictureUrl: string | null = null;
+  for (const event of events ?? []) {
+    if (displayName == null && event.type === 'contact/display-name' && event.streamIds?.includes('profile-display-name')) {
+      displayName = personName(event.content);
+    }
+    if (pictureUrl == null && typeof event.type === 'string' && event.type.startsWith('picture/') && event.streamIds?.includes('profile-avatar')) {
+      pictureUrl = pictureOf(conn, event);
+    }
+  }
+  return displayName == null && pictureUrl == null ? null : { displayName, pictureUrl };
+}
+
+/** A `shared` access with exactly `read` on `PROFILE_SHARE_STREAMS`: never a wider access a group member could point at */
+function isProfileShare (access: { type?: string; permissions?: Array<{ streamId?: string; level?: string }> } | null | undefined): boolean {
+  // the core adds `:_system:account` at `none` and `read` on the access's own audit stream to every access
+  const perms = (access?.permissions ?? []).filter(p => !(String(p.streamId).startsWith(':_system:') && p.level === 'none') &&
+    !(String(p.streamId).startsWith(':_audit:access-') && p.level === 'read'));
+  return access?.type === 'shared' && perms.length === PROFILE_SHARE_STREAMS.length &&
+    PROFILE_SHARE_STREAMS.every(id => perms.some(p => p.streamId === id && p.level === 'read'));
+}
+
+function pictureOf (conn: any, event: any): string | null {
+  const attachment = event.attachments?.[0];
+  if (attachment) {
+    if (!RASTER.test(String(attachment.type ?? '')) || !(attachment.size <= MAX_PROFILE_PICTURE_BYTES)) return null;
+    return getAttachmentUrl(conn, event);
+  }
+  if (typeof event.content === 'string' && RASTER_DATA_URL.test(event.content)) {
+    const bytes = Math.floor((event.content.length - event.content.indexOf(',') - 1) * 3 / 4);
+    return bytes <= MAX_PROFILE_PICTURE_BYTES ? event.content : null;
+  }
+  return null;
+}
+
+/** @internal tests: forget the session's profile reads */
+export function _resetRequesterProfileReads (): void {
+  profileReads.clear();
+}
+
+/**
+ * Requester-side: the endpoint of the account's profile share, minted once (`PROFILE_SHARE_NAME`, `read` on
+ * `PROFILE_SHARE_STREAMS` only) and reused by every invite. Creates the two profile streams when missing. Needs a
+ * personal token, or an app token that holds `read` on both streams. Returns the share's `apiEndpoint`, token included.
+ */
+export async function ensureProfileShare (connection: ConnectionLike): Promise<string> {
+  const accesses = await connection.apiOne('accesses.get', {}, 'accesses') as Array<{ type?: string; name?: string; apiEndpoint?: string; permissions?: Array<{ streamId?: string; level?: string }> }>;
+  const existing = (accesses ?? []).find(a => a.name === PROFILE_SHARE_NAME && isProfileShare(a));
+  if (existing?.apiEndpoint) return existing.apiEndpoint;
+  await connection.apiOne('streams.create', { id: 'profile', name: 'Profile' }, 'stream').catch(() => { /* exists */ });
+  for (const id of PROFILE_SHARE_STREAMS) {
+    await connection.apiOne('streams.create', { id, name: id, parentId: 'profile' }, 'stream').catch(() => { /* exists */ });
+  }
+  const created = await connection.apiOne('accesses.create', {
+    type: 'shared',
+    name: PROFILE_SHARE_NAME,
+    permissions: PROFILE_SHARE_STREAMS.map(streamId => ({ streamId, level: 'read' }))
+  }, 'access') as { apiEndpoint?: string };
+  if (!created?.apiEndpoint) throw new Error('ensureProfileShare: no apiEndpoint returned');
+  return created.apiEndpoint;
 }
