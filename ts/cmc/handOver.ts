@@ -269,7 +269,18 @@ function gridOf (g: any): { row: number; column: number } | null {
   return g != null && typeof g === 'object' && ok(g.row) && ok(g.column) ? { row: g.row, column: g.column } : null;
 }
 
-const EXTRACTION_STRING_FIELDS = ['engine', 'engineVersion', 'kbVersion', 'backend'] as const;
+/**
+ * Whether `event` carries provenance `existing` (the same add, `sameAddCorrection`) lacks (data-model 4.64.0): who read
+ * and checked it (`hdsExtraction`), or its box on her chart (`hdsSourceAnchor`). Such an add, sent before D76, is
+ * superseded rather than reused (B-2026-12-01-24). Pure.
+ */
+export function provenanceAdded (existing: CorrectionLike, event: { clientData?: Record<string, any> }): boolean {
+  const had = existing?.clientData ?? {};
+  const has = event?.clientData ?? {};
+  return (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null);
+}
+
+const EXTRACTION_STRING_FIELDS =['engine', 'engineVersion', 'kbVersion', 'backend'] as const;
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const isPercent = (n: unknown): boolean => typeof n === 'number' && n >= 0 && n <= 100;
 
@@ -451,6 +462,15 @@ export async function handOverProposedValues (
   const sent: Array<{ candidateId: string; correctionId: string }> = [];
   for (const a of accepted) {
     const found = existing.find(c => sameAddCorrection(a.event, c));
+    if (found != null && found.id != null && provenanceAdded(found, a.event)) {
+      // 2.97.2 (B-2026-12-01-24): an add sent before D76 holds the value without its provenance: superseded
+      // (CORRECTIONS.md § Lifecycle), the new one names it in `replaces`, then the old one is trashed
+      const event = { ...a.event, content: { ...a.event.content, replaces: found.id }, clientData: { ...a.event.clientData, related: { ...(a.event.clientData.related ?? {}), [found.id]: true } } };
+      const created = await to.connection.apiOne('events.create', event as any, 'event') as { id: string };
+      try { await to.connection.apiOne('events.delete', { id: found.id } as any); } catch { /* superseded anyway */ }
+      sent.push({ candidateId: a.pv.candidateId, correctionId: created.id });
+      continue;
+    }
     const id = found?.id ?? (await to.connection.apiOne('events.create', a.event as any, 'event') as { id: string }).id;
     sent.push({ candidateId: a.pv.candidateId, correctionId: id });
   }

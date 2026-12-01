@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [2.97.2] - 2026-12-01
+
+### Fixed
+
+- **An add sent before D76 no longer hides the provenance** (B-2026-12-01-24, plan 128 D76, Mater Fecunda's re-walk):
+  `cmcHandOver.handOverProposedValues` reused an earlier add of the same value (`sameAddCorrection`) even when it had no
+  `hdsExtraction` or anchor, so she saved the value without its box. Such an add is now superseded (CORRECTIONS.md
+  § Lifecycle): the new add names it in `replaces` and `related`, then the old one is trashed. New pure
+  `cmcHandOver.provenanceAdded(existing, event)`. A value she already saved from the old add keeps no box: her app
+  adds the trace only.
+
 ## [2.97.1] - 2026-12-01
 
 ### Fixed
