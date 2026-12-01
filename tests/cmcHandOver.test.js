@@ -209,4 +209,17 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const people = await ho.requestedRelationshipsOf(pro, fakeCmc);
     assert.deepStrictEqual(people.map(p => [p.username, p.acceptEventId]), [['alice', 'ev-2']]);
   });
+
+  it('[HOV7] B-2026-12-01-8: an accepted group membership is not a person followed (stamped, or its own invite says so)', async () => {
+    const pro = account();
+    pro.streams.push({ id: ':_cmc:inbox', name: 'inbox' }, { id: ':_cmc:apps:mf', name: 'mf' });
+    const trigger = async (membership) => (await pro.apiOne('events.create', { streamIds: [':_cmc:apps:mf'], type: 'consent/request-cmc', content: { request: membership ? { membership: true } : {} } }, 'event')).id;
+    const accept = (username, inviteEventId, extra = {}) => pro.apiOne('events.create', { streamIds: [':_cmc:inbox'], type: 'consent/accept-cmc', time: 10, content: { from: { username, host: 'demo.datasafe.dev' }, inviteEventId, grantedAccess: { apiEndpoint: `https://tok@${username}.demo.datasafe.dev/` }, ...extra } }, 'event');
+    await accept('her', await trigger(false));
+    await accept('the-group', await trigger(true));
+    await accept('another-group', 'unknown-trigger', { membership: true });
+    await accept('old-core-group', await trigger(true), {});
+    const fakeCmc = { revocationFromEvent: (e) => e, revocationMatches: () => false };
+    assert.deepStrictEqual((await ho.requestedRelationshipsOf(pro, fakeCmc)).map(p => p.username), ['her']);
+  });
 });

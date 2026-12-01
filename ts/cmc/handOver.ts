@@ -113,14 +113,30 @@ export interface CheckedPerson {
 
 /**
  * The people who accepted an invite of this account and still hold the relationship: its `:_cmc:inbox` accepts, less
- * those a `consent/revoke-cmc` ended (as doctor-dashboard reads them). The latest accept per person.
+ * those a `consent/revoke-cmc` ended (as doctor-dashboard reads them), and less the acceptance of a **group membership**
+ * this account asked for (2.95.1, B-2026-12-01-8: a group is not a person followed): an accept stamped `membership: true`,
+ * or whose invite (this account's own trigger) carries `request.membership: true`. The latest accept per person.
  */
 export async function requestedRelationshipsOf (connection: pryv.Connection, cmc: { revocationFromEvent: (e: any) => any; revocationMatches: (r: any, rel: any) => boolean }): Promise<CheckedPerson[]> {
   const events = await connection.apiOne('events.get', { streams: [':_cmc:inbox'], types: ['consent/accept-cmc', 'consent/revoke-cmc'], limit: 1000 } as any, 'events') as any[];
   const revocations = events.filter(e => e.type === 'consent/revoke-cmc').map(e => cmc.revocationFromEvent(e));
   const byPerson = new Map<string, CheckedPerson & { time: number }>();
+  const membershipInvite = new Map<string, boolean>();
+  const isMembership = async (c: any): Promise<boolean> => {
+    if (c.membership === true) return true;
+    const id = c.inviteEventId;
+    if (typeof id !== 'string') return false;
+    if (!membershipInvite.has(id)) {
+      // the trigger is this account's own event; an access that cannot read it keeps the accept (as before)
+      let invite: any = null;
+      try { invite = await connection.apiOne('events.getOne', { id } as any, 'event'); } catch { invite = null; }
+      membershipInvite.set(id, invite?.content?.request?.membership === true || invite?.content?.membership === true);
+    }
+    return membershipInvite.get(id) === true;
+  };
   for (const e of events.filter(x => x.type === 'consent/accept-cmc')) {
     const c = e.content ?? {};
+    if (await isMembership(c)) continue;
     const from = c.from ?? c.acceptedBy;
     const apiEndpoint = c.grantedAccess?.apiEndpoint ?? c.dataGrantApiEndpoint;
     if (typeof from?.username !== 'string' || typeof from?.host !== 'string' || typeof apiEndpoint !== 'string') continue;
