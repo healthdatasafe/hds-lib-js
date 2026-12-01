@@ -20901,6 +20901,7 @@ const encounters_ts_1 = __webpack_require__(/*! ./encounters.js */ "./ts/HDSMode
 const genetics_ts_1 = __webpack_require__(/*! ./genetics.js */ "./ts/HDSModel/genetics.ts");
 const chartStamp_ts_1 = __webpack_require__(/*! ./chartStamp.js */ "./ts/HDSModel/chartStamp.ts");
 const medication_ts_1 = __webpack_require__(/*! ./medication.js */ "./ts/HDSModel/medication.ts");
+const immunization_ts_1 = __webpack_require__(/*! ./immunization.js */ "./ts/HDSModel/immunization.ts");
 const EuclidianDistanceEngine_ts_1 = __webpack_require__(/*! ../converters/EuclidianDistanceEngine.js */ "./ts/converters/EuclidianDistanceEngine.ts");
 const DATE_SEPARATORS = {
     'DD.MM.YYYY': (p, year) => pad(p.d) + '.' + pad(p.m) + '.' + (year ? p.y : ''),
@@ -21211,6 +21212,13 @@ function shortTextWithOrigin(event) {
     // item would otherwise fall to the generic object path.
     if (event.type === genetics_ts_1.GENETIC_VARIANT_CODED) {
         const text = (0, genetics_ts_1.geneticVariantText)(content);
+        if (text)
+            return { text, origin: null };
+    }
+    // A vaccination (data-model 4.65.0): eventType-driven, "MMR (lot AB123)"; the `imported` item would otherwise fall to
+    // the generic object path.
+    if (event.type === immunization_ts_1.IMMUNIZATION_CODED) {
+        const text = (0, immunization_ts_1.immunizationText)(content);
         if (text)
             return { text, origin: null };
     }
@@ -21995,6 +22003,52 @@ function geneticVariantText(content) {
     if (name === '')
         return result;
     return result ? `${name}: ${result}` : name;
+}
+
+
+/***/ },
+
+/***/ "./ts/HDSModel/immunization.ts"
+/*!*************************************!*\
+  !*** ./ts/HDSModel/immunization.ts ***!
+  \*************************************/
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.IMMUNIZATION_CODED = void 0;
+exports.immunizationText = immunizationText;
+const localizeText_ts_1 = __webpack_require__(/*! ../localizeText.js */ "./ts/localizeText.ts");
+/**
+ * Vaccinations (data-model 4.65.0, plan 133 Part C): one `immunization/coded-v1` event per administered dose, under the
+ * root `immunization`, written by an importer with the vaccine as the source coded it. See data-model
+ * documentation/IMMUNIZATION.md.
+ */
+exports.IMMUNIZATION_CODED = 'immunization/coded-v1';
+const LOT = { en: 'lot', fr: 'lot', es: 'lote', it: 'lotto', 'pt-BR': 'lote' };
+function vaccineLabel(vaccine) {
+    try {
+        const label = (0, localizeText_ts_1.localizeText)(vaccine?.label);
+        if (typeof label === 'string' && label.trim() !== '')
+            return label.trim();
+    }
+    catch { /* a label without `en` is invalid content: fall back to the first display */ }
+    const coding = Array.isArray(vaccine?.codes) ? vaccine.codes.find((c) => typeof c?.display === 'string' && c.display.trim() !== '') : null;
+    return coding ? coding.display.trim() : null;
+}
+/**
+ * Short text of an `immunization/coded-v1` content: the vaccine, then its lot when the record has one ("MMR (lot
+ * AB123)"). Never the bare code: a vaccine with neither a label nor a display gives null.
+ */
+function immunizationText(content) {
+    if (content == null || typeof content !== 'object')
+        return null;
+    const name = vaccineLabel(content.vaccine);
+    if (name == null)
+        return null;
+    const lot = typeof content.lotNumber === 'string' ? content.lotNumber.trim() : '';
+    return lot !== '' ? `${name} (${(0, localizeText_ts_1.localizeText)(LOT)} ${lot})` : name;
 }
 
 
@@ -35015,7 +35069,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
-exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
+exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -35091,6 +35145,9 @@ Object.defineProperty(exports, "documentUniqueIdKey", ({ enumerable: true, get: 
 const genetics_ts_1 = __webpack_require__(/*! ./HDSModel/genetics.js */ "./ts/HDSModel/genetics.ts");
 Object.defineProperty(exports, "GENETIC_VARIANT_CODED", ({ enumerable: true, get: function () { return genetics_ts_1.GENETIC_VARIANT_CODED; } }));
 Object.defineProperty(exports, "geneticVariantText", ({ enumerable: true, get: function () { return genetics_ts_1.geneticVariantText; } }));
+const immunization_ts_1 = __webpack_require__(/*! ./HDSModel/immunization.js */ "./ts/HDSModel/immunization.ts");
+Object.defineProperty(exports, "IMMUNIZATION_CODED", ({ enumerable: true, get: function () { return immunization_ts_1.IMMUNIZATION_CODED; } }));
+Object.defineProperty(exports, "immunizationText", ({ enumerable: true, get: function () { return immunization_ts_1.immunizationText; } }));
 const medication_ts_1 = __webpack_require__(/*! ./HDSModel/medication.js */ "./ts/HDSModel/medication.ts");
 Object.defineProperty(exports, "MEDICATION_INTAKE_TYPES", ({ enumerable: true, get: function () { return medication_ts_1.MEDICATION_INTAKE_TYPES; } }));
 Object.defineProperty(exports, "MEDICATION_PRESCRIPTION_TYPES", ({ enumerable: true, get: function () { return medication_ts_1.MEDICATION_PRESCRIPTION_TYPES; } }));
@@ -35224,6 +35281,8 @@ const HDSLib = {
     documentUniqueIdKey: encounters_ts_1.documentUniqueIdKey,
     GENETIC_VARIANT_CODED: genetics_ts_1.GENETIC_VARIANT_CODED,
     geneticVariantText: genetics_ts_1.geneticVariantText,
+    IMMUNIZATION_CODED: immunization_ts_1.IMMUNIZATION_CODED,
+    immunizationText: immunization_ts_1.immunizationText,
     MEDICATION_INTAKE_TYPES: medication_ts_1.MEDICATION_INTAKE_TYPES,
     MEDICATION_PRESCRIPTION_TYPES: medication_ts_1.MEDICATION_PRESCRIPTION_TYPES,
     medicationIntakeKind: medication_ts_1.medicationIntakeKind,
@@ -65407,6 +65466,61 @@ describe('[MODX] Model', () => {
 
 /***/ },
 
+/***/ "./tests/immunization.test.js"
+/*!************************************!*\
+  !*** ./tests/immunization.test.js ***!
+  \************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+
+
+
+
+// Vaccinations (data-model 4.65.0, plan 133 Part C): the item and the short text.
+
+const modelURL = 'https://model.datasafe.dev/pack.json';
+
+const MMR = {
+  label: { en: 'MMR' },
+  codes: [{ system: 'http://hl7.org/fhir/sid/cvx', code: '03', display: 'measles, mumps and rubella virus vaccine' }]
+};
+
+describe('[IMMZ] vaccinations', function () {
+  before(async () => {
+    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().load(modelURL);
+  });
+
+  it('[IMMZ-1] an immunization/coded-v1 event resolves to the imported item immunization-coded', () => {
+    const itemDef = (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().itemsDefs.forEvent({ type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.IMMUNIZATION_CODED, streamIds: ['immunization'] }, false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(itemDef, 'item found');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(itemDef.key, 'immunization-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(itemDef.data.type, 'imported');
+  });
+
+  it('[IMMZ-2] the vaccine, then its lot', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.immunizationText)({ vaccine: MMR }), 'MMR');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.immunizationText)({ vaccine: MMR, lotNumber: ' AB123 ', primarySource: true }), 'MMR (lot AB123)');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.immunizationText)({ vaccine: MMR, lotNumber: '' }), 'MMR');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)({ type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.IMMUNIZATION_CODED, streamIds: ['immunization'], content: { vaccine: MMR, lotNumber: 'AB123', notes: 'Left arm' } }), 'MMR (lot AB123)');
+  });
+
+  it('[IMMZ-3] a vaccine without a label falls back to the first display; never the bare code', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.immunizationText)({ vaccine: { label: { fr: 'ROR' }, codes: MMR.codes } }), 'ROR');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.immunizationText)({ vaccine: { label: {}, codes: [{ system: 'http://hl7.org/fhir/sid/cvx', code: '03' }, { system: 'http://snomed.info/sct', code: '871831003', display: 'MMR vaccine' }] } }), 'MMR vaccine');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.immunizationText)({ vaccine: { codes: [{ system: 'http://hl7.org/fhir/sid/cvx', code: '03' }] } }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.immunizationText)(null), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.immunizationText)('MMR'), null);
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/initHDSModel.test.js"
 /*!************************************!*\
   !*** ./tests/initHDSModel.test.js ***!
@@ -70593,46 +70707,48 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
 /* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
 /* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
-/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
-/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
-/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
-/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
-/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
-/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
-/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
-/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
-/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
-/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
-/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
+/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
+/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
+/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
+/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
+/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
+/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
+/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
+/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
+/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
+/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
+/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
