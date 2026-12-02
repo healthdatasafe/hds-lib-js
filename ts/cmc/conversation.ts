@@ -1763,11 +1763,18 @@ function printedRowDay (p: { dayOfMonth: number; month: number }, from: string):
  * is passed over. With no such row, from `firstDay`, on the attachment of the first asked row only; else nothing. The 100
  * days apply to whichever day gives the year, and the row must start after the last box of the row that gives it (its
  * asked box and its proposed values). After a drop, no other year and no row further up.
+ *
+ * 2.108.1: the first asked row, the one `firstDay` pre-fills and whose attachment `firstDay` gives the year on, is the
+ * first asked row of page 1, the rows in order (page, then row) whatever their attachment (on one row of two attachments,
+ * the attachment id decides). When page 1 of no attachment has an asked row, `firstDay` gives nothing.
  */
 export function suggestedRowDays (conv: DocumentConversation, opts: { today: string; firstDay?: string | null; answered?: boolean }): Record<string, string> {
   const out: Record<string, string> = {};
   const rows = gridRows(conv);
-  const first = rows.find(r => r.question != null);
+  // 2.108.1: the first asked row of the first page, the rows taken in order (page, then row) whatever their attachment
+  // (before, the first asked row of the attachment whose id sorts first, on whichever page); none when page 1 has none
+  const first = rows.filter(r => r.question != null).sort((a, b) => (a.page ?? 1) - (b.page ?? 1) || a.row - b.row)
+    .find(r => (r.page ?? 1) === 1);
   const firstDay = opts.firstDay != null && ISO_DAY.test(opts.firstDay) ? opts.firstDay : null;
   // `answered` (2.102.0): also an answered row none of whose values is written, when the rule now gives another day (the row
   // above changed); a row with a written value keeps its day

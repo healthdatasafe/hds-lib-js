@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [2.108.1] - 2026-12-02
+
+### Fixed (data-model 4.73.0, CONVERSATION.md § A dated grid, "A row's pre-filled day", "The printed day and month"; plan 128 C-8)
+
+- `cmcConversation.suggestedRowDays`: the first asked row, the one `firstDay` pre-fills and on whose attachment only
+  `firstDay` gives a printed day's year, is the first asked row of page 1, the rows in order (page, then row) whatever
+  their attachment; on one row of two attachments, the attachment id decides. When page 1 of no attachment has an asked
+  row, `firstDay` gives nothing. Before (2.108.0), it was the first asked row of the attachment whose id sorts first, on
+  whichever page: an attachment whose rows were all on page 2 took `firstDay` for its page-2 row 1 (a first row of
+  another page, never pre-filled), and the attachment holding page 1 got nothing from it. Test `[CNVW15]`; a `[CNVW12]`
+  case that relied on the id order updated.
+
 ## [2.108.0] - 2026-12-02
 
 ### Changed (data-model 4.73.0, CONVERSATION.md § A dated grid, "The printed day and month", R3, § Question codes; plan 128 C-8)

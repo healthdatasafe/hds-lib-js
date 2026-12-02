@@ -299,7 +299,10 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     const p1 = (n, att = 'att1') => [Q('q6', 6, null, 1, att), ...R(6, n, 1, att), confirm('a6', 'q6', '2026-07-01')];
     assert.deepStrictEqual(s([...p1(20), ...P('p2q1', 1, [27, 7], 10, 2)], T, FIRST), { p2q1: '2026-07-27' }, 'never 2025-07-27');
     assert.deepStrictEqual(s([...p1(28), ...P('p2q1', 1, [27, 7], 10, 2)], T, FIRST), {}, 'page 1 row 6 runs to 2026-07-28');
-    assert.deepStrictEqual(s([...p1(20, 'att2'), ...P('p2q1', 1, [27, 7], 10, 2)], T, FIRST), { p2q1: '2025-07-27' }, 'another attachment: firstDay');
+    // 2.108.1: page 1 of att1 has no asked row, the first asked row of page 1 is att2's: nothing on att1 (2.108.0 gave
+    // 2025-07-27 from firstDay, the first asked row then taken from the attachment whose id sorts first)
+    assert.deepStrictEqual(s([...p1(20, 'att2'), ...P('p2q1', 1, [27, 7], 10, 2)], T, FIRST), {}, 'another attachment: neither its day nor firstDay');
+    assert.deepStrictEqual(s([...p1(20, 'att2'), Q('q1', 1), ...R(1, 10), ...P('p2q1', 1, [27, 7], 10, 2)], T, FIRST), { q1: '2025-06-24', p2q1: '2025-07-27' }, 'another attachment: firstDay on att1\'s first row');
     // firstDay only on the first asked row's attachment
     assert.deepStrictEqual(s([...P('a1q1', 1, [24, 6]), ...P('b1q1', 1, [5, 7], 26, 1, 'att2')], T, FIRST), { a1q1: '2025-06-24' });
     // (10) no firstDay: nothing until a row has her day
@@ -312,6 +315,35 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     // an answered row re-suggested: her day, not the offered one, gives the year
     const moved = [Q('q1', 1, [24, 6]), ...R(1, 26), confirm('a1', 'q1', '2025-06-20'), ...P('q2', 2, [17, 7])];
     assert.deepStrictEqual(s(moved, T, { ...FIRST, answered: true }), { q1: '2025-06-24', q2: '2025-07-17' }, 'from 2025-06-24 row 1 would run to 2025-07-19');
+  });
+
+  it('[CNVW15] 2.108.1: firstDay goes to the first asked row of page 1, the rows in order (page, then row) whatever their attachment', () => {
+    const at = (column, row, page, att) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: att, page, bbox: [column * 2.5, 10 + row * 12, 2.5, 12] } });
+    const Q = (id, row, page, att, printed = null) => item(id, 'question', { kind: 'question', about: DOC, code: 'which-row-date', context: { ...at(1, row, page, att), ...(printed == null ? {} : { printedDate: { dayOfMonth: printed[0], month: printed[1] } }) } });
+    const R = (row, n, page, att) => Array.from({ length: n }, (_, i) => item(`u-${att}-${page}-${row}-${i + 1}`, 'proposed-value',
+      { kind: 'proposed-value', about: DOC, candidateId: `u-${att}-${page}-${row}-${i + 1}`, printed: { label: String(i + 1), value: 'P' }, ...at(i + 1, row, page, att), proposal: proposal(null), status: 'check', extraction: X }));
+    const A = (id, row, page, att, printed = null) => [Q(id, row, page, att, printed), ...R(row, 26, page, att)];
+    const s = (items, opts = { firstDay: '2025-06-24' }) => {
+      const conv = cv.conversationOf(items, DOC);
+      const out = cv.suggestedRowDays(conv, { today: '2026-12-02', ...opts });
+      for (const [id, day] of Object.entries(out)) assert.strictEqual(cv.rowDayRefusal(conv, id, day, '2026-12-02'), null, `${id} ${day}`);
+      return out;
+    };
+    // two attachments: the one whose id sorts first has its asked row on page 2 only; page 1 is the other's
+    assert.deepStrictEqual(s([...A('a2', 1, 2, 'att0'), ...A('b1', 1, 1, 'att1')]), { b1: '2025-06-24' }, 'never the page-2 row of att0');
+    // both on page 1: the lower row, whatever the attachment id; on one row, the attachment id
+    assert.deepStrictEqual(s([...A('a3', 3, 1, 'att0'), ...A('b1', 1, 1, 'att1')]), { b1: '2025-06-24' });
+    assert.deepStrictEqual(s([...A('b1', 1, 1, 'att1'), ...A('a1', 1, 1, 'att0')]), { a1: '2025-06-24' });
+    // an anchor without its page reads as page 1
+    assert.deepStrictEqual(s([...A('n3', 3, undefined, 'att1'), ...A('n1', 1, undefined, 'att1')]), { n1: '2025-06-24' });
+    // the printed day's year from firstDay on the first asked row's attachment only
+    assert.deepStrictEqual(s([...A('a2', 1, 2, 'att0', [22, 7]), ...A('b1', 1, 1, 'att1', [24, 6])]), { b1: '2025-06-24' }, 'att0 is another attachment');
+    // page 1 without an asked row (a row with nothing to date): firstDay gives nothing, deduced or as a year
+    const page1 = [item('n1', 'proposed-value', { ...notRead(4, 1), ...at(4, 1, 1, 'att1') })];
+    assert.deepStrictEqual(s([...page1, ...A('p2', 1, 2, 'att1')]), {}, 'the first row of page 2 is never pre-filled');
+    assert.deepStrictEqual(s([...page1, ...A('p2', 1, 2, 'att1', [22, 7])]), {});
+    // her day on page 1 still gives page 2 its year (2.108.0)
+    assert.deepStrictEqual(s([Q('q1', 1, 1, 'att1'), ...R(1, 20, 1, 'att1'), confirm('a1', 'q1', '2025-06-24'), ...A('p2', 1, 2, 'att1', [22, 7])]), { p2: '2025-07-22' });
   });
 
   it('[CNVW13] 2.108.0 (4.73.0): rowDayRefusal: a dated row with no proposed value blocks an overlap by its asked box', () => {
