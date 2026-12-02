@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [2.101.0] - 2026-12-02
+
+### Added: a dated grid read in one pass (data-model 4.66.0, plan 128 D84, C-5)
+
+- `cmcConversation.isUndatedGridValue(content)`: a box read whose row's day is not given yet (`grid`, a `proposal`
+  without `time`). Every confirm path already refused it (`no-date`); nothing changes there.
+- `cmcConversation.gridRows(conv)` (pure): each row of a dated grid with its question, its state (`asked`,
+  `checking`, `dated`, `day-not-kept`, `set-aside`, `unasked`), its asked and last columns, her day and the day not
+  kept. A contact before 4.66.0 that wrote a row's boxes `not-read` after her answer reads as `day-not-kept`.
+- `cmcConversation.suggestedRowDays(conv, { today, firstDay? })` (pure): the day to pre-fill in each open row
+  question (§ A row's pre-filled day): the day after the last box of the row above, or `firstDay` (the day of column 1)
+  for the first asked row of the first page; never across pages, over a gap row, after a row ending on a box not read,
+  past today, or the day that was not kept. A pre-filled day is never an answer.
+- `cmcConversation.rowDayRefusal(conv, questionId, day, today)` (pure): `invalid-day`, `after-today`,
+  `overlaps-row-above`, `overlaps-row-below`, `unknown-question`, or null.
+- `cmcConversation.rewriteQuestion(connection, streams, about, questionId)` (contact side): hands a row's day back by
+  rewriting its `which-row-date` in place, unchanged, which voids her `confirm` (R3); false when no `confirm` counts.
+
+### Changed
+
+- `writeProposedValues`: a value of a dated grid may be undated (no `proposal.time`, no `hdsTimePrecision`); a dated
+  one needs her `confirm` that counts on its row's question, and her day by its column (as `which-page-date` values).
+- `itemsToDeleteAtDone`: an undated value goes at `done` with its row's question.
+- `cmcHandOver.enteredRefusal` (D77): a value typed for a `not-read` box is refused `row-not-dated` unless its row has
+  her day, kept by the contact (`checking` or `dated`), and `day-differs` unless its `time` is that day by the box's
+  column (the caller's day was trusted before). Tests `[CNVW1-6]`, `[HOV12-13]`.
+
 ## [2.100.0] - 2026-12-01
 
 ### Added

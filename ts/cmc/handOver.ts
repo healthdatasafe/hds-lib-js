@@ -26,7 +26,7 @@ import { ENTRY_CORRECTION, PROFESSIONAL_ROLES, buildCorrection, currentCorrectio
 import type { CorrectionLike, ProfessionalRole } from '../HDSModel/corrections.ts';
 import { isCorrectionStreamId } from './correctionIds.ts';
 import {
-  answerProposedValues, answeredDateOf, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, holdsProposedValue,
+  answerProposedValues, answeredDateOf, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows, holdsProposedValue,
   listConversationItems, onComparedDay, proposalRefusal
 } from './conversation.ts';
 import { CURATION_KEY } from './curation.ts';
@@ -283,7 +283,7 @@ export interface EnteredValue {
 }
 
 export type EnteredRefusal = 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'not-a-not-read-box' | 'answered' |
-  'engine-not-vouched' | 'invalid-time' | 'day-differs' | ProposalRefusal;
+  'engine-not-vouched' | 'invalid-time' | 'day-differs' | 'row-not-dated' | ProposalRefusal;
 
 const DAY_S = 86400;
 
@@ -297,7 +297,9 @@ function sameBox (a: any, b: any): boolean {
  * Why a typed value cannot be sent for a box (D77), null when it can (pure): the candidate is a `not-read` box of a dated
  * grid (with `grid` and `anchor`), open or skipped, not changed since `shownAt`, the conversation not `not-mine`; the
  * engine that placed the box is vouched for (the box is its claim); the value passes `checkValueProposal`; `time` is
- * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day.
+ * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day. Since 2.101.0
+ * (data-model 4.66.0) the box's row must have her day, kept by the contact (`gridRows`: `checking` or `dated`), else
+ * `row-not-dated`, and `time` is that day by the box's column, else `day-differs`.
  */
 export function enteredRefusal (conv: DocumentConversation, entry: EnteredValue, params: { shownAt: number; engines: readonly string[]; now?: number }): EnteredRefusal | null {
   const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
@@ -315,6 +317,10 @@ export function enteredRefusal (conv: DocumentConversation, entry: EnteredValue,
   if (!Number.isInteger(t) || ((t % DAY_S) + DAY_S) % DAY_S !== DAY_S / 2 || t > now + DAY_S) return 'invalid-time';
   const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== 'not-read' && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
   if (read != null && read.item.content.proposal.time !== t) return 'day-differs';
+  // 4.66.0: the box's row must have her day, kept by the contact; the day is that day by the box's column
+  const row = gridRows(conv).find(r => r.values.includes(pv));
+  if (row == null || row.question == null || (row.state !== 'checking' && row.state !== 'dated') || row.day == null || row.askedColumn == null) return 'row-not-dated';
+  if (t !== Date.parse(row.day + 'T12:00:00Z') / 1000 + (c.grid.column - row.askedColumn) * DAY_S) return 'day-differs';
   return null;
 }
 

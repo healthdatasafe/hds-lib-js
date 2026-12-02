@@ -825,7 +825,8 @@ function basisFits (answer: Record<string, any>, target: ConversationItem): bool
 export function itemsToDeleteAtDone (conv: DocumentConversation): string[] {
   const out = new Set<string>();
   const shown = new Set(conv.proposedValues.map(p => p.item.id));
-  for (const pv of conv.proposedValues) if (pv.state !== 'open') out.add(pv.item.id);
+  // 4.66.0: an undated value can never be confirmed once its row's question goes; it goes with it
+  for (const pv of conv.proposedValues) if (pv.state !== 'open' || isUndatedGridValue(pv.item.content)) out.add(pv.item.id);
   for (const i of conv.received) if (i.kind === 'proposed-value' && !shown.has(i.id)) out.add(i.id);
   // B-2026-12-01-29: a row's answered first day stays while a box of the row is still open (a not-read box she, or a
   // professional checking for her, may still fill): without it the row's days cannot be saved
@@ -1556,6 +1557,164 @@ function gridRowKeyOf (anchor: any, grid: any): string | null {
 /** The page a `which-page-date` question or a proposed value's anchor names: `attachmentId|page`. */
 function pageKeyOf (anchor: any): string {
   return [anchor?.attachmentId, anchor?.page].join('|');
+}
+
+// ---- 4.66.0: a dated grid read in one pass (CONVERSATION.md § A dated grid) ---- //
+
+/** Whether a proposed value is an undated value of a dated grid (4.66.0): a box read, its row's day not given yet. */
+export function isUndatedGridValue (content: Record<string, any> | null | undefined): boolean {
+  return content?.grid != null && content.reason !== REASON_NOT_READ && content.proposal != null && content.proposal.time == null;
+}
+
+/** Her `confirm` answers to a `which-row-date` that count (not void, R3: given after the question's last change), their `time`s. */
+function confirmedRowDays (conv: DocumentConversation, q: QuestionView): number[] {
+  return conv.answers.filter(a => a.content.inReplyTo === q.item.id && a.content.action === 'confirm' && !(q.item.modified > a.created) &&
+    typeof a.content.time === 'number' && a.content.timePrecision === 'day').map(a => a.content.time as number);
+}
+
+const isoDay = (t: number): string => new Date(t * 1000).toISOString().slice(0, 10);
+const dayOffset = (day: string, n: number): string => new Date(Date.parse(day + 'T12:00:00Z') + n * DAY * 1000).toISOString().slice(0, 10);
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * A row's state (4.66.0): `asked` (its question waits, its values undated), `checking` (her day given, the contact has not
+ * dated the row yet), `dated` (its values carry their days), `day-not-kept` (the contact handed her day back: the question
+ * was rewritten after her `confirm`, or, from a contact before 4.66.0, the row's boxes became `not-read` after it),
+ * `set-aside` (she skipped it), `unasked` (no question: nothing to date, or the question is gone after `done`).
+ */
+export type GridRowState = 'asked' | 'checking' | 'dated' | 'day-not-kept' | 'set-aside' | 'unasked';
+
+export interface GridRow {
+  /** `attachmentId|page|row` */
+  key: string;
+  attachmentId: string | null;
+  page: number | null;
+  row: number;
+  question: QuestionView | null;
+  state: GridRowState;
+  /** The column of the box her day is asked for. */
+  askedColumn: number | null;
+  /** The highest column among the row's proposed values (not replaced), any state; and whether a part of that box was read. */
+  lastColumn: number | null;
+  lastRead: boolean;
+  /** Her day for the asked box (`YYYY-MM-DD`), from her latest `confirm` that counts. */
+  day: string | null;
+  /** With `day-not-kept`: the day she gave that the contact did not keep. */
+  notKeptDay: string | null;
+  values: ProposedValueView[];
+}
+
+/** The rows of a dated grid (4.66.0), ordered by attachment, page and row; pure, from the conversation only. */
+export function gridRows (conv: DocumentConversation): GridRow[] {
+  const rows = new Map<string, GridRow>();
+  const rowOf = (anchor: any, grid: any): GridRow | null => {
+    const key = gridRowKeyOf(anchor, grid);
+    if (key == null) return null;
+    let r = rows.get(key);
+    if (r == null) {
+      r = { key, attachmentId: anchor?.attachmentId ?? null, page: anchor?.page ?? null, row: grid.row, question: null, state: 'unasked', askedColumn: null, lastColumn: null, lastRead: false, day: null, notKeptDay: null, values: [] };
+      rows.set(key, r);
+    }
+    return r;
+  };
+  for (const q of conv.questions) {
+    if (q.code !== QUESTION_CODES.WHICH_ROW_DATE) continue;
+    const r = rowOf(q.item.content.context?.anchor, q.item.content.context?.grid);
+    if (r == null) continue;
+    r.question = q;
+    r.askedColumn = Number.isInteger(q.item.content.context?.grid?.column) ? q.item.content.context.grid.column : null;
+  }
+  for (const pv of conv.proposedValues) {
+    if (pv.state === 'replaced') continue;
+    const r = rowOf(pv.item.content.anchor, pv.item.content.grid);
+    if (r != null) r.values.push(pv);
+  }
+  for (const r of rows.values()) {
+    const columns = r.values.map(v => v.item.content.grid.column).filter((n: unknown): n is number => Number.isInteger(n));
+    r.lastColumn = columns.length === 0 ? null : Math.max(...columns);
+    r.lastRead = r.values.some(v => v.item.content.grid.column === r.lastColumn && v.item.content.reason !== REASON_NOT_READ);
+    const dated = r.values.some(v => typeof v.item.content.proposal?.time === 'number');
+    const q = r.question;
+    if (q == null) { r.state = dated ? 'dated' : 'unasked'; continue; }
+    const days = confirmedRowDays(conv, q);
+    if (q.state === 'answered' && days.length > 0) {
+      r.day = isoDay(q.answer?.content.time ?? days[days.length - 1]);
+      if (dated) r.state = 'dated';
+      else if (r.values.some(v => isUndatedGridValue(v.item.content))) r.state = 'checking';
+      // a contact before 4.66.0: the row's boxes written `not-read` after her answer
+      else if (r.values.some(v => v.item.content.reason === REASON_NOT_READ && v.item.created > (q.answer?.created ?? Infinity))) { r.state = 'day-not-kept'; r.notKeptDay = r.day; r.day = null; } else r.state = 'checking';
+      continue;
+    }
+    if (q.state === 'skipped') { r.state = 'set-aside'; continue; }
+    const voided = conv.answers.filter(a => a.content.inReplyTo === q.item.id && a.content.action === 'confirm' && q.item.modified > a.created && typeof a.content.time === 'number').at(-1);
+    if (voided != null) { r.state = 'day-not-kept'; r.notKeptDay = isoDay(voided.content.time); } else r.state = dated ? 'dated' : 'asked';
+  }
+  return [...rows.values()].sort((a, b) => String(a.attachmentId).localeCompare(String(b.attachmentId)) || (a.page ?? 0) - (b.page ?? 0) || a.row - b.row);
+}
+
+/** The day of a row's box at `column`, from its asked box's day. */
+function boxDay (r: GridRow, day: string, column: number): string {
+  return dayOffset(day, column - (r.askedColumn ?? 1));
+}
+
+/**
+ * The day to pre-fill in each open `which-row-date` (4.66.0, § A row's pre-filled day), by question id: the day after the
+ * last box of the row above, at the asked box; `firstDay` (`YYYY-MM-DD`, the day of column 1 that her app was given for
+ * the chart) for the first asked row of the first page. Only when the row above, on the same attachment and page, has her
+ * `confirm` that counts and was kept (`checking` or `dated`), its last box has a part that was read, and the row would not
+ * end after `today`; never the day that was not kept. A pre-filled day is never an answer: she saves it.
+ */
+export function suggestedRowDays (conv: DocumentConversation, opts: { today: string; firstDay?: string | null }): Record<string, string> {
+  const out: Record<string, string> = {};
+  const rows = gridRows(conv);
+  const asked = rows.filter(r => r.question != null);
+  const first = asked[0];
+  for (const r of asked) {
+    if (r.state !== 'asked' && r.state !== 'day-not-kept') continue;
+    if (r.askedColumn == null || r.lastColumn == null) continue;
+    let day: string | null = null;
+    if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay)) day = dayOffset(opts.firstDay, r.askedColumn - 1);
+    else {
+      const above = rows.find(x => x.attachmentId === r.attachmentId && x.page === r.page && x.row === r.row - 1);
+      if (above == null || (above.state !== 'checking' && above.state !== 'dated') || above.day == null || above.lastColumn == null || !above.lastRead) continue;
+      day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
+    }
+    if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn) > opts.today) continue;
+    out[(r.question as QuestionView).item.id] = day;
+  }
+  return out;
+}
+
+export type RowDayRefusal = 'unknown-question' | 'invalid-day' | 'after-today' | 'overlaps-row-above' | 'overlaps-row-below';
+
+/**
+ * Why a day for a `which-row-date` would not be kept (4.66.0), null when it can be sent: a day that is not `YYYY-MM-DD`, a
+ * box of the row after `today`, or a row that does not start after the nearest dated row above it ends, or end before the
+ * nearest dated row below it starts (same attachment and page). Her app says so before sending; the contact checks again
+ * (and the dates written on the row, which only it sees).
+ */
+export function rowDayRefusal (conv: DocumentConversation, questionId: string, day: string, today: string): RowDayRefusal | null {
+  const rows = gridRows(conv);
+  const r = rows.find(x => x.question?.item.id === questionId);
+  if (r == null || r.askedColumn == null) return 'unknown-question';
+  if (typeof day !== 'string' || !ISO_DAY.test(day) || Number.isNaN(Date.parse(day + 'T12:00:00Z'))) return 'invalid-day';
+  const columns = r.values.map(v => v.item.content.grid.column as number);
+  const from = boxDay(r, day, Math.min(r.askedColumn, ...columns));
+  const to = boxDay(r, day, Math.max(r.askedColumn, ...columns));
+  if (to > today) return 'after-today';
+  const span = (x: GridRow): [string, string] | null => {
+    if (x.day == null || x.askedColumn == null || x.values.length === 0) return null;
+    const cs = x.values.map(v => v.item.content.grid.column as number);
+    return [boxDay(x, x.day, Math.min(...cs)), boxDay(x, x.day, Math.max(...cs))];
+  };
+  const same = rows.filter(x => x !== r && x.attachmentId === r.attachmentId && x.page === r.page && (x.state === 'checking' || x.state === 'dated'));
+  const above = same.filter(x => x.row < r.row).at(-1);
+  const below = same.find(x => x.row > r.row);
+  const a = above == null ? null : span(above);
+  if (a != null && from <= a[1]) return 'overlaps-row-above';
+  const b = below == null ? null : span(below);
+  if (b != null && to >= b[0]) return 'overlaps-row-below';
+  return null;
 }
 
 /** The `which-date` answer that dates a proposed value without `proposal.time`; never one on a dated grid, a table read per column or a document dated per page. */
@@ -2452,6 +2611,24 @@ export async function writeQuestion (personConnection: pryv.Connection, streams:
   return event.id;
 }
 
+/**
+ * 4.66.0, § A dated grid, a day handed back: the contact rewrites a `which-row-date` in place, its content unchanged, so
+ * her `confirm` on it is void (R3: the question was modified after the answer) and the question waits again. Only a
+ * `which-row-date` of the document on the `received` child, and only while a `confirm` of hers on it counts. Returns
+ * false (nothing written) when there is no such answer to hand back.
+ */
+export async function rewriteQuestion (personConnection: pryv.Connection, streams: ConversationStreams, about: string, questionId: string): Promise<boolean> {
+  const items = await listConversationItems(personConnection, streams, { about });
+  const conv = conversationOf(items, about);
+  if (conv.identity === 'not-mine') notMine('rewriteQuestion');
+  const q = conv.questions.find(x => x.item.id === questionId);
+  if (q == null || q.item.direction !== 'received') throw new HDSLibError('rewriteQuestion: not a question of the document on the received child', { reason: 'invalid-item', questionId });
+  if (q.code !== QUESTION_CODES.WHICH_ROW_DATE) throw new HDSLibError('rewriteQuestion: only a which-row-date is handed back', { reason: 'invalid-item', questionId });
+  if (confirmedRowDays(conv, q).length === 0) return false;
+  await personConnection.apiOne('events.update', { id: q.item.id, update: { content: q.item.content } } as any, 'event');
+  return true;
+}
+
 export interface ProposedValuesWritten {
   created: Array<{ candidateId: string; eventId: string }>;
   /** Unanswered candidates written again in place (R5). */
@@ -2487,7 +2664,21 @@ export async function writeProposedValues (personConnection: pryv.Connection, st
     if (own.length === 0 && c.reason !== REASON_NOT_READ && (c.grid != null || isDatedGrid(conv))) {
       const p = c.proposal;
       if (c.grid == null) own.push('grid is required on a dated grid');
-      if (p != null && (typeof p.time !== 'number' || ((p.time % DAY) + DAY) % DAY !== 12 * HOUR || p.clientData?.hdsTimePrecision !== 'day')) own.push('a value of a dated grid has its day: proposal.time at 12:00 UTC, hdsTimePrecision day');
+      // 4.66.0: undated (no time, no precision) before her confirm of its row; dated only after it, with her day by column
+      else if (p != null && p.time == null) {
+        if (p.clientData?.hdsTimePrecision != null) own.push('an undated value of a dated grid has no hdsTimePrecision');
+      } else if (p != null && (typeof p.time !== 'number' || ((p.time % DAY) + DAY) % DAY !== 12 * HOUR || p.clientData?.hdsTimePrecision !== 'day')) {
+        own.push('a value of a dated grid has its day: proposal.time at 12:00 UTC, hdsTimePrecision day');
+      } else if (p != null) {
+        const asked = conv.questions.find(q => q.code === QUESTION_CODES.WHICH_ROW_DATE && gridRowKeyOf(q.item.content.context?.anchor, q.item.content.context?.grid) === gridRowKeyOf(c.anchor, c.grid));
+        if (asked != null) {
+          // her days that count (a later answer changes nothing once a value of the row is written, so any of them)
+          const column = asked.item.content.context?.grid?.column;
+          const days = confirmedRowDays(conv, asked).map(t => t + (c.grid.column - column) * DAY);
+          if (days.length === 0) own.push('its row is asked (which-row-date) and not confirmed');
+          else if (!days.includes(p.time)) own.push('a value of an asked row takes her day by its column');
+        }
+      }
     }
     if (own.length === 0 && (c.column != null || isTableByColumn(conv))) {
       const p = c.proposal;

@@ -305,8 +305,11 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
 
     it('[HOV12] refused: a read box, an unvouched engine, a bad day, another day than the box\'s read part, an invalid value', () => {
       const pvOf = (content, state = 'open') => ({ candidateId: content.candidateId, state, item: { id: 'i-' + content.candidateId, modified: 10, content } });
-      const read = pvOf({ ...ferritin('c1'), ...box(6) });
-      const conv = { identity: 'open', proposedValues: [pvOf(notRead(5)), read, pvOf({ ...notRead(6), candidateId: 'n-6' }), pvOf(notRead(7), 'confirmed')], questions: [], received: [] };
+      // 4.66.0: row 2 asked at its box 1, her day 4 days before D, so box 5 is D and box 6 is D + 1 day
+      const read = pvOf({ ...ferritin('c1'), ...box(6), proposal: { ...ferritin('c1').proposal, time: D + 86400 } });
+      const answer = { id: 'a2', created: 20, content: { kind: 'answer', action: 'confirm', inReplyTo: 'q2', time: D - 4 * 86400, timePrecision: 'day' } };
+      const q2 = { item: { id: 'q2', modified: 10, content: { code: 'which-row-date', context: box(1) } }, code: 'which-row-date', state: 'answered', answer };
+      const conv = { identity: 'open', proposedValues: [pvOf(notRead(5)), read, pvOf({ ...notRead(6), candidateId: 'n-6' }), pvOf(notRead(7), 'confirmed')], questions: [q2], answers: [answer], received: [] };
       const p = { shownAt: 100, engines: ENGINES, now: D + 86400 * 30 };
       assert.strictEqual(ho.enteredRefusal(conv, entry(), p), null);
       assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'c1' }), p), 'not-a-not-read-box');
@@ -315,14 +318,23 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       assert.strictEqual(ho.enteredRefusal(conv, entry(), { ...p, engines: ['another'] }), 'engine-not-vouched');
       assert.strictEqual(ho.enteredRefusal(conv, entry(), { ...p, shownAt: 5 }), 'changed-since-shown');
       for (const time of [D + 3600, D + 0.5, D + 86400 * 60, 'x']) assert.strictEqual(ho.enteredRefusal(conv, entry({ time }), p), 'invalid-time', String(time));
-      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'n-6', time: D + 86400 }), p), 'day-differs', 'the read part of box 6 is on D');
-      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'n-6' }), p), null);
+      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'n-6' }), p), 'day-differs', 'the read part of box 6 is on D + 1');
+      assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'n-6', time: D + 86400 }), p), null);
+      // 2.101.0: box 5 by its column is D; the row's day not given, skipped or handed back: refused
+      assert.strictEqual(ho.enteredRefusal(conv, entry({ time: D - 86400 }), p), 'day-differs');
+      assert.strictEqual(ho.enteredRefusal({ ...conv, questions: [] }, entry(), p), 'row-not-dated');
+      assert.strictEqual(ho.enteredRefusal({ ...conv, questions: [{ ...q2, state: 'skipped', answer: null }], answers: [] }, entry(), p), 'row-not-dated');
+      const handedBack = { ...q2, item: { ...q2.item, modified: 30 }, state: 'open', answer: null };
+      assert.strictEqual(ho.enteredRefusal({ ...conv, questions: [handedBack] }, entry(), p), 'row-not-dated');
       assert.notStrictEqual(ho.enteredRefusal(conv, entry({ value: { ...bleeding, type: 'mass/kg' } }), p), null);
       assert.strictEqual(ho.enteredRefusal({ ...conv, identity: 'not-mine' }, entry(), p), 'not-mine');
     });
 
     it('[HOV13] sent as a plain add pointing at the box (no hdsExtraction); once; applied as a plain add; shown as sent', async () => {
-      const { pro, rel, her, contact, conv } = await setup([notRead(5)]);
+      const { pro, rel, streams, her, contact, conv } = await setup([notRead(5)]);
+      // the row's day, given (4.66.0: a typed value needs it)
+      const qid = await cv.writeQuestion(pro, streams, { kind: 'question', about: DOC, code: 'which-row-date', context: box(1) });
+      await cv.answerQuestion(pro, rel, { questionId: qid, action: 'confirm', time: D - 4 * 86400, timePrecision: 'day', shownAt: pro.clock });
       await ho.setReaderCheckConsent(her, CORR, true);
       const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
       const run = () => ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [], entries: [entry()], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
