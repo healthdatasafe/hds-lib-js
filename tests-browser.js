@@ -29988,15 +29988,51 @@ function gridRows(conv) {
 function boxDay(r, day, column) {
     return dayOffset(day, column - (r.askedColumn ?? 1));
 }
+/** A `which-row-date`'s `context.printedDate` (4.69.0), null when absent or not a day and month. */
+function printedDateOf(q) {
+    const p = q.item.content.context?.printedDate;
+    if (p == null || !Number.isInteger(p.dayOfMonth) || !Number.isInteger(p.month) || p.dayOfMonth < 1 || p.dayOfMonth > 31 || p.month < 1 || p.month > 12)
+        return null;
+    return { dayOfMonth: p.dayOfMonth, month: p.month };
+}
+/**
+ * The day of a printed day and month (4.69.0, § A dated grid, "The printed day and month"): the first such date on or after
+ * `from` (her day for the row above's asked box) when given, else the latest such date not after `today`; null when that
+ * day does not exist in the year found (a 29.02 in a year that is not a leap year, a misread 31.02). Never another year.
+ */
+function printedRowDay(p, from, today) {
+    const monthDay = String(p.month).padStart(2, '0') + '-' + String(p.dayOfMonth).padStart(2, '0');
+    let year;
+    if (from != null) {
+        year = Number(from.slice(0, 4));
+        if (monthDay < from.slice(5))
+            year++;
+    }
+    else {
+        year = Number(today.slice(0, 4));
+        if (monthDay > today.slice(5))
+            year--;
+    }
+    const d = new Date(Date.UTC(year, p.month - 1, p.dayOfMonth));
+    if (d.getUTCMonth() !== p.month - 1 || d.getUTCDate() !== p.dayOfMonth)
+        return null;
+    return String(year).padStart(4, '0') + '-' + monthDay;
+}
 /**
  * The day to pre-fill in each open `which-row-date` (4.66.0, § A row's pre-filled day), by question id: the day after the
  * last box of the row above, at the asked box; `firstDay` (`YYYY-MM-DD`, the day of column 1 that her app was given for
  * the chart) for the first asked row of the first page. Only when the row above, on the same attachment and page, has her
  * `confirm` that counts and was kept (`checking` or `dated`), its last box has a part that was read, and the row would not
- * end after `today`; never the day that was not kept. A pre-filled day is never an answer: she saves it. With `answered`
- * (2.102.0), also an answered row (`checking` or `dated`) none of whose values is confirmed or written, when the rule now
- * gives another day than hers (the row above changed): her app may then offer the new day (a host that answers rows itself
- * re-answers them); a row with a written value keeps its day.
+ * end after `today` (its asked box when it has no proposed value); never the day that was not kept. A pre-filled day is
+ * never an answer: she saves it. With `answered` (2.102.0), also an answered row (`checking` or `dated`) none of whose
+ * values is confirmed or written, when the rule now gives another day than hers (the row above changed): her app may then
+ * offer the new day (a host that answers rows itself re-answers them); a row with a written value keeps its day.
+ *
+ * 2.106.0 (4.69.0, "The printed day and month"): a question with `context.printedDate` is pre-filled from it instead, and
+ * only from it (it wins over the row above and over `firstDay`): its day and month in the year of the first such date on
+ * or after her day for the row above's asked box (same attachment and page, her `confirm` that counts and was kept), else
+ * of the latest such date not after `today`; nothing when that day does not exist in that year, or when it is the day that
+ * was not kept. No other year is ever inferred.
  */
 function suggestedRowDays(conv, opts) {
     const out = {};
@@ -30010,19 +30046,29 @@ function suggestedRowDays(conv, opts) {
     for (const r of asked) {
         if (r.state !== 'asked' && r.state !== 'day-not-kept' && !resuggest(r))
             continue;
-        if (r.askedColumn == null || r.lastColumn == null)
+        if (r.askedColumn == null)
             continue;
+        const above = rows.find(x => x.attachmentId === r.attachmentId && x.page === r.page && x.row === r.row - 1);
+        const aboveKept = above != null && (above.state === 'checking' || above.state === 'dated') && above.day != null;
+        const printed = printedDateOf(r.question);
         let day = null;
-        if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay))
-            day = dayOffset(opts.firstDay, r.askedColumn - 1);
-        else {
-            const above = rows.find(x => x.attachmentId === r.attachmentId && x.page === r.page && x.row === r.row - 1);
-            if (above == null || (above.state !== 'checking' && above.state !== 'dated') || above.day == null || above.lastColumn == null || !above.lastRead)
+        if (printed != null) {
+            // 4.69.0: the printed day and month, the year from the row above's day, else from today; it wins over the deduction
+            day = printedRowDay(printed, aboveKept ? above.day : null, opts.today);
+            if (day == null || day === r.notKeptDay)
                 continue;
-            day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
         }
-        if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn) > opts.today)
-            continue;
+        else {
+            if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay))
+                day = dayOffset(opts.firstDay, r.askedColumn - 1);
+            else {
+                if (!aboveKept || above == null || above.day == null || above.lastColumn == null || !above.lastRead)
+                    continue;
+                day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
+            }
+            if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn ?? r.askedColumn) > opts.today)
+                continue;
+        }
         // an answered row: only when the rule gives another day than hers
         if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day)
             continue;
@@ -36123,11 +36169,20 @@ const sleep = async (ms) => { await new Promise(resolve => setTimeout(resolve, m
 async function settled(first, get, defaults, wait = {}) {
     const timeoutMs = wait.timeoutMs ?? defaults.timeoutMs ?? 600_000;
     const pollMs = wait.pollMs ?? defaults.pollMs ?? 5000;
+    const onPoll = wait.onPoll ?? defaults.onPoll;
     let e = first;
     if (timeoutMs <= 0)
         return e;
     const t0 = Date.now();
     while (e?.status === 'reading') {
+        if (typeof onPoll === 'function') {
+            try {
+                const r = onPoll(e);
+                if (r != null && typeof r.then === 'function')
+                    r.then(undefined, () => { });
+            }
+            catch { /* the caller's callback never breaks the wait */ }
+        }
         if (Date.now() - t0 >= timeoutMs)
             throw new errors_ts_1.HDSLibError('readerSession: the step is still running', { reason: 'still-reading', session: e.session, envelope: e });
         await sleep(pollMs);
@@ -57049,6 +57104,43 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(written, DOC), { today: TODAY, answered: true }), {});
   });
 
+  it('[CNVW8] 4.69.0 (2.106.0): the printed day and month pre-fill the day, the year from the row above or today; nothing when that day does not exist', () => {
+    const q = (row) => item('q' + row, 'question', rowDate(row));
+    const qp = (row, dayOfMonth, month, created = 10, modified = created, page = 1) => item('q' + row, 'question', { ...rowDate(row, 1, page), context: { ...box(1, row, page), printedDate: { dayOfMonth, month } } }, created, modified);
+    const s = (items, opts = {}) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC), { today: TODAY, ...opts });
+    // no row above: the latest such date not after today; it wins over firstDay
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28)]), { q1: '2026-10-27' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28)], { firstDay: '2026-09-01' }), { q1: '2026-10-27' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 1, 12), ...undatedRow(1, 28)]), { q1: '2026-12-01' }, 'today itself');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 15, 12), ...undatedRow(1, 28)]), { q1: '2025-12-15' }, 'after today this year: last year');
+    // the row above's confirm counts: the first such date on or after her day for its asked box, December to January
+    const above = (day, extra = []) => [q(1), ...undatedRow(1, 28), confirm('a1', 'q1', day), ...extra];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' }, 'wins over the day after the row above (2026-01-17)');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 20, 12), ...undatedRow(2, 25)]), { q2: '2025-12-20' }, 'on or after: the same day');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2024-12-25'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2025-01-03' });
+    // the row above's confirm does not count (skipped, handed back, another page, no row above): from today
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([q(1), ...undatedRow(1, 28), skip('s1', 'q1'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([item('q1', 'question', rowDate(1), 10, 40), ...undatedRow(1, 28), confirm('a1', 'q1', '2024-12-25', 30), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([q(6), ...undatedRow(6, 28), confirm('a6', 'q6', '2024-12-25'), qp(1, 3, 1, 10, 10, 2), ...undatedRow(1, 25, false, 2)]), { q1: '2026-01-03' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2024-12-25'), qp(3, 3, 1), ...undatedRow(3, 25)]), { q3: '2026-01-03' }, 'a gap row: no row above');
+    // a day that does not exist in the year found: nothing, not the day after the row above either
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 28)]), {}, '2026 is not a leap year');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 28)], { today: '2025-01-15' }), { q1: '2024-02-29' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 31, 4), ...undatedRow(1, 28)]), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-01-10'), qp(2, 31, 2), ...undatedRow(2, 25)]), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2027-12-30'), qp(2, 29, 2), ...undatedRow(2, 25)], { today: '2028-03-31' }), { q2: '2028-02-29' });
+    // a handed-back question: the printed day, never the day that was not kept
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10, 10, 40), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-10-25', 30)]), { q1: '2026-10-27' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10, 10, 40), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-10-27', 30)]), {});
+    // answered, with `answered`: offered when it is another day than hers
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-10-25')], { answered: true }), { q1: '2026-10-27' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-10-27')], { answered: true }), {});
+    // no printedDate: the day after the row above, as before; also for a row with no proposed value (its asked box)
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-20'), q(2), ...undatedRow(2, 25)]), { q2: '2026-01-17' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-11-01'), q(2)]), { q2: '2026-11-29' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-11-10'), q(2)]), {}, 'its asked box after today');
+  });
+
   it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
     const items = [item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'),
       item('q2', 'question', rowDate(2)), ...undatedRow(2, 30),
@@ -69256,6 +69348,38 @@ describe('[RSC] the Reader session clients', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(once.status, 'reading');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.sessionClient({ baseUrl: 'https://reader.example', key: '' }), (e) => e.innerObject.reason === 'bad-options');
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(c.draft('', 'd1'), (e) => e.innerObject.reason === 'bad-request');
+  });
+
+  it('[RSC5] 2.106.0: a reading envelope\'s progress; onPoll gets each reading envelope while it polls, never the last; a throwing callback never breaks the wait', async () => {
+    const steps = [undefined, { step: 'grid-found', total: 12 }, { step: 'rows-read', done: 4, total: 12 }];
+    let polls = 0;
+    const server = () => fakeServer({
+      'POST /sessions/s1/documents/d1/read': () => { polls = 0; return [202, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results)]; },
+      'GET /sessions/s1/documents/d1': () => (++polls < 3 ? [200, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results, { progress: steps[polls] })] : [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results)]),
+      'POST /partner/v1/checks': () => [201, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results, { progress: steps[1] })],
+      'GET /partner/v1/checks/s1': () => [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results)]
+    });
+    const { fetch } = server();
+    const seen = [];
+    const c = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.sessionClient({ baseUrl: 'https://reader.example', key: KEY, fetch, pollMs: 0, onPoll: (e) => seen.push(e.progress) });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await c.read('s1', 'd1')).status, 'awaiting-answers');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(seen, steps, 'the first reading envelope, then each polled one; not the one returned');
+    // per call, over the client's
+    const mine = [];
+    await c.read('s1', 'd1', { onPoll: (e) => mine.push(e.status) });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([mine, seen.length], [['reading', 'reading', 'reading'], 3]);
+    // a callback that throws, or rejects, never breaks the wait
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await c.read('s1', 'd1', { onPoll: () => { throw new Error('boom'); } })).status, 'awaiting-answers');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await c.read('s1', 'd1', { onPoll: async () => { throw new Error('boom'); } })).status, 'awaiting-answers');
+    // no polling, no callback
+    const none = [];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await c.read('s1', 'd1', { timeoutMs: 0, onPoll: (e) => none.push(e) })).status, 'reading');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(none.length, 0);
+    // the partner service too
+    const p = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    const partner = [];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await p.openCheck({ apiEndpoint: 'https://grant@her.example/', eventId: HER }, { onPoll: (e) => partner.push(e.progress) })).status, 'awaiting-answers');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(partner, [steps[1]]);
   });
 
   it('[RSC4] bytes from another realm (an iframe, a worker, a test DOM) are sent; anything that is not bytes is bad-request (B-2026-12-02-14)', async () => {
