@@ -334,6 +334,8 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     // both on page 1: the lower row, whatever the attachment id; on one row, the attachment id
     assert.deepStrictEqual(s([...A('a3', 3, 1, 'att0'), ...A('b1', 1, 1, 'att1')]), { b1: '2025-06-24' });
     assert.deepStrictEqual(s([...A('b1', 1, 1, 'att1'), ...A('a1', 1, 1, 'att0')]), { a1: '2025-06-24' });
+    // an anchor without its page reads as page 1
+    assert.deepStrictEqual(s([...A('n3', 3, undefined, 'att1'), ...A('n1', 1, undefined, 'att1')]), { n1: '2025-06-24' });
     // the printed day's year from firstDay on the first asked row's attachment only
     assert.deepStrictEqual(s([...A('a2', 1, 2, 'att0', [22, 7]), ...A('b1', 1, 1, 'att1', [24, 6])]), { b1: '2025-06-24' }, 'att0 is another attachment');
     // page 1 without an asked row (a row with nothing to date): firstDay gives nothing, deduced or as a year
