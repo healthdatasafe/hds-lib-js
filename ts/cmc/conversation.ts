@@ -1696,6 +1696,9 @@ function boxDay (r: GridRow, day: string, column: number): string {
   return dayOffset(day, column - (r.askedColumn ?? 1));
 }
 
+/** 4.72.0: a printed day and month more than this many days after her day for the row above's asked box is not pre-filled. */
+const MAX_PRINTED_GAP_DAYS = 100;
+
 /** A `which-row-date`'s `context.printedDate` (4.69.0), null when absent or not a day and month. */
 function printedDateOf (q: QuestionView): { dayOfMonth: number; month: number } | null {
   const p = q.item.content.context?.printedDate;
@@ -1738,6 +1741,12 @@ function printedRowDay (p: { dayOfMonth: number; month: number }, from: string |
  * or after her day for the row above's asked box (same attachment and page, her `confirm` that counts and was kept), else
  * of the latest such date not after `today`; nothing when that day does not exist in that year, or when it is the day that
  * was not kept. No other year is ever inferred.
+ *
+ * 2.107.0 (4.72.0, never a day her app would refuse): nothing is pre-filled from it either when, with that day, a box of
+ * the row (its asked box or one with a proposed value) would fall after `today`, the row would overlap the nearest row
+ * above or below that has her day (same attachment and page), or the date is more than 100 days after her day for the row
+ * above's asked box. No other year is tried, and the day after the row above is not pre-filled in its place: the
+ * question stays asked. Every day returned, printed or deduced, is one `rowDayRefusal` accepts.
  */
 export function suggestedRowDays (conv: DocumentConversation, opts: { today: string; firstDay?: string | null; answered?: boolean }): Record<string, string> {
   const out: Record<string, string> = {};
@@ -1757,8 +1766,11 @@ export function suggestedRowDays (conv: DocumentConversation, opts: { today: str
     let day: string | null = null;
     if (printed != null) {
       // 4.69.0: the printed day and month, the year from the row above's day, else from today; it wins over the deduction
-      day = printedRowDay(printed, aboveKept ? (above as GridRow).day : null, opts.today);
+      const from = aboveKept ? (above as GridRow).day : null;
+      day = printedRowDay(printed, from, opts.today);
       if (day == null || day === r.notKeptDay) continue;
+      // 4.72.0: a row is one cycle: a date more than 100 days after the row above's is misread, never a year to guess
+      if (from != null && Date.parse(day + 'T12:00:00Z') - Date.parse(from + 'T12:00:00Z') > MAX_PRINTED_GAP_DAYS * DAY * 1000) continue;
     } else {
       if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay)) day = dayOffset(opts.firstDay, r.askedColumn - 1);
       else {
@@ -1769,6 +1781,8 @@ export function suggestedRowDays (conv: DocumentConversation, opts: { today: str
     }
     // an answered row: only when the rule gives another day than hers
     if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day) continue;
+    // 4.72.0: never a day her app would refuse (a box after today, a row overlapping the nearest dated row above or below)
+    if (rowDayRefusal(conv, (r.question as QuestionView).item.id, day, opts.today) != null) continue;
     out[(r.question as QuestionView).item.id] = day;
   }
   return out;

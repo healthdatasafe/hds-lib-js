@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [2.107.0] - 2026-12-02
+
+### Changed (data-model 4.72.0, CONVERSATION.md § A dated grid, "The printed day and month"; plan 128 C-8)
+
+- `cmcConversation.suggestedRowDays` never pre-fills a day her app would refuse. From a `printedDate`, nothing is
+  pre-filled when, with that day, a box of the row (its asked box or one with a proposed value) would fall after
+  `today`, when the row would overlap the nearest row above or below that has her day (same attachment and page), or
+  when the date is more than 100 days after her day for the row above's asked box. No other year is tried, and the day
+  after the row above is not pre-filled in its place: the question stays asked. Before, with a row above, the year rule
+  could give a day after today (row above 2026-11-20, a printed 15.11 → 2027-11-15), a row overlapping the row above or
+  below, or a date a year after the row above. Every day it returns, printed or deduced, is one `rowDayRefusal`
+  accepts (the deduced day was already checked against `today`; it is now also checked against the row below). With
+  `answered`, the same drops. Test `[CNVW10]` (Fable's 14 cases), `[CNVW8]` updated.
+- `cmcDocuments.documentsGrantNote` in it and pt-BR (`pt` reads pt-BR, the model's Portuguese); they read English
+  before (a pt-BR consent page showed the note in English). Test `[CDOC76]`.
+
+### Fixed
+
+- Tests: the second `[CNVW7]` in `tests/cmcConversationGridRows.test.js` is `[CNVW9]` (two tests had one id).
+
 ## [2.106.0] - 2026-12-02
 
 ### Added (data-model 4.69.0, CONVERSATION.md § A dated grid, "The printed day and month"; plan 128 C-8 (1b))

@@ -117,13 +117,16 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     // no row above: the latest such date not after today; it wins over firstDay
     assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28)]), { q1: '2026-10-27' });
     assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28)], { firstDay: '2026-09-01' }), { q1: '2026-10-27' });
-    assert.deepStrictEqual(s([qp(1, 1, 12), ...undatedRow(1, 28)]), { q1: '2026-12-01' }, 'today itself');
+    assert.deepStrictEqual(s([qp(1, 1, 12)]), { q1: '2026-12-01' }, 'today itself (its asked box only)');
+    assert.deepStrictEqual(s([qp(1, 1, 12), ...undatedRow(1, 28)]), {}, '2.107.0: its boxes after today');
     assert.deepStrictEqual(s([qp(1, 15, 12), ...undatedRow(1, 28)]), { q1: '2025-12-15' }, 'after today this year: last year');
     // the row above's confirm counts: the first such date on or after her day for its asked box, December to January
     const above = (day, extra = []) => [q(1), ...undatedRow(1, 28), confirm('a1', 'q1', day), ...extra];
-    assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' }, 'wins over the day after the row above (2026-01-17)');
-    assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 20, 12), ...undatedRow(2, 25)]), { q2: '2025-12-20' }, 'on or after: the same day');
-    assert.deepStrictEqual(s([...above('2024-12-25'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2025-01-03' });
+    const above7 = (day) => [q(1), ...undatedRow(1, 7), confirm('a1', 'q1', day)];
+    assert.deepStrictEqual(s([...above7('2025-12-20'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' }, 'wins over the day after the row above (2025-12-27)');
+    assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 3, 1), ...undatedRow(2, 25)]), {}, '2.107.0: overlaps the row above (to 2026-01-16)');
+    assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 20, 12), ...undatedRow(2, 25)]), {}, 'on or after: the same day, which overlaps the row above');
+    assert.deepStrictEqual(s([...above7('2024-12-25'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2025-01-03' });
     // the row above's confirm does not count (skipped, handed back, another page, no row above): from today
     assert.deepStrictEqual(s([q(1), ...undatedRow(1, 28), skip('s1', 'q1'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' });
     assert.deepStrictEqual(s([item('q1', 'question', rowDate(1), 10, 40), ...undatedRow(1, 28), confirm('a1', 'q1', '2024-12-25', 30), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' });
@@ -145,6 +148,61 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     assert.deepStrictEqual(s([...above('2025-12-20'), q(2), ...undatedRow(2, 25)]), { q2: '2026-01-17' });
     assert.deepStrictEqual(s([...above('2026-11-01'), q(2)]), { q2: '2026-11-29' });
     assert.deepStrictEqual(s([...above('2026-11-10'), q(2)]), {}, 'its asked box after today');
+  });
+
+  it('[CNVW10] 4.72.0 (2.107.0): the printed day never pre-fills a day her app would refuse; no other year, no deduction in its place', () => {
+    const q = (row, column = 1, created = 10, modified = created) => item('q' + row, 'question', rowDate(row, column), created, modified);
+    const qp = (row, dayOfMonth, month, { column = 1, created = 10, modified = created } = {}) =>
+      item('q' + row, 'question', { ...rowDate(row, column), context: { ...box(column, row), printedDate: { dayOfMonth, month } } }, created, modified);
+    const above = (day, n) => [q(1), ...undatedRow(1, n), confirm('a1', 'q1', day)];
+    // (14) the invariant, on every call: each day returned is one rowDayRefusal accepts
+    const s = (items, today, opts = {}) => {
+      const conv = cv.conversationOf(items, DOC);
+      const out = cv.suggestedRowDays(conv, { today, ...opts });
+      for (const [id, day] of Object.entries(out)) assert.strictEqual(cv.rowDayRefusal(conv, id, day, today), null, `${id} ${day}`);
+      return out;
+    };
+    // (1) the year from the row above gives a day after today
+    assert.deepStrictEqual(s([...above('2026-11-20', 30), qp(2, 15, 11), ...undatedRow(2, 28)], '2026-12-02'), {}, 'never 2027-11-15');
+    // (2) later: still after today and far from the row above; without printedDate the deduction stands
+    assert.deepStrictEqual(s([...above('2026-11-20', 30), qp(2, 15, 11), ...undatedRow(2, 20)], '2027-03-01'), {}, 'not the deduction in its place');
+    assert.deepStrictEqual(s([...above('2026-11-20', 30), q(2), ...undatedRow(2, 20)], '2027-03-01'), { q2: '2026-12-20' });
+    // (3) a year after the row above
+    assert.deepStrictEqual(s([...above('2025-11-20', 30), qp(2, 15, 11), ...undatedRow(2, 10)], '2026-12-02'), {}, 'never 2026-11-15');
+    // (4) December to January, kept
+    assert.deepStrictEqual(s([...above('2025-12-05', 30), qp(2, 4, 1), ...undatedRow(2, 28)], '2026-12-02'), { q2: '2026-01-04' });
+    // (5) 100 days after the row above's day is kept, 101 is not
+    assert.deepStrictEqual(s([...above('2026-01-01', 28), qp(2, 11, 4), ...undatedRow(2, 28)], '2026-12-02'), { q2: '2026-04-11' });
+    assert.deepStrictEqual(s([...above('2026-01-01', 28), qp(2, 12, 4), ...undatedRow(2, 28)], '2026-12-02'), {});
+    // (6) overlapping the row above (to 2026-10-30), then just after it
+    assert.deepStrictEqual(s([...above('2026-10-01', 30), qp(2, 15, 10), ...undatedRow(2, 28)], '2026-12-02'), {});
+    assert.deepStrictEqual(s([...above('2026-10-01', 30), qp(2, 30, 10), ...undatedRow(2, 28)], '2026-12-02'), {});
+    assert.deepStrictEqual(s([...above('2026-10-01', 30), qp(2, 31, 10), ...undatedRow(2, 28)], '2026-12-02'), { q2: '2026-10-31' });
+    // (7) no row above: the latest such date not after today, whose row runs past today: nothing, never last year
+    assert.deepStrictEqual(s([qp(1, 25, 11), ...undatedRow(1, 28)], '2026-12-02'), {}, 'never 2025-11-25');
+    // (8) no row above, its last box today: filled; one day later: nothing
+    assert.deepStrictEqual(s([qp(1, 1, 11), ...undatedRow(1, 28)], '2026-12-02'), { q1: '2026-11-01' });
+    assert.deepStrictEqual(s([qp(1, 1, 11), ...undatedRow(1, 28)], '2026-11-28'), { q1: '2026-11-01' });
+    assert.deepStrictEqual(s([qp(1, 1, 11), ...undatedRow(1, 28)], '2026-11-27'), {});
+    // (9) overlapping the row below, dated from 2026-11-10
+    assert.deepStrictEqual(s([qp(1, 1, 11), ...undatedRow(1, 28), q(2), ...undatedRow(2, 10), confirm('a2', 'q2', '2026-11-10')], '2026-12-02'), {});
+    // (10) asked at column 3, values in 1 to 30: the checks use the row's first and last boxes
+    assert.deepStrictEqual(s([qp(1, 5, 10, { column: 3 }), ...undatedRow(1, 30)], '2026-11-01'), { q1: '2026-10-05' }, 'box 30 is today');
+    assert.deepStrictEqual(s([qp(1, 5, 10, { column: 3 }), ...undatedRow(1, 30)], '2026-10-31'), {}, 'box 30 after today');
+    assert.deepStrictEqual(s([...above('2026-09-04', 30), qp(2, 5, 10, { column: 3 }), ...undatedRow(2, 30)], '2026-12-02'), {}, 'box 1 (2026-10-03) on the row above\'s last');
+    assert.deepStrictEqual(s([...above('2026-09-04', 30), qp(2, 6, 10, { column: 3 }), ...undatedRow(2, 30)], '2026-12-02'), { q2: '2026-10-06' });
+    // (11) handed back: the not-kept day is never offered; a dropped printed day is never replaced by the deduction
+    assert.deepStrictEqual(s([qp(1, 27, 10, { created: 10, modified: 40 }), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-10-27', 30)], '2026-12-02'), {});
+    const back = (question) => [...above('2026-09-01', 28), question, ...undatedRow(2, 20), confirm('a2', 'q2', '2026-09-30', 30)];
+    assert.deepStrictEqual(s(back(qp(2, 20, 9, { created: 10, modified: 40 })), '2026-12-02'), {}, 'overlaps the row above, and not 2026-09-29');
+    assert.deepStrictEqual(s(back(q(2, 1, 10, 40)), '2026-12-02'), { q2: '2026-09-29' }, 'without printedDate, the deduction');
+    // (12) answered: true obeys the same drops
+    assert.deepStrictEqual(s([qp(1, 25, 11), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-11-01')], '2026-12-02', { answered: true }), {});
+    assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-10-25')], '2026-12-02', { answered: true }), { q1: '2026-10-27' });
+    // (13) a day that does not exist: nothing, not the deduction; a valid printed day beats the deduction (2026-01-17)
+    assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 28)], '2026-12-02'), {});
+    assert.deepStrictEqual(s([...above('2026-01-10', 7), qp(2, 31, 2), ...undatedRow(2, 25)], '2026-12-02'), {});
+    assert.deepStrictEqual(s([...above('2026-01-10', 7), qp(2, 20, 1), ...undatedRow(2, 25)], '2026-12-02'), { q2: '2026-01-20' });
   });
 
   it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
@@ -238,7 +296,7 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q0), /only a which-row-date/);
   });
 
-  it('[CNVW7] 4.69.0: a row\'s printedDate; a handed-back day with its mismatches, shown while her voided confirm is the latest; mismatch on a not-read box only', async () => {
+  it('[CNVW9] 4.69.0: a row\'s printedDate; a handed-back day with its mismatches, shown while her voided confirm is the latest; mismatch on a not-read box only', async () => {
     const { person, rel, streams, conv } = await setup();
     const printedDate = { dayOfMonth: 27, month: 10 };
     const q1 = await cv.writeQuestion(person, streams, { ...rowDate(1, 2), context: { ...box(2), printedDate } });
