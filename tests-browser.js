@@ -29844,15 +29844,22 @@ function boxDay(r, day, column) {
  * last box of the row above, at the asked box; `firstDay` (`YYYY-MM-DD`, the day of column 1 that her app was given for
  * the chart) for the first asked row of the first page. Only when the row above, on the same attachment and page, has her
  * `confirm` that counts and was kept (`checking` or `dated`), its last box has a part that was read, and the row would not
- * end after `today`; never the day that was not kept. A pre-filled day is never an answer: she saves it.
+ * end after `today`; never the day that was not kept. A pre-filled day is never an answer: she saves it. With `answered`
+ * (2.102.0), also an answered row (`checking` or `dated`) none of whose values is confirmed or written, when the rule now
+ * gives another day than hers (the row above changed): her app may then offer the new day (a host that answers rows itself
+ * re-answers them); a row with a written value keeps its day.
  */
 function suggestedRowDays(conv, opts) {
     const out = {};
     const rows = gridRows(conv);
     const asked = rows.filter(r => r.question != null);
     const first = asked[0];
+    // `answered` (2.102.0): also an answered row none of whose values is written, when the rule now gives another day (the row
+    // above changed); a row with a written value keeps its day
+    const resuggest = (r) => opts.answered === true && (r.state === 'checking' || r.state === 'dated') &&
+        !r.values.some(v => v.writtenEventId != null || v.state === 'confirmed' || v.state === 'corrected');
     for (const r of asked) {
-        if (r.state !== 'asked' && r.state !== 'day-not-kept')
+        if (r.state !== 'asked' && r.state !== 'day-not-kept' && !resuggest(r))
             continue;
         if (r.askedColumn == null || r.lastColumn == null)
             continue;
@@ -29866,6 +29873,9 @@ function suggestedRowDays(conv, opts) {
             day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
         }
         if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn) > opts.today)
+            continue;
+        // an answered row: only when the rule gives another day than hers
+        if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day)
             continue;
         out[r.question.item.id] = day;
     }
@@ -56758,6 +56768,22 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     // the row above dated by the contact: the same day
     const dated = [q(1), ...datedRow(1, 28, '2026-09-01'), confirm('a1', 'q1', '2026-09-01'), q(2), ...undatedRow(2, 20)];
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(dated, DOC), { today: TODAY }), { q2: '2026-09-29' });
+  });
+
+  it('[CNVW7] answered (2.102.0): an answered row is re-suggested when the row above changed, unless a value of it is confirmed', () => {
+    const q = (row) => item('q' + row, 'question', rowDate(row));
+    // row 1 moved from 2026-09-01 to 2026-09-03 (her later answer); row 2 answered 2026-09-29 (deduced from the old day)
+    const moved = [q(1), ...datedRow(1, 28, '2026-09-03'), confirm('a1', 'q1', '2026-09-01', 20), confirm('a1b', 'q1', '2026-09-03', 22),
+      q(2), ...undatedRow(2, 20), confirm('a2', 'q2', '2026-09-29', 21)];
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(moved, DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(conv, { today: TODAY }), {}, 'without the option: only rows still asked');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(conv, { today: TODAY, answered: true }), { q2: '2026-10-01' });
+    // the same day as hers: nothing to offer
+    const same = [q(1), ...datedRow(1, 28, '2026-09-01'), confirm('a1', 'q1', '2026-09-01'), q(2), ...undatedRow(2, 20), confirm('a2', 'q2', '2026-09-29', 21)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(same, DOC), { today: TODAY, answered: true }), {});
+    // a value of row 2 confirmed (written): its day is kept
+    const written = [...moved, item('w2', 'answer', { kind: 'answer', inReplyTo: 'v-1-2-1', about: DOC, action: 'confirm', candidateIds: ['c-1-2-1'], written: [{ candidateId: 'c-1-2-1', eventId: 'e1' }] }, 30)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(written, DOC), { today: TODAY, answered: true }), {});
   });
 
   it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
