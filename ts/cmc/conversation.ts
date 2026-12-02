@@ -1641,8 +1641,9 @@ export function gridRows (conv: DocumentConversation): GridRow[] {
       r.day = isoDay(q.answer?.content.time ?? days[days.length - 1]);
       if (dated) r.state = 'dated';
       else if (r.values.some(v => isUndatedGridValue(v.item.content))) r.state = 'checking';
-      // a contact before 4.66.0: the row's boxes written `not-read` after her answer
-      else if (r.values.some(v => v.item.content.reason === REASON_NOT_READ && v.item.created > (q.answer?.created ?? Infinity))) { r.state = 'day-not-kept'; r.notKeptDay = r.day; r.day = null; } else r.state = 'checking';
+      // a contact before 4.66.0: the row's boxes written `not-read` after her answer. A kept row turns one box at most
+      // (its own day in doubt), and keeps it after `done` once its dated values are gone: two or more is a refused row
+      else if (r.values.filter(v => v.item.content.reason === REASON_NOT_READ && v.item.created > (q.answer?.created ?? Infinity)).length >= 2) { r.state = 'day-not-kept'; r.notKeptDay = r.day; r.day = null; } else r.state = 'checking';
       continue;
     }
     if (q.state === 'skipped') { r.state = 'set-aside'; continue; }

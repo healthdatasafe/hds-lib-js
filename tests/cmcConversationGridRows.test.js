@@ -54,6 +54,9 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     // the same before the contact worked on her answer: checking
     const before = cv.gridRows(cv.conversationOf(old.slice(0, 3), DOC));
     assert.strictEqual(before[0].state, 'checking');
+    // a kept row whose one box's own day is in doubt, after done (its dated values gone): not a day not kept
+    const kept = cv.gridRows(cv.conversationOf([...old.slice(0, 3), item('m9', 'proposed-value', notRead(12, 2), 25)], DOC));
+    assert.deepStrictEqual([kept[0].state, kept[0].day], ['checking', '2026-11-29']);
   });
 
   it('[CNVW3] the pre-filled day: the day after the row above, at the asked box; firstDay for the first row; never when it cannot be deduced', () => {
