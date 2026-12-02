@@ -133,6 +133,20 @@ describe('[CORR] corrections of an entry', () => {
       assert.deepEqual(remove.clientData.related, { ckentry0001: true });
     });
 
+    it('[CORR-BLD-5] an annotate (4.69.0): the entry and the remark, nothing corrected, never a grid or an extraction', () => {
+      const codes = (fn) => { try { fn(); } catch (e) { return e.innerObject?.issues?.map((i) => i.code + (i.field ? ':' + i.field : '')) ?? e.message; } return []; };
+      const ann = corrections.buildCorrection({ streamId: CHILD, kind: 'annotate', authorRole: 'health-educator', itemKey: 'body-vulva-bleeding', entry: entry(), comment: 'Looks like 8C: check next time.', about: 'ckdoc0001', anchor: { attachmentId: 'ckdoc0001a', page: 1 } });
+      assert.equal(ann.time, 1773316800);
+      assert.deepEqual([ann.content.entryId, ann.content.entryModified, ann.content.corrected], ['ckentry0001', 1773320000.5, undefined]);
+      assert.deepEqual(ann.clientData.related, { ckentry0001: true, ckdoc0001: true });
+      assert.deepEqual(corrections.checkCorrection(ann, { entry: entry() }), []);
+      const base = { streamId: CHILD, kind: 'annotate', authorRole: 'health-educator', itemKey: 'body-vulva-bleeding', entry: entry() };
+      assert.deepEqual(codes(() => corrections.buildCorrection(base)), ['field-for-kind:comment']);
+      assert.deepEqual(codes(() => corrections.buildCorrection({ ...base, comment: 'x', corrected: { type: 'ratio/proportion', content: 0 } })), ['field-for-kind:corrected']);
+      assert.deepEqual(codes(() => corrections.buildCorrection({ ...base, comment: 'x', about: 'ckdoc0001', anchor: { attachmentId: 'a', page: 1 }, grid: { row: 1, column: 2 } })), ['field-for-kind:clientData.hdsSourceGrid']);
+      assert.ok(corrections.CORRECTION_KINDS.includes('annotate'));
+    });
+
     it('[CORR-BLD-3] refuses what a writer MUST NOT write', () => {
       const codes = (fn) => { try { fn(); } catch (e) { return e.innerObject?.issues?.map((i) => i.code + (i.field ? ':' + i.field : '')) ?? e.message; } return []; };
       assert.deepEqual(codes(() => change({ streamId: 'my-app-corrections' })), ['not-on-correction-child']);
@@ -223,6 +237,18 @@ describe('[CORR] corrections of an entry', () => {
       assert.equal(corrections.correctionState(corr, entry()), 'open');
       assert.equal(corrections.correctionState(corr, { ...entry(), time: 1773403200 }), 'applied');
       assert.equal(corrections.correctionState(corr, { ...entry(), time: 1773403200, clientData: {} }), 'open');
+    });
+
+    it('[CORR-STA-6] annotate (4.69.0): never applied; open, outdated, entry-gone; never applicable', () => {
+      const ann = c({ kind: 'annotate', comment: 'Looks like 8C' });
+      assert.equal(corrections.correctionState(ann, entry()), 'open');
+      assert.equal(corrections.correctionState(ann, { ...entry(), modified: 1773400000 }), 'outdated');
+      assert.equal(corrections.correctionState(ann, null), 'entry-gone');
+      assert.equal(corrections.correctionState(ann, { ...entry(), trashed: true }), 'entry-gone');
+      assert.equal(corrections.isApplicable(ann), false);
+      assert.equal(corrections.isAnnotation(ann), true);
+      for (const kind of ['change', 'add', 'remove']) assert.equal(corrections.isApplicable(c({ kind })), true, kind);
+      assert.equal(corrections.isApplicable(c({ kind: 'x-later' })), false, 'a kind it does not know');
     });
 
     it('[CORR-STA-3] remove and add', () => {

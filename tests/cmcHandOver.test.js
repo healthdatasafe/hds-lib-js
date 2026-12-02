@@ -402,6 +402,23 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     });
   });
 
+  it('[HOV-C10] annotationOfEntry (4.69.0): a remark on her entry, the box on her attachment, never applied', () => {
+    const HER = 'ckher0000001';
+    const mine = { id: 'ckentry0042', streamIds: [streamOf('body-vulva-bleeding')], type: 'ratio/proportion', time: D, modified: D + 10.5, clientData: { hdsTimePrecision: 'day' } };
+    const ann = ho.annotationOfEntry(mine, { streamId: CORR, authorRole: 'health-educator', itemKey: 'body-vulva-bleeding', comment: 'Looks like 8C: check next time.', source: { about: HER, attachments: { att1: 'herAtt' } }, box: { attachmentId: 'att1', page: 1, bbox: [12.5, 22.4, 2.5, 12.9] } });
+    assert.deepStrictEqual(corrections.checkCorrection(ann, { writer: true, entry: mine }), []);
+    assert.deepStrictEqual([ann.content.kind, ann.content.entryId, ann.content.entryModified, ann.content.comment, ann.content.about, ann.time], ['annotate', 'ckentry0042', D + 10.5, 'Looks like 8C: check next time.', HER, D]);
+    assert.strictEqual(ann.content.corrected, undefined);
+    assert.deepStrictEqual(ann.clientData.hdsSourceAnchor, { eventId: HER, attachmentId: 'herAtt', page: 1, bbox: [12.5, 22.4, 2.5, 12.9] });
+    assert.deepStrictEqual([ann.clientData.hdsSourceGrid, ann.clientData.hdsExtraction], [undefined, undefined]);
+    assert.deepStrictEqual(ann.clientData.related, { ckentry0042: true, [HER]: true });
+    assert.strictEqual(corrections.isApplicable(ann), false);
+    // an attachment she does not have: no anchor; without her document: no about
+    assert.strictEqual(ho.annotationOfEntry(mine, { streamId: CORR, authorRole: 'other', itemKey: 'body-vulva-bleeding', comment: 'x', source: { about: HER, attachments: {} }, box: { attachmentId: 'att1', page: 1 } }).clientData.hdsSourceAnchor, undefined);
+    assert.strictEqual(ho.annotationOfEntry(mine, { streamId: CORR, authorRole: 'other', itemKey: 'body-vulva-bleeding', comment: 'x' }).content.about, undefined);
+    assert.throws(() => ho.annotationOfEntry(mine, { streamId: CORR, authorRole: 'other', itemKey: 'body-vulva-bleeding', comment: '' }), /comment/);
+  });
+
   it('[HOV8] no vouched engine (a relationship without its appCode): refused at once, nothing written', async () => {
     const { pro, rel, her, contact } = await setup([ferritin('c1', 48)]);
     await ho.setReaderCheckConsent(her, CORR, true);
