@@ -228,9 +228,9 @@ export function documentsRelationshipOf<R extends DocumentsRelationshipCandidate
 /**
  * What a grant on a class stream under `documents` leaves out, for her consent, from the model tree: the documents not
  * filed yet, the other streams, and those filed on a stream above it but not under it. Null on `documents` itself (its
- * model description already says it covers every document, filed or not) and on any other stream. en, fr, es; any
- * other locale reads English (no reviewed it / pt-BR wording yet). One language for the whole note: when a label it
- * uses has none in that language, the note and its labels are English.
+ * model description already says it covers every document, filed or not) and on any other stream. en, fr, es, it, pt-BR
+ * (2.107.0); any other locale reads English. One language for the whole note: when a label it uses has none in that
+ * language, the note and its labels are English.
  */
 export function documentsGrantNote (streamId: string, locale: string = 'en'): string | null {
   const id = canonicalStreamId(streamId ?? '');
@@ -246,7 +246,9 @@ export function documentsGrantNote (streamId: string, locale: string = 'en'): st
     for (const c of children) if (c.id !== path[i]) parts.push({ sid: c.id, other: false });
     if (i > 1) parts.push({ sid: path[i - 1], other: true });
   }
-  const asked = matchLocale(locale);
+  // the model's Portuguese is `pt-BR` (no `pt` labels): `pt` reads it
+  const matched = matchLocale(locale);
+  const asked = matched === 'pt' ? 'pt-BR' : matched;
   const labelIn = (sid: string, l: string): string | undefined => streams.getDataById(sid).label?.[l];
   const lang = asked != null && GRANT_NOTE[asked] != null && parts.every(p => labelIn(p.sid, asked) != null) ? asked : 'en';
   const text = GRANT_NOTE[lang];
@@ -1029,5 +1031,7 @@ const TEXT: Record<DocumentAlertKind, Record<string, { title: string; body: stri
 const GRANT_NOTE: Record<string, { notIncluded: string; other: string }> = {
   en: { notIncluded: 'Not included: documents not filed yet, {list}.', other: 'other {parent}' },
   fr: { notIncluded: 'Non inclus : documents pas encore classés, {list}.', other: 'autres {parent}' },
-  es: { notIncluded: 'No incluidos: documentos aún sin archivar, {list}.', other: 'otros {parent}' }
+  es: { notIncluded: 'No incluidos: documentos aún sin archivar, {list}.', other: 'otros {parent}' },
+  it: { notIncluded: 'Non inclusi: documenti non ancora archiviati, {list}.', other: 'altri {parent}' },
+  'pt-BR': { notIncluded: 'Não incluídos: documentos ainda não arquivados, {list}.', other: 'outros {parent}' }
 };

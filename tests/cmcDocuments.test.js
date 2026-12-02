@@ -901,7 +901,13 @@ describe('[CDOC] cmcDocuments', function () {
         'No incluidos: documentos aún sin archivar, documentos clínicos, otros documentos administrativos.'
       ]);
       assert.strictEqual(note('documents-clinical', 'de'), note('documents-clinical', 'en'), 'another locale reads English');
-      assert.strictEqual(note('documents-clinical', 'it'), note('documents-clinical', 'en'), 'no reviewed it / pt-BR wording yet');
+      // 2.107.0: it and pt-BR (Mater Fecunda's pt-BR consent page read English); `pt` reads pt-BR, the model's Portuguese
+      assert.deepStrictEqual(['it', 'pt-BR', 'pt'].map(l => note('documents-admin-insurance', l)), [
+        'Non inclusi: documenti non ancora archiviati, documenti clinici, altri documenti amministrativi.',
+        'Não incluídos: documentos ainda não arquivados, documentos clínicos, outros documentos administrativos.',
+        'Não incluídos: documentos ainda não arquivados, documentos clínicos, outros documentos administrativos.'
+      ]);
+      assert.strictEqual(note('documents-clinical', 'it'), 'Non inclusi: documenti non ancora archiviati, documenti amministrativi.');
       assert.strictEqual(note('documents-clinical', 'fr-CH'), note('documents-clinical', 'fr'));
       assert.strictEqual(note(':local:documents-admin', 'en'), note('documents-admin', 'en'));
       for (const other of ['body-weight', 'document-shares', 'share-aaaaaaaaaaaa', 'documents-unknown', '*']) assert.strictEqual(note(other, 'en'), null, other);
