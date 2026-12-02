@@ -34,7 +34,7 @@ export type SessionStatus = 'opened' | DocumentStatus | 'reading' | 'closed';
 export interface Envelope<R> {
   session: string;
   status: SessionStatus;
-  /** With `on-hold`: `needs-document`, `daily-limit`, `busy`, `paused`, `identity-mismatch`. */
+  /** With `on-hold`: `needs-document`, `daily-limit`, `monthly-limit`, `busy`, `paused`, `identity-mismatch`. */
   holdCode?: string;
   /** With `error`: the conversation's `errorCode`. */
   errorCode?: string;
