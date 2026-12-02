@@ -133,12 +133,13 @@ export const ERROR_CODES = { NO_ATTACHMENT: 'no-attachment', WRITE_FAILED: 'writ
 /**
  * Why a document is on hold (data-model 4.60.0, `task-status.holdCode`, with `on-hold` only). `DAILY_LIMIT`: a reading
  * limit (hers or everyone's) that resets at least once per 24 h, no day or hour promised; `BUSY`: the reading service is
- * busy or briefly unavailable; `PAUSED`: reading paused, no time promised. Several reasons: the longest wins
- * (`HOLD_CODE_ORDER`). A document that needs more than a whole limit is never `DAILY_LIMIT`.
+ * busy or briefly unavailable; `PAUSED`: reading paused, no time promised; `MONTHLY_LIMIT` (4.67.0): a monthly reading
+ * allowance of her account, reset with the calendar month, no hour promised. Several reasons: the longest wins
+ * (`HOLD_CODE_ORDER`). A document that needs more than a whole limit is never `DAILY_LIMIT` or `MONTHLY_LIMIT`.
  */
-export const HOLD_CODES = { DAILY_LIMIT: 'daily-limit', BUSY: 'busy', PAUSED: 'paused' } as const;
+export const HOLD_CODES = { DAILY_LIMIT: 'daily-limit', MONTHLY_LIMIT: 'monthly-limit', BUSY: 'busy', PAUSED: 'paused' } as const;
 /** The hold codes from the longest wait to the shortest: a document waiting for several reasons gives the first */
-export const HOLD_CODE_ORDER: readonly string[] = [HOLD_CODES.PAUSED, HOLD_CODES.DAILY_LIMIT, HOLD_CODES.BUSY];
+export const HOLD_CODE_ORDER: readonly string[] = [HOLD_CODES.PAUSED, HOLD_CODES.MONTHLY_LIMIT, HOLD_CODES.DAILY_LIMIT, HOLD_CODES.BUSY];
 
 /**
  * The hold code of a `task-status` alert, read tolerantly (4.60.0): null unless its status is `on-hold` and it carries a

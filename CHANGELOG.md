@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [2.103.0] - 2026-12-02
+
+### Added
+
+- `cmcConversation.HOLD_CODES.MONTHLY_LIMIT` (`monthly-limit`, data-model 4.67.0): a monthly reading allowance of her
+  account is reached, reset with the calendar month. `HOLD_CODE_ORDER` is now `paused`, `monthly-limit`, `daily-limit`,
+  `busy` (plan 128 D87). Test `[CNV10h]`.
+
 ## [2.102.0] - 2026-12-02
 
 ### Added

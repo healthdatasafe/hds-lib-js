@@ -185,7 +185,11 @@ describe('[CNV] cmcConversation', function () {
       assert.equal(cv.holdCodeOf({ hds: { ...hold, status: 'reading' } }), null, 'ignored on any other status');
       assert.equal(cv.holdCodeOf({ hds: { kind: 'task-status', about: DOC, status: 'on-hold', attempt: 1 } }), null);
       assert.equal(cv.holdCodeOf(null), null);
-      assert.deepStrictEqual([...cv.HOLD_CODE_ORDER], ['paused', 'daily-limit', 'busy']);
+      assert.deepStrictEqual([...cv.HOLD_CODE_ORDER], ['paused', 'monthly-limit', 'daily-limit', 'busy']);
+      // 4.67.0: monthly-limit, a code like the others
+      const monthly = { ...hold, holdCode: cv.HOLD_CODES.MONTHLY_LIMIT };
+      assert.deepStrictEqual(cv.checkConversationAlertHds(monthly), []);
+      assert.equal(cv.holdCodeOf({ hds: monthly }), 'monthly-limit');
     });
 
     it('[CNV10c] notRead is a count a contact may post (4.36.0)', () => {
