@@ -1696,15 +1696,48 @@ function boxDay (r: GridRow, day: string, column: number): string {
   return dayOffset(day, column - (r.askedColumn ?? 1));
 }
 
+/** A `which-row-date`'s `context.printedDate` (4.69.0), null when absent or not a day and month. */
+function printedDateOf (q: QuestionView): { dayOfMonth: number; month: number } | null {
+  const p = q.item.content.context?.printedDate;
+  if (p == null || !Number.isInteger(p.dayOfMonth) || !Number.isInteger(p.month) || p.dayOfMonth < 1 || p.dayOfMonth > 31 || p.month < 1 || p.month > 12) return null;
+  return { dayOfMonth: p.dayOfMonth, month: p.month };
+}
+
+/**
+ * The day of a printed day and month (4.69.0, § A dated grid, "The printed day and month"): the first such date on or after
+ * `from` (her day for the row above's asked box) when given, else the latest such date not after `today`; null when that
+ * day does not exist in the year found (a 29.02 in a year that is not a leap year, a misread 31.02). Never another year.
+ */
+function printedRowDay (p: { dayOfMonth: number; month: number }, from: string | null, today: string): string | null {
+  const monthDay = String(p.month).padStart(2, '0') + '-' + String(p.dayOfMonth).padStart(2, '0');
+  let year: number;
+  if (from != null) {
+    year = Number(from.slice(0, 4));
+    if (monthDay < from.slice(5)) year++;
+  } else {
+    year = Number(today.slice(0, 4));
+    if (monthDay > today.slice(5)) year--;
+  }
+  const d = new Date(Date.UTC(year, p.month - 1, p.dayOfMonth));
+  if (d.getUTCMonth() !== p.month - 1 || d.getUTCDate() !== p.dayOfMonth) return null;
+  return String(year).padStart(4, '0') + '-' + monthDay;
+}
+
 /**
  * The day to pre-fill in each open `which-row-date` (4.66.0, § A row's pre-filled day), by question id: the day after the
  * last box of the row above, at the asked box; `firstDay` (`YYYY-MM-DD`, the day of column 1 that her app was given for
  * the chart) for the first asked row of the first page. Only when the row above, on the same attachment and page, has her
  * `confirm` that counts and was kept (`checking` or `dated`), its last box has a part that was read, and the row would not
- * end after `today`; never the day that was not kept. A pre-filled day is never an answer: she saves it. With `answered`
- * (2.102.0), also an answered row (`checking` or `dated`) none of whose values is confirmed or written, when the rule now
- * gives another day than hers (the row above changed): her app may then offer the new day (a host that answers rows itself
- * re-answers them); a row with a written value keeps its day.
+ * end after `today` (its asked box when it has no proposed value); never the day that was not kept. A pre-filled day is
+ * never an answer: she saves it. With `answered` (2.102.0), also an answered row (`checking` or `dated`) none of whose
+ * values is confirmed or written, when the rule now gives another day than hers (the row above changed): her app may then
+ * offer the new day (a host that answers rows itself re-answers them); a row with a written value keeps its day.
+ *
+ * 2.106.0 (4.69.0, "The printed day and month"): a question with `context.printedDate` is pre-filled from it instead, and
+ * only from it (it wins over the row above and over `firstDay`): its day and month in the year of the first such date on
+ * or after her day for the row above's asked box (same attachment and page, her `confirm` that counts and was kept), else
+ * of the latest such date not after `today`; nothing when that day does not exist in that year, or when it is the day that
+ * was not kept. No other year is ever inferred.
  */
 export function suggestedRowDays (conv: DocumentConversation, opts: { today: string; firstDay?: string | null; answered?: boolean }): Record<string, string> {
   const out: Record<string, string> = {};
@@ -1717,15 +1750,23 @@ export function suggestedRowDays (conv: DocumentConversation, opts: { today: str
     !r.values.some(v => v.writtenEventId != null || v.state === 'confirmed' || v.state === 'corrected');
   for (const r of asked) {
     if (r.state !== 'asked' && r.state !== 'day-not-kept' && !resuggest(r)) continue;
-    if (r.askedColumn == null || r.lastColumn == null) continue;
+    if (r.askedColumn == null) continue;
+    const above = rows.find(x => x.attachmentId === r.attachmentId && x.page === r.page && x.row === r.row - 1);
+    const aboveKept = above != null && (above.state === 'checking' || above.state === 'dated') && above.day != null;
+    const printed = printedDateOf(r.question as QuestionView);
     let day: string | null = null;
-    if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay)) day = dayOffset(opts.firstDay, r.askedColumn - 1);
-    else {
-      const above = rows.find(x => x.attachmentId === r.attachmentId && x.page === r.page && x.row === r.row - 1);
-      if (above == null || (above.state !== 'checking' && above.state !== 'dated') || above.day == null || above.lastColumn == null || !above.lastRead) continue;
-      day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
+    if (printed != null) {
+      // 4.69.0: the printed day and month, the year from the row above's day, else from today; it wins over the deduction
+      day = printedRowDay(printed, aboveKept ? (above as GridRow).day : null, opts.today);
+      if (day == null || day === r.notKeptDay) continue;
+    } else {
+      if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay)) day = dayOffset(opts.firstDay, r.askedColumn - 1);
+      else {
+        if (!aboveKept || above == null || above.day == null || above.lastColumn == null || !above.lastRead) continue;
+        day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
+      }
+      if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn ?? r.askedColumn) > opts.today) continue;
     }
-    if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn) > opts.today) continue;
     // an answered row: only when the rule gives another day than hers
     if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day) continue;
     out[(r.question as QuestionView).item.id] = day;

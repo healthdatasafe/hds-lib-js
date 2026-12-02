@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [2.106.0] - 2026-12-02
+
+### Added (data-model 4.69.0, CONVERSATION.md § A dated grid, "The printed day and month"; plan 128 C-8 (1b))
+
+- `cmcConversation.suggestedRowDays`: a `which-row-date` with `context.printedDate` is pre-filled from it, the year
+  computed as every app computes it: the first date with that day and month on or after her day for the row above's
+  asked box (same attachment and page, her `confirm` that counts and was kept), else the latest such date not after
+  `today`. Nothing when that day does not exist in the year found (a 29.02 outside a leap year, a misread 31.04), and
+  then not the day after the row above either. It wins over the day after the row above and over `firstDay`. On a
+  handed-back question the printed day is pre-filled, never the day that was not kept; with `answered`, an answered row
+  is offered it when it is another day than hers. No other year is ever inferred. Without `printedDate`, as before.
+  Test `[CNVW8]`.
+
+### Fixed
+
+- `cmcConversation.suggestedRowDays`: a row with no proposed value was never pre-filled; it is now, checked against
+  `today` by its asked box (data-model 4.66.0, § A row's pre-filled day: "when row n has no proposed value, its asked
+  box"). Test `[CNVW8]`.
+
 ## [2.105.0] - 2026-12-02
 
 ### Fixed
