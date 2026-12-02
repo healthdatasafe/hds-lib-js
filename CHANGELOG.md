@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [2.104.1] - 2026-12-02
+
+### Fixed
+
+- **`getOrCreateConnectorAccess`: the connector's `<id>-connect` access expires** (B-2026-11-19-27). It was created with
+  no expiry and never deleted, so every connect, abandoned or finished, left a lasting `read` access on the account that
+  the Connections list never shows. It is now created with `expireAfter: CONNECTOR_ACCESS_EXPIRE_AFTER` (one hour: the
+  connector reads it once, at `hook.initiate`; bridge-mira's OAuth state lives 10 minutes and keeps only the username).
+  An existing one is reused only with `CONNECTOR_ACCESS_REUSE_MIN_SECONDS` (10 minutes) left. Leftovers are deleted
+  first, best-effort: an expired `<id>-connect[-<4 hex>]`, and one granting exactly `read` on the leaf that never expires
+  (created before this release) or is near its end. A live access granting anything else is still left alone.
+  `connectorAccessRefusal` also refuses `never expires` and `expires in less than 600 s`. Tests `[CA01]`-`[CA06]`.
+
 ## [2.104.0] - 2026-12-02
 
 ### Added (data-model 4.69.0, plan 128 C-8, C-9, C-10)

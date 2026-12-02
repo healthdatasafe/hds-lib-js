@@ -144,18 +144,91 @@ function grantedStreamPermissions (access: ConnectorAccessLike): Array<{ streamI
 }
 
 /**
- * Whether an existing access may stand in as the connector access: type `app`,
- * not expired, granting exactly `read` on the leaf and nothing else. Returns why
- * not, or null when it may.
+ * Lifetime of the connector access, in seconds (`expireAfter` at create): one
+ * hour. The access is read once, by the connector's `hook.initiate` right after
+ * it is handed over (bridge-mira `/initiate` keeps only the username, in an
+ * OAuth state that lives 10 minutes; `authReturn` and the CMC invite after it
+ * never use the access). An hour covers that window and a few retries on the
+ * same access, and bounds what an abandoned connect leaves on the account.
  */
-export function connectorAccessRefusal (access: ConnectorAccessLike, leafStreamId: string, nowSeconds: number = Date.now() / 1000): string | null {
-  if (access.type !== 'app') return `type is ${String(access.type)}`;
-  if (typeof access.expires === 'number' && access.expires <= nowSeconds) return 'expired';
+export const CONNECTOR_ACCESS_EXPIRE_AFTER = 60 * 60;
+
+/**
+ * Least lifetime left, in seconds, for an existing connector access to be
+ * reused: the bridge's 10-minute OAuth state. One closer to its end is
+ * replaced, so a reused access never dies while the connect it starts is open.
+ */
+export const CONNECTOR_ACCESS_REUSE_MIN_SECONDS = 10 * 60;
+
+function permissionsRefusal (access: ConnectorAccessLike, leafStreamId: string): string | null {
   const perms = grantedStreamPermissions(access);
   if (perms.length !== 1 || perms[0].streamId !== leafStreamId || perms[0].level !== 'read') {
     return 'permissions are not exactly read on ' + leafStreamId + ': ' + perms.map((p) => `${p.streamId}:${p.level}`).join(', ');
   }
   return null;
+}
+
+function isExpired (access: ConnectorAccessLike, nowSeconds: number): boolean {
+  return typeof access.expires === 'number' && access.expires <= nowSeconds;
+}
+
+/** Expiring, with at least `CONNECTOR_ACCESS_REUSE_MIN_SECONDS` left. */
+function hasReusableLifetime (access: ConnectorAccessLike, nowSeconds: number): boolean {
+  return typeof access.expires === 'number' && access.expires - nowSeconds >= CONNECTOR_ACCESS_REUSE_MIN_SECONDS;
+}
+
+/**
+ * Whether an existing access may stand in as the connector access: type `app`,
+ * granting exactly `read` on the leaf and nothing else, expiring, with at least
+ * `CONNECTOR_ACCESS_REUSE_MIN_SECONDS` left. Returns why not, or null when it may.
+ */
+export function connectorAccessRefusal (access: ConnectorAccessLike, leafStreamId: string, nowSeconds: number = Date.now() / 1000): string | null {
+  if (access.type !== 'app') return `type is ${String(access.type)}`;
+  if (isExpired(access, nowSeconds)) return 'expired';
+  const perms = permissionsRefusal(access, leafStreamId);
+  if (perms != null) return perms;
+  if (typeof access.expires !== 'number') return 'never expires';
+  if (!hasReusableLifetime(access, nowSeconds)) return 'expires in less than ' + CONNECTOR_ACCESS_REUSE_MIN_SECONDS + ' s';
+  return null;
+}
+
+/**
+ * A leftover of an earlier connect, to delete: expired (it grants nothing, it
+ * only keeps its name), or a connector access proper (`app`, exactly `read` on
+ * the leaf) that never expires (created before connector accesses expired) or is near its end. A
+ * live access granting anything else is not ours to remove.
+ */
+function isStaleConnectorAccess (access: ConnectorAccessLike, leafStreamId: string, nowSeconds: number): boolean {
+  if (isExpired(access, nowSeconds)) return true;
+  return access.type === 'app' && permissionsRefusal(access, leafStreamId) == null && !hasReusableLifetime(access, nowSeconds);
+}
+
+/**
+ * Delete the stale leftovers among `accesses`, best-effort: returns the ones
+ * still there (a failed delete is logged and its name stays taken).
+ */
+async function deleteStaleConnectorAccesses (
+  connection: ApiConnection,
+  accesses: ConnectorAccessLike[],
+  leafStreamId: string,
+  nowSeconds: number
+): Promise<ConnectorAccessLike[]> {
+  const kept: ConnectorAccessLike[] = [];
+  for (const access of accesses) {
+    if (access.id == null || !isStaleConnectorAccess(access, leafStreamId, nowSeconds)) {
+      kept.push(access);
+      continue;
+    }
+    try {
+      await apiOne(connection, 'accesses.delete', { id: access.id });
+    } catch (err) {
+      if ((err as ApiError).id !== 'unknown-resource') {
+        logger.warn(`connectors: could not delete the stale access "${access.name}" (${access.id}): ${(err as Error).message}`);
+        kept.push(access);
+      }
+    }
+  }
+  return kept;
 }
 
 function escapeRegExp (text: string): string {
@@ -207,10 +280,17 @@ function freeConnectorAccessName (taken: ConnectorAccessLike[], baseName: string
  * leaf. This, never the personal token, is what a first connect hands the
  * connector's hook. The leaf must exist (provision it first).
  *
+ * The access expires `CONNECTOR_ACCESS_EXPIRE_AFTER` seconds after it is
+ * created: nothing reads it once the connector's `hook.initiate` has run, so an
+ * abandoned or finished connect leaves nothing that lasts (B-2026-11-19-27).
+ *
  * Idempotent across retries: an existing `<id>-connect[-<4 hex>]` access granting
- * exactly that is reused. One that grants anything else, is expired or is not
- * `app` is left alone and its endpoint is sent nowhere; a new access is created
- * beside it (`<id>-connect-<4 hex>` when the bare name is taken).
+ * exactly that, with at least `CONNECTOR_ACCESS_REUSE_MIN_SECONDS` left, is
+ * reused. Leftovers are deleted first, best-effort: an expired one, and one
+ * granting exactly that which never expires (created before this rule) or is
+ * near its end. A live one that grants anything else or is not `app` is left alone
+ * and its endpoint is sent nowhere; a new access is created beside it
+ * (`<id>-connect-<4 hex>` when the bare name is taken).
  *
  * @param connection the user's personal connection
  */
@@ -220,14 +300,16 @@ export async function getOrCreateConnectorAccess (
   leafStreamId: string
 ): Promise<string> {
   const baseName = connectorAccessName(catalogueId);
-  const existing = await listConnectorAccesses(connection, baseName);
+  const listed = await listConnectorAccesses(connection, baseName);
+  const existing = await deleteStaleConnectorAccesses(connection, listed, leafStreamId, Date.now() / 1000);
   const exact = firstExact(existing, baseName, leafStreamId);
   if (exact != null) return apiEndpointOf(connection, exact);
   const create = async (name: string): Promise<string> => {
     const res = await apiOne(connection, 'accesses.create', {
       type: 'app',
       name,
-      permissions: [{ streamId: leafStreamId, level: 'read' }]
+      permissions: [{ streamId: leafStreamId, level: 'read' }],
+      expireAfter: CONNECTOR_ACCESS_EXPIRE_AFTER
     });
     return apiEndpointOf(connection, res.access ?? {});
   };

@@ -10,7 +10,9 @@ import {
   getOrCreateConnectorAccess,
   disconnectedStatusContent,
   markConnectorDisconnected,
-  CONNECTOR_STATUS_TYPE
+  CONNECTOR_STATUS_TYPE,
+  CONNECTOR_ACCESS_EXPIRE_AFTER,
+  CONNECTOR_ACCESS_REUSE_MIN_SECONDS
 } from '../ts/appTemplates/connectors.ts';
 import {
   expand,
@@ -84,12 +86,18 @@ describe('[CONN] connectors: matching rule', function () {
 describe('[CONA] connectors: connector access', function () {
   const LEAF = 'sync-status-mira';
 
-  it('[CA01] refuses anything but exactly read on the leaf (core-injected entries ignored)', () => {
-    const ok = { id: 'x', type: 'app', permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }, { feature: 'selfRevoke', setting: 'forbidden' }] };
+  const nowSeconds = () => Date.now() / 1000;
+  const exactPerms = [{ streamId: LEAF, level: 'read' }];
+
+  it('[CA01] refuses anything but exactly read on the leaf (core-injected entries ignored), expiring with time left', () => {
+    const ok = { id: 'x', type: 'app', expires: NOW + CONNECTOR_ACCESS_EXPIRE_AFTER, permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }, { feature: 'selfRevoke', setting: 'forbidden' }] };
     assert.equal(connectorAccessRefusal(ok, LEAF, NOW), null);
     assert.match(connectorAccessRefusal({ ...ok, type: 'shared' }, LEAF, NOW), /type is shared/);
     assert.equal(connectorAccessRefusal({ ...ok, expires: NOW - 1 }, LEAF, NOW), 'expired');
     assert.match(connectorAccessRefusal({ ...ok, permissions: [{ streamId: LEAF, level: 'manage' }] }, LEAF, NOW), /not exactly read/);
+    assert.equal(connectorAccessRefusal({ ...ok, expires: null }, LEAF, NOW), 'never expires');
+    assert.match(connectorAccessRefusal({ ...ok, expires: NOW + CONNECTOR_ACCESS_REUSE_MIN_SECONDS - 1 }, LEAF, NOW), /expires in less than/);
+    assert.equal(connectorAccessRefusal({ ...ok, expires: NOW + CONNECTOR_ACCESS_REUSE_MIN_SECONDS }, LEAF, NOW), null);
   });
 
   it('[CA02] reuses an exact access, never a broader one, and creates beside a refused one', async () => {
@@ -105,10 +113,78 @@ describe('[CONA] connectors: connector access', function () {
     assert.equal(endpoint, 'https://fresh@alice.core.test/');
     const create = conn.calls.find(c => c.method === 'accesses.create');
     assert.match(create.params.name, /^bridge-mira-connect-[0-9a-f]{4}$/);
-    assert.deepEqual(create.params.permissions, [{ streamId: LEAF, level: 'read' }]);
+    assert.deepEqual(create.params.permissions, exactPerms);
 
-    accesses.push({ id: 'e', type: 'app', name: 'bridge-mira-connect-00ff', apiEndpoint: 'https://exact@alice.core.test/', permissions: [{ streamId: LEAF, level: 'read' }] });
+    accesses.push({ id: 'e', type: 'app', name: 'bridge-mira-connect-00ff', apiEndpoint: 'https://exact@alice.core.test/', expires: nowSeconds() + 3000, permissions: exactPerms });
     assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://exact@alice.core.test/');
+  });
+
+  it('[CA03] a new access carries expireAfter (one hour), read with expired ones listed', async () => {
+    assert.equal(CONNECTOR_ACCESS_EXPIRE_AFTER, 3600);
+    const conn = fakeConnection((method, params) => {
+      if (method === 'accesses.get') return { accesses: [] };
+      if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
+      throw new Error('unexpected ' + method);
+    });
+    assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    assert.deepEqual(conn.calls, [
+      { method: 'accesses.get', params: { includeExpired: true } },
+      { method: 'accesses.create', params: { type: 'app', name: 'bridge-mira-connect', permissions: exactPerms, expireAfter: CONNECTOR_ACCESS_EXPIRE_AFTER } }
+    ]);
+  });
+
+  it('[CA04] deletes expired, never-expiring and near-end leftovers, then creates the expiring one under the freed name', async () => {
+    const now = nowSeconds();
+    const accesses = [
+      { id: 'old', type: 'app', name: 'bridge-mira-connect', token: 'old', expires: now - 10, permissions: exactPerms },
+      { id: 'legacy', type: 'app', name: 'bridge-mira-connect-1a2b', token: 'legacy', permissions: exactPerms },
+      { id: 'ending', type: 'app', name: 'bridge-mira-connect-00ff', token: 'ending', expires: now + 60, permissions: exactPerms },
+      { id: 'gone', type: 'app', name: 'bridge-mira-connect-dead', token: 'gone', expires: now - 10, permissions: [{ streamId: '*', level: 'manage' }] },
+      // live and broader: not ours to remove
+      { id: 'broad', type: 'app', name: 'bridge-mira-connect-cccc', token: 'broad', permissions: [{ streamId: '*', level: 'manage' }] }
+    ];
+    const conn = fakeConnection((method, params) => {
+      if (method === 'accesses.get') return { accesses };
+      if (method === 'accesses.delete') return { accessDeletion: { id: params.id } };
+      if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
+      throw new Error('unexpected ' + method);
+    });
+    assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    assert.deepEqual(conn.calls.filter(c => c.method === 'accesses.delete').map(c => c.params.id), ['old', 'legacy', 'ending', 'gone']);
+    const create = conn.calls.find(c => c.method === 'accesses.create');
+    assert.equal(create.params.name, 'bridge-mira-connect');
+    assert.equal(create.params.expireAfter, CONNECTOR_ACCESS_EXPIRE_AFTER);
+    assert.equal(conn.calls.at(-1).method, 'accesses.create');
+  });
+
+  it('[CA05] a leftover delete is best-effort: an unknown one is gone, a refused one keeps its name taken', async () => {
+    const accesses = [
+      { id: 'refused', type: 'app', name: 'bridge-mira-connect', permissions: exactPerms },
+      { id: 'unknown', type: 'app', name: 'bridge-mira-connect-1a2b', permissions: exactPerms }
+    ];
+    const conn = fakeConnection((method, params) => {
+      if (method === 'accesses.get') return { accesses };
+      if (method === 'accesses.delete') return { error: { id: params.id === 'refused' ? 'forbidden' : 'unknown-resource' } };
+      if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
+      throw new Error('unexpected ' + method);
+    });
+    assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    const create = conn.calls.find(c => c.method === 'accesses.create');
+    assert.deepEqual(conn.calls.filter(c => c.method === 'accesses.delete').map(c => c.params.id), ['refused', 'unknown']);
+    // the refused one still holds the bare name
+    assert.match(create.params.name, /^bridge-mira-connect-[0-9a-f]{4}$/);
+  });
+
+  it('[CA06] a valid expiring access is reused: nothing deleted, nothing created', async () => {
+    const accesses = [
+      { id: 'v', type: 'app', name: 'bridge-mira-connect', apiEndpoint: 'https://valid@alice.core.test/', expires: nowSeconds() + 3000, permissions: exactPerms }
+    ];
+    const conn = fakeConnection((method) => {
+      if (method === 'accesses.get') return { accesses };
+      throw new Error('unexpected ' + method);
+    });
+    assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://valid@alice.core.test/');
+    assert.deepEqual(conn.calls.map(c => c.method), ['accesses.get']);
   });
 });
 
