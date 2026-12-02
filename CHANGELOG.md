@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [2.108.0] - 2026-12-02
+
+### Changed (data-model 4.73.0, CONVERSATION.md § A dated grid, "The printed day and month", R3, § Question codes; plan 128 C-8)
+
+- `cmcConversation.suggestedRowDays`: the year of a printed day and month chains from the nearest row before it that
+  has a day, on the same attachment, the rows in order (page, then row), whichever its page: her day when her `confirm`
+  counts and was kept, else the day pre-filled for that row in the same pass (printed or deduced); a row with no day
+  is passed over. With no such row, from `firstDay`, on the attachment of the first asked row only; else nothing. The
+  100-day bound applies to whichever day gives the year (2.107.1's 366 days from `firstDay`, which could never fail, is
+  gone), and the row must start after the last box of the row that gives the year (its asked box and proposed values).
+  After a drop, no other year and no row further up. Before (2.107.1), every row without a kept row directly above, a
+  page-2 row included, took the year from `firstDay`: a chart longer than a year got its later rows in its first year,
+  and a page-2 row ignored page 1's days. With an `answered` re-suggestion, her day, not the offered one, gives the
+  year to the rows after it. The doc comment no longer says a host may re-answer rows itself (R3: her app never sends a
+  `which-row-date` `confirm` by itself).
+- `cmcConversation.rowDayRefusal`: a dated row's span is its asked box and its proposed values, as the row's own
+  (before, its values only, so a dated row with no proposed value never blocked an overlap).
+- `cmcConversation.writeQuestion` refuses a second `is-this-yours` for the document while one exists, answered or not
+  (`invalid-item`, `question is-this-yours: the document has one`), as it refuses a second `which-row-date` for one row;
+  once it is gone (R10) it may be asked again. A contact's re-read must look for the existing one first.
+- Tests `[CNVW12]` (Fable's cases: a 15-row chart over two pages and two years, passed-over rows, the 100 days, the
+  anchor row's last box, attachments, no `firstDay`, a deduced link, an answered row), `[CNVW13]`, `[CNVW14]`; `[CNVW8]`
+  and `[CNVW11]` cases that relied on the page-local anchor or the 366 days updated.
+
 ## [2.107.1] - 2026-12-02
 
 ### Fixed (plan 128 C-8)

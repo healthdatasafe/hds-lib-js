@@ -1696,7 +1696,10 @@ function boxDay (r: GridRow, day: string, column: number): string {
   return dayOffset(day, column - (r.askedColumn ?? 1));
 }
 
-/** 4.72.0: a printed day and month more than this many days after her day for the row above's asked box is not pre-filled. */
+/**
+ * 4.72.0: a printed day and month more than this many days after her day for the row above's asked box is not pre-filled;
+ * 4.73.0: after the day that gives the year, whichever it is (a row before it, or `firstDay`).
+ */
 const MAX_PRINTED_GAP_DAYS = 100;
 
 /** A `which-row-date`'s `context.printedDate` (4.69.0), null when absent or not a day and month. */
@@ -1706,13 +1709,17 @@ function printedDateOf (q: QuestionView): { dayOfMonth: number; month: number } 
   return { dayOfMonth: p.dayOfMonth, month: p.month };
 }
 
-/** 2.107.1: with no kept row above, a printed day and month more than this many days after `firstDay` is not pre-filled. */
-const MAX_PRINTED_FROM_FIRST_DAY_DAYS = 366;
+/** A row's first and last boxes (its asked box and its proposed values), for her day of its asked box. */
+function rowSpan (r: GridRow, day: string): [string, string] {
+  const columns = [r.askedColumn ?? 1, ...r.values.map(v => v.item.content.grid.column as number)];
+  return [boxDay(r, day, Math.min(...columns)), boxDay(r, day, Math.max(...columns))];
+}
 
 /**
  * The day of a printed day and month (4.69.0, § A dated grid, "The printed day and month"): the first such date on or after
- * `from` (her day for the row above's asked box, else, 2.107.1, the chart's `firstDay`); null when that day does not exist
- * in the year found (a 29.02 in a year that is not a leap year, a misread 31.02). Never another year, never today's year.
+ * `from` (4.73.0: the day that gives the year, the nearest row before it with a day, else the chart's `firstDay`); null
+ * when that day does not exist in the year found (a 29.02 in a year that is not a leap year, a misread 31.02). Never
+ * another year, never today's year.
  */
 function printedRowDay (p: { dayOfMonth: number; month: number }, from: string): string | null {
   const monthDay = String(p.month).padStart(2, '0') + '-' + String(p.dayOfMonth).padStart(2, '0');
@@ -1729,9 +1736,10 @@ function printedRowDay (p: { dayOfMonth: number; month: number }, from: string):
  * the chart) for the first asked row of the first page. Only when the row above, on the same attachment and page, has her
  * `confirm` that counts and was kept (`checking` or `dated`), its last box has a part that was read, and the row would not
  * end after `today` (its asked box when it has no proposed value); never the day that was not kept. A pre-filled day is
- * never an answer: she saves it. With `answered` (2.102.0), also an answered row (`checking` or `dated`) none of whose
- * values is confirmed or written, when the rule now gives another day than hers (the row above changed): her app may then
- * offer the new day (a host that answers rows itself re-answers them); a row with a written value keeps its day.
+ * never an answer: she saves it (4.73.0, R3: her app never sends a `which-row-date` `confirm` by itself, whatever gave
+ * the day). With `answered` (2.102.0), also an answered row (`checking` or `dated`) none of whose values is confirmed or
+ * written, when the rule now gives another day than hers (the row above changed): her app may then offer the new day for
+ * her to save, never send it by itself; a row with a written value keeps its day.
  *
  * 2.106.0 (4.69.0, "The printed day and month"): a question with `context.printedDate` is pre-filled from it instead, and
  * only from it (it wins over the row above and over `firstDay`): its day and month in the year of the first such date on
@@ -1748,49 +1756,64 @@ function printedRowDay (p: { dayOfMonth: number; month: number }, from: string):
  * 2.107.1 (never today's year): with no kept row above, the year of a printed day and month comes from `firstDay`: the
  * first such date on or after it, and only when within 366 days of it (then the same drops). Without `firstDay`, nothing
  * is pre-filled from the printed date. Before, the latest such date not after `today` gave an older chart this year's dates.
+ *
+ * 2.108.0 (4.73.0, the year never from today): the year of a printed day and month comes from the nearest row before it
+ * that has a day, on the same attachment, the rows in order (page, then row), whichever its page: her day when its
+ * `confirm` counts and was kept, else the day pre-filled for it in this same pass (printed or deduced); a row with no day
+ * is passed over. With no such row, from `firstDay`, on the attachment of the first asked row only; else nothing. The 100
+ * days apply to whichever day gives the year, and the row must start after the last box of the row that gives it (its
+ * asked box and its proposed values). After a drop, no other year and no row further up.
  */
 export function suggestedRowDays (conv: DocumentConversation, opts: { today: string; firstDay?: string | null; answered?: boolean }): Record<string, string> {
   const out: Record<string, string> = {};
   const rows = gridRows(conv);
-  const asked = rows.filter(r => r.question != null);
-  const first = asked[0];
+  const first = rows.find(r => r.question != null);
+  const firstDay = opts.firstDay != null && ISO_DAY.test(opts.firstDay) ? opts.firstDay : null;
   // `answered` (2.102.0): also an answered row none of whose values is written, when the rule now gives another day (the row
   // above changed); a row with a written value keeps its day
   const resuggest = (r: GridRow): boolean => opts.answered === true && (r.state === 'checking' || r.state === 'dated') &&
     !r.values.some(v => v.writtenEventId != null || v.state === 'confirmed' || v.state === 'corrected');
-  for (const r of asked) {
-    if (r.state !== 'asked' && r.state !== 'day-not-kept' && !resuggest(r)) continue;
-    if (r.askedColumn == null) continue;
+  const kept = (x: GridRow): boolean => (x.state === 'checking' || x.state === 'dated') && x.day != null;
+  // 4.73.0: per attachment, the nearest row so far that has a day (hers, else pre-filled in this pass), and that day
+  const lastWithDay = new Map<string, { row: GridRow; day: string }>();
+  const suggest = (r: GridRow): string | null => {
+    if (r.question == null || r.askedColumn == null) return null;
+    if (r.state !== 'asked' && r.state !== 'day-not-kept' && !resuggest(r)) return null;
     const above = rows.find(x => x.attachmentId === r.attachmentId && x.page === r.page && x.row === r.row - 1);
-    const aboveKept = above != null && (above.state === 'checking' || above.state === 'dated') && above.day != null;
     const printed = printedDateOf(r.question as QuestionView);
     let day: string | null = null;
     if (printed != null) {
-      // 4.69.0: the printed day and month, the year from the row above's day; it wins over the deduction. 2.107.1: with no
-      // kept row above, the year from the chart's firstDay, and nothing when firstDay is unknown (never today's year)
-      const from = aboveKept ? (above as GridRow).day : null;
-      const anchor = from ?? (opts.firstDay != null && ISO_DAY.test(opts.firstDay) ? opts.firstDay : null);
-      if (anchor == null) continue;
+      // 4.69.0: the printed day and month; it wins over the deduction. 4.73.0: the year from the nearest row before it that
+      // has a day (same attachment, whichever its page), else firstDay on the first asked row's attachment; never today's
+      const prior = lastWithDay.get(String(r.attachmentId));
+      const anchor = prior?.day ?? (r.attachmentId === first?.attachmentId ? firstDay : null);
+      if (anchor == null) return null;
       day = printedRowDay(printed, anchor);
-      if (day == null || day === r.notKeptDay) continue;
-      const gap = Date.parse(day + 'T12:00:00Z') - Date.parse(anchor + 'T12:00:00Z');
-      // 4.72.0: a row is one cycle: a date more than 100 days after the row above's is misread, never a year to guess
-      if (from != null && gap > MAX_PRINTED_GAP_DAYS * DAY * 1000) continue;
-      // 2.107.1: within a year of the chart's first day
-      if (from == null && gap > MAX_PRINTED_FROM_FIRST_DAY_DAYS * DAY * 1000) continue;
+      if (day == null || day === r.notKeptDay) return null;
+      // 4.72.0, 4.73.0: a row is one cycle: a date more than 100 days after the day that gives the year is misread
+      if (Date.parse(day + 'T12:00:00Z') - Date.parse(anchor + 'T12:00:00Z') > MAX_PRINTED_GAP_DAYS * DAY * 1000) return null;
+      // 4.73.0: the row starts after the last box of the row that gives the year
+      if (prior != null && rowSpan(r, day)[0] <= rowSpan(prior.row, prior.day)[1]) return null;
     } else {
-      if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay)) day = dayOffset(opts.firstDay, r.askedColumn - 1);
+      if (r === first && firstDay != null) day = dayOffset(firstDay, r.askedColumn - 1);
       else {
-        if (!aboveKept || above == null || above.day == null || above.lastColumn == null || !above.lastRead) continue;
+        if (above == null || !kept(above) || above.day == null || above.lastColumn == null || !above.lastRead) return null;
         day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
       }
-      if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn ?? r.askedColumn) > opts.today) continue;
+      if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn ?? r.askedColumn) > opts.today) return null;
     }
     // an answered row: only when the rule gives another day than hers
-    if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day) continue;
+    if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day) return null;
     // 4.72.0: never a day her app would refuse (a box after today, a row overlapping the nearest dated row above or below)
-    if (rowDayRefusal(conv, (r.question as QuestionView).item.id, day, opts.today) != null) continue;
-    out[(r.question as QuestionView).item.id] = day;
+    if (rowDayRefusal(conv, (r.question as QuestionView).item.id, day, opts.today) != null) return null;
+    return day;
+  };
+  for (const r of rows) {
+    const day = suggest(r);
+    if (day != null) out[(r.question as QuestionView).item.id] = day;
+    // her day gives the year to the rows after it, else the day pre-filled now (an answered row re-suggested: still hers)
+    const has = kept(r) ? r.day as string : day;
+    if (has != null) lastWithDay.set(String(r.attachmentId), { row: r, day: has });
   }
   return out;
 }
@@ -1808,15 +1831,10 @@ export function rowDayRefusal (conv: DocumentConversation, questionId: string, d
   const r = rows.find(x => x.question?.item.id === questionId);
   if (r == null || r.askedColumn == null) return 'unknown-question';
   if (typeof day !== 'string' || !ISO_DAY.test(day) || Number.isNaN(Date.parse(day + 'T12:00:00Z'))) return 'invalid-day';
-  const columns = r.values.map(v => v.item.content.grid.column as number);
-  const from = boxDay(r, day, Math.min(r.askedColumn, ...columns));
-  const to = boxDay(r, day, Math.max(r.askedColumn, ...columns));
+  const [from, to] = rowSpan(r, day);
   if (to > today) return 'after-today';
-  const span = (x: GridRow): [string, string] | null => {
-    if (x.day == null || x.askedColumn == null || x.values.length === 0) return null;
-    const cs = x.values.map(v => v.item.content.grid.column as number);
-    return [boxDay(x, x.day, Math.min(...cs)), boxDay(x, x.day, Math.max(...cs))];
-  };
+  // 2.108.0: a dated row's span is its asked box and its proposed values, as the row's own (before, its values only)
+  const span = (x: GridRow): [string, string] | null => x.day == null || x.askedColumn == null ? null : rowSpan(x, x.day);
   const same = rows.filter(x => x !== r && x.attachmentId === r.attachmentId && x.page === r.page && (x.state === 'checking' || x.state === 'dated'));
   const above = same.filter(x => x.row < r.row).at(-1);
   const below = same.find(x => x.row > r.row);
@@ -2675,7 +2693,8 @@ export async function listConversationAlerts (connection: pryv.Connection, colle
 /**
  * Write one question on the person's `received` child, checked (schema, § Question codes; a `candidateId` must name
  * a proposed value of the same document on that child), with `clientData.related.<about>` (R1). The contact then
- * posts its `question` alert (`postConversationAlert`). Returns the event id.
+ * posts its `question` alert (`postConversationAlert`). Returns the event id. 2.108.0 (4.73.0): a second `is-this-yours`
+ * for the document is refused while one exists, answered or not, as a second `which-row-date` for one row is.
  */
 export async function writeQuestion (personConnection: pryv.Connection, streams: ConversationStreams, content: Record<string, any>): Promise<string> {
   const issues = checkConversationItem(content);
@@ -2703,6 +2722,8 @@ export async function writeQuestion (personConnection: pryv.Connection, streams:
       const rowOf = (c: any): string => [c.context?.anchor?.attachmentId, c.context?.anchor?.page, c.context?.grid?.row].join('|');
       if (conv.questions.some(q => q.code === QUESTION_CODES.WHICH_ROW_DATE && rowOf(q.item.content) === rowOf(content))) issues.push('question which-row-date: the row was asked');
     }
+    // 4.73.0: one is-this-yours per document while one exists, answered or not (asked again once R10 deleted it)
+    if (content.code === QUESTION_CODES.IS_THIS_YOURS && conv.questions.some(q => q.code === QUESTION_CODES.IS_THIS_YOURS)) issues.push('question is-this-yours: the document has one');
     const documentCode = DOCUMENT_CODES.has(content.code);
     const kind = documentCode ? 'proposed-document' : 'proposed-value';
     if (content.candidateId != null && !items.some(i => i.kind === kind && i.content.candidateId === content.candidateId)) {
