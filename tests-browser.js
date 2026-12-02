@@ -25528,8 +25528,8 @@ exports.Questionnaire = Questionnaire;
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.diffTemplateScope = exports.scopeHashMatches = exports.templateScopeHash = exports.templateScope = exports.isExistingStreamRef = exports.isCustomFieldDeclaration = exports.loadTemplateFromUrl = exports.loadTemplate = exports.isEmptyDef = exports.customFieldDeclarationToVirtualItem = exports.streamCustomFieldToVirtualItem = exports.resolveStreamCustomFieldDetailed = exports.resolveStreamCustomField = exports.buildStreamMap = exports.checkQuestionnaireCoverage = exports.Questionnaire = exports.Contact = exports.CollectorRequest = exports.Application = exports.AppClientAccount = exports.AppManagingAccount = exports.permissionView = exports.dataName = exports.legacyChatMessages = exports.legacyChatSource = exports.legacyChatStreams = exports.LEGACY_CHAT_TYPE = exports.collectItemLabels = exports.collectItemLabelsFromSections = exports.getSectionItemLabels = exports.offerStreamsToApiCalls = exports.offerStreamsToCreate = exports.HookOpenUrlError = exports.HookInitiateError = exports.UnresolvedVariableError = exports.executeDisconnect = exports.executeHook = exports.expand = exports.markConnectorDisconnected = exports.disconnectedStatusContent = exports.getOrCreateConnectorAccess = exports.connectorAccessRefusal = exports.syncStatusLeafFor = exports.connectorAccessName = exports.findConnectorAccesses = exports.connectorIdFromCmcAppCode = exports.connectorCmcAppCode = exports.CONNECTOR_STATUS_TYPE = exports.ensureBridgeAccess = exports.getOrCreateBridgeAccess = void 0;
-exports.APP_PRIVATE_PURPOSE = exports.DATASET_TEMPLATE_FORMAT = exports.withAppPrivatePermissions = exports.templateSource = exports.templateToFormSpec = exports.semverBump = exports.diffFormSpecWithTemplate = void 0;
+exports.templateScopeHash = exports.templateScope = exports.isExistingStreamRef = exports.isCustomFieldDeclaration = exports.loadTemplateFromUrl = exports.loadTemplate = exports.isEmptyDef = exports.customFieldDeclarationToVirtualItem = exports.streamCustomFieldToVirtualItem = exports.resolveStreamCustomFieldDetailed = exports.resolveStreamCustomField = exports.buildStreamMap = exports.checkQuestionnaireCoverage = exports.Questionnaire = exports.Contact = exports.CollectorRequest = exports.Application = exports.AppClientAccount = exports.AppManagingAccount = exports.permissionView = exports.dataName = exports.legacyChatMessages = exports.legacyChatSource = exports.legacyChatStreams = exports.LEGACY_CHAT_TYPE = exports.collectItemLabels = exports.collectItemLabelsFromSections = exports.getSectionItemLabels = exports.offerStreamsToApiCalls = exports.offerStreamsToCreate = exports.HookOpenUrlError = exports.HookInitiateError = exports.UnresolvedVariableError = exports.executeDisconnect = exports.executeHook = exports.expand = exports.markConnectorDisconnected = exports.disconnectedStatusContent = exports.getOrCreateConnectorAccess = exports.connectorAccessRefusal = exports.syncStatusLeafFor = exports.connectorAccessName = exports.findConnectorAccesses = exports.connectorIdFromCmcAppCode = exports.connectorCmcAppCode = exports.CONNECTOR_ACCESS_REUSE_MIN_SECONDS = exports.CONNECTOR_ACCESS_EXPIRE_AFTER = exports.CONNECTOR_STATUS_TYPE = exports.ensureBridgeAccess = exports.getOrCreateBridgeAccess = void 0;
+exports.APP_PRIVATE_PURPOSE = exports.DATASET_TEMPLATE_FORMAT = exports.withAppPrivatePermissions = exports.templateSource = exports.templateToFormSpec = exports.semverBump = exports.diffFormSpecWithTemplate = exports.diffTemplateScope = exports.scopeHashMatches = void 0;
 const AppManagingAccount_ts_1 = __webpack_require__(/*! ./AppManagingAccount.js */ "./ts/appTemplates/AppManagingAccount.ts");
 Object.defineProperty(exports, "AppManagingAccount", ({ enumerable: true, get: function () { return AppManagingAccount_ts_1.AppManagingAccount; } }));
 const AppClientAccount_ts_1 = __webpack_require__(/*! ./AppClientAccount.js */ "./ts/appTemplates/AppClientAccount.ts");
@@ -25548,6 +25548,8 @@ Object.defineProperty(exports, "ensureBridgeAccess", ({ enumerable: true, get: f
 // Catalogue connectors: matching rule, connector access, status; hook executor; offer streams.
 var connectors_ts_1 = __webpack_require__(/*! ./connectors.js */ "./ts/appTemplates/connectors.ts");
 Object.defineProperty(exports, "CONNECTOR_STATUS_TYPE", ({ enumerable: true, get: function () { return connectors_ts_1.CONNECTOR_STATUS_TYPE; } }));
+Object.defineProperty(exports, "CONNECTOR_ACCESS_EXPIRE_AFTER", ({ enumerable: true, get: function () { return connectors_ts_1.CONNECTOR_ACCESS_EXPIRE_AFTER; } }));
+Object.defineProperty(exports, "CONNECTOR_ACCESS_REUSE_MIN_SECONDS", ({ enumerable: true, get: function () { return connectors_ts_1.CONNECTOR_ACCESS_REUSE_MIN_SECONDS; } }));
 Object.defineProperty(exports, "connectorCmcAppCode", ({ enumerable: true, get: function () { return connectors_ts_1.connectorCmcAppCode; } }));
 Object.defineProperty(exports, "connectorIdFromCmcAppCode", ({ enumerable: true, get: function () { return connectors_ts_1.connectorIdFromCmcAppCode; } }));
 Object.defineProperty(exports, "findConnectorAccesses", ({ enumerable: true, get: function () { return connectors_ts_1.findConnectorAccesses; } }));
@@ -26011,7 +26013,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.CONNECTOR_STATUS_TYPE = void 0;
+exports.CONNECTOR_ACCESS_REUSE_MIN_SECONDS = exports.CONNECTOR_ACCESS_EXPIRE_AFTER = exports.CONNECTOR_STATUS_TYPE = void 0;
 exports.connectorCmcAppCode = connectorCmcAppCode;
 exports.connectorIdFromCmcAppCode = connectorIdFromCmcAppCode;
 exports.findConnectorAccesses = findConnectorAccesses;
@@ -26124,20 +26126,86 @@ function grantedStreamPermissions(access) {
     });
 }
 /**
- * Whether an existing access may stand in as the connector access: type `app`,
- * not expired, granting exactly `read` on the leaf and nothing else. Returns why
- * not, or null when it may.
+ * Lifetime of the connector access, in seconds (`expireAfter` at create): one
+ * hour. The access is read once, by the connector's `hook.initiate` right after
+ * it is handed over (bridge-mira `/initiate` keeps only the username, in an
+ * OAuth state that lives 10 minutes; `authReturn` and the CMC invite after it
+ * never use the access). An hour covers that window and a few retries on the
+ * same access, and bounds what an abandoned connect leaves on the account.
  */
-function connectorAccessRefusal(access, leafStreamId, nowSeconds = Date.now() / 1000) {
-    if (access.type !== 'app')
-        return `type is ${String(access.type)}`;
-    if (typeof access.expires === 'number' && access.expires <= nowSeconds)
-        return 'expired';
+exports.CONNECTOR_ACCESS_EXPIRE_AFTER = 60 * 60;
+/**
+ * Least lifetime left, in seconds, for an existing connector access to be
+ * reused: the bridge's 10-minute OAuth state. One closer to its end is
+ * replaced, so a reused access never dies while the connect it starts is open.
+ */
+exports.CONNECTOR_ACCESS_REUSE_MIN_SECONDS = 10 * 60;
+function permissionsRefusal(access, leafStreamId) {
     const perms = grantedStreamPermissions(access);
     if (perms.length !== 1 || perms[0].streamId !== leafStreamId || perms[0].level !== 'read') {
         return 'permissions are not exactly read on ' + leafStreamId + ': ' + perms.map((p) => `${p.streamId}:${p.level}`).join(', ');
     }
     return null;
+}
+function isExpired(access, nowSeconds) {
+    return typeof access.expires === 'number' && access.expires <= nowSeconds;
+}
+/** Expiring, with at least `CONNECTOR_ACCESS_REUSE_MIN_SECONDS` left. */
+function hasReusableLifetime(access, nowSeconds) {
+    return typeof access.expires === 'number' && access.expires - nowSeconds >= exports.CONNECTOR_ACCESS_REUSE_MIN_SECONDS;
+}
+/**
+ * Whether an existing access may stand in as the connector access: type `app`,
+ * granting exactly `read` on the leaf and nothing else, expiring, with at least
+ * `CONNECTOR_ACCESS_REUSE_MIN_SECONDS` left. Returns why not, or null when it may.
+ */
+function connectorAccessRefusal(access, leafStreamId, nowSeconds = Date.now() / 1000) {
+    if (access.type !== 'app')
+        return `type is ${String(access.type)}`;
+    if (isExpired(access, nowSeconds))
+        return 'expired';
+    const perms = permissionsRefusal(access, leafStreamId);
+    if (perms != null)
+        return perms;
+    if (typeof access.expires !== 'number')
+        return 'never expires';
+    if (!hasReusableLifetime(access, nowSeconds))
+        return 'expires in less than ' + exports.CONNECTOR_ACCESS_REUSE_MIN_SECONDS + ' s';
+    return null;
+}
+/**
+ * A leftover of an earlier connect, to delete: expired (it grants nothing, it
+ * only keeps its name), or a connector access proper (`app`, exactly `read` on
+ * the leaf) that never expires (created before connector accesses expired) or is near its end. A
+ * live access granting anything else is not ours to remove.
+ */
+function isStaleConnectorAccess(access, leafStreamId, nowSeconds) {
+    if (isExpired(access, nowSeconds))
+        return true;
+    return access.type === 'app' && permissionsRefusal(access, leafStreamId) == null && !hasReusableLifetime(access, nowSeconds);
+}
+/**
+ * Delete the stale leftovers among `accesses`, best-effort: returns the ones
+ * still there (a failed delete is logged and its name stays taken).
+ */
+async function deleteStaleConnectorAccesses(connection, accesses, leafStreamId, nowSeconds) {
+    const kept = [];
+    for (const access of accesses) {
+        if (access.id == null || !isStaleConnectorAccess(access, leafStreamId, nowSeconds)) {
+            kept.push(access);
+            continue;
+        }
+        try {
+            await apiOne(connection, 'accesses.delete', { id: access.id });
+        }
+        catch (err) {
+            if (err.id !== 'unknown-resource') {
+                logger.warn(`connectors: could not delete the stale access "${access.name}" (${access.id}): ${err.message}`);
+                kept.push(access);
+            }
+        }
+    }
+    return kept;
 }
 function escapeRegExp(text) {
     return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -26184,16 +26252,24 @@ function freeConnectorAccessName(taken, baseName) {
  * leaf. This, never the personal token, is what a first connect hands the
  * connector's hook. The leaf must exist (provision it first).
  *
+ * The access expires `CONNECTOR_ACCESS_EXPIRE_AFTER` seconds after it is
+ * created: nothing reads it once the connector's `hook.initiate` has run, so an
+ * abandoned or finished connect leaves nothing that lasts (B-2026-11-19-27).
+ *
  * Idempotent across retries: an existing `<id>-connect[-<4 hex>]` access granting
- * exactly that is reused. One that grants anything else, is expired or is not
- * `app` is left alone and its endpoint is sent nowhere; a new access is created
- * beside it (`<id>-connect-<4 hex>` when the bare name is taken).
+ * exactly that, with at least `CONNECTOR_ACCESS_REUSE_MIN_SECONDS` left, is
+ * reused. Leftovers are deleted first, best-effort: an expired one, and one
+ * granting exactly that which never expires (created before this rule) or is
+ * near its end. A live one that grants anything else or is not `app` is left alone
+ * and its endpoint is sent nowhere; a new access is created beside it
+ * (`<id>-connect-<4 hex>` when the bare name is taken).
  *
  * @param connection the user's personal connection
  */
 async function getOrCreateConnectorAccess(connection, catalogueId, leafStreamId) {
     const baseName = connectorAccessName(catalogueId);
-    const existing = await listConnectorAccesses(connection, baseName);
+    const listed = await listConnectorAccesses(connection, baseName);
+    const existing = await deleteStaleConnectorAccesses(connection, listed, leafStreamId, Date.now() / 1000);
     const exact = firstExact(existing, baseName, leafStreamId);
     if (exact != null)
         return apiEndpointOf(connection, exact);
@@ -26201,7 +26277,8 @@ async function getOrCreateConnectorAccess(connection, catalogueId, leafStreamId)
         const res = await apiOne(connection, 'accesses.create', {
             type: 'app',
             name,
-            permissions: [{ streamId: leafStreamId, level: 'read' }]
+            permissions: [{ streamId: leafStreamId, level: 'read' }],
+            expireAfter: exports.CONNECTOR_ACCESS_EXPIRE_AFTER
         });
         return apiEndpointOf(connection, res.access ?? {});
     };
@@ -59953,12 +60030,18 @@ describe('[CONN] connectors: matching rule', function () {
 describe('[CONA] connectors: connector access', function () {
   const LEAF = 'sync-status-mira';
 
-  it('[CA01] refuses anything but exactly read on the leaf (core-injected entries ignored)', () => {
-    const ok = { id: 'x', type: 'app', permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }, { feature: 'selfRevoke', setting: 'forbidden' }] };
+  const nowSeconds = () => Date.now() / 1000;
+  const exactPerms = [{ streamId: LEAF, level: 'read' }];
+
+  it('[CA01] refuses anything but exactly read on the leaf (core-injected entries ignored), expiring with time left', () => {
+    const ok = { id: 'x', type: 'app', expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER, permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }, { feature: 'selfRevoke', setting: 'forbidden' }] };
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)(ok, LEAF, NOW), null);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, type: 'shared' }, LEAF, NOW), /type is shared/);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: NOW - 1 }, LEAF, NOW), 'expired');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, permissions: [{ streamId: LEAF, level: 'manage' }] }, LEAF, NOW), /not exactly read/);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: null }, LEAF, NOW), 'never expires');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_REUSE_MIN_SECONDS - 1 }, LEAF, NOW), /expires in less than/);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_REUSE_MIN_SECONDS }, LEAF, NOW), null);
   });
 
   it('[CA02] reuses an exact access, never a broader one, and creates beside a refused one', async () => {
@@ -59974,10 +60057,78 @@ describe('[CONA] connectors: connector access', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(endpoint, 'https://fresh@alice.core.test/');
     const create = conn.calls.find(c => c.method === 'accesses.create');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match(create.params.name, /^bridge-mira-connect-[0-9a-f]{4}$/);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(create.params.permissions, [{ streamId: LEAF, level: 'read' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(create.params.permissions, exactPerms);
 
-    accesses.push({ id: 'e', type: 'app', name: 'bridge-mira-connect-00ff', apiEndpoint: 'https://exact@alice.core.test/', permissions: [{ streamId: LEAF, level: 'read' }] });
+    accesses.push({ id: 'e', type: 'app', name: 'bridge-mira-connect-00ff', apiEndpoint: 'https://exact@alice.core.test/', expires: nowSeconds() + 3000, permissions: exactPerms });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://exact@alice.core.test/');
+  });
+
+  it('[CA03] a new access carries expireAfter (one hour), read with expired ones listed', async () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER, 3600);
+    const conn = fakeConnection((method, params) => {
+      if (method === 'accesses.get') return { accesses: [] };
+      if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
+      throw new Error('unexpected ' + method);
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls, [
+      { method: 'accesses.get', params: { includeExpired: true } },
+      { method: 'accesses.create', params: { type: 'app', name: 'bridge-mira-connect', permissions: exactPerms, expireAfter: _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER } }
+    ]);
+  });
+
+  it('[CA04] deletes expired, never-expiring and near-end leftovers, then creates the expiring one under the freed name', async () => {
+    const now = nowSeconds();
+    const accesses = [
+      { id: 'old', type: 'app', name: 'bridge-mira-connect', token: 'old', expires: now - 10, permissions: exactPerms },
+      { id: 'legacy', type: 'app', name: 'bridge-mira-connect-1a2b', token: 'legacy', permissions: exactPerms },
+      { id: 'ending', type: 'app', name: 'bridge-mira-connect-00ff', token: 'ending', expires: now + 60, permissions: exactPerms },
+      { id: 'gone', type: 'app', name: 'bridge-mira-connect-dead', token: 'gone', expires: now - 10, permissions: [{ streamId: '*', level: 'manage' }] },
+      // live and broader: not ours to remove
+      { id: 'broad', type: 'app', name: 'bridge-mira-connect-cccc', token: 'broad', permissions: [{ streamId: '*', level: 'manage' }] }
+    ];
+    const conn = fakeConnection((method, params) => {
+      if (method === 'accesses.get') return { accesses };
+      if (method === 'accesses.delete') return { accessDeletion: { id: params.id } };
+      if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
+      throw new Error('unexpected ' + method);
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls.filter(c => c.method === 'accesses.delete').map(c => c.params.id), ['old', 'legacy', 'ending', 'gone']);
+    const create = conn.calls.find(c => c.method === 'accesses.create');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(create.params.name, 'bridge-mira-connect');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(create.params.expireAfter, _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(conn.calls.at(-1).method, 'accesses.create');
+  });
+
+  it('[CA05] a leftover delete is best-effort: an unknown one is gone, a refused one keeps its name taken', async () => {
+    const accesses = [
+      { id: 'refused', type: 'app', name: 'bridge-mira-connect', permissions: exactPerms },
+      { id: 'unknown', type: 'app', name: 'bridge-mira-connect-1a2b', permissions: exactPerms }
+    ];
+    const conn = fakeConnection((method, params) => {
+      if (method === 'accesses.get') return { accesses };
+      if (method === 'accesses.delete') return { error: { id: params.id === 'refused' ? 'forbidden' : 'unknown-resource' } };
+      if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
+      throw new Error('unexpected ' + method);
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    const create = conn.calls.find(c => c.method === 'accesses.create');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls.filter(c => c.method === 'accesses.delete').map(c => c.params.id), ['refused', 'unknown']);
+    // the refused one still holds the bare name
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match(create.params.name, /^bridge-mira-connect-[0-9a-f]{4}$/);
+  });
+
+  it('[CA06] a valid expiring access is reused: nothing deleted, nothing created', async () => {
+    const accesses = [
+      { id: 'v', type: 'app', name: 'bridge-mira-connect', apiEndpoint: 'https://valid@alice.core.test/', expires: nowSeconds() + 3000, permissions: exactPerms }
+    ];
+    const conn = fakeConnection((method) => {
+      if (method === 'accesses.get') return { accesses };
+      throw new Error('unexpected ' + method);
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://valid@alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls.map(c => c.method), ['accesses.get']);
   });
 });
 
