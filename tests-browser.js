@@ -28338,12 +28338,13 @@ exports.ERROR_CODES = { NO_ATTACHMENT: 'no-attachment', WRITE_FAILED: 'write-fai
 /**
  * Why a document is on hold (data-model 4.60.0, `task-status.holdCode`, with `on-hold` only). `DAILY_LIMIT`: a reading
  * limit (hers or everyone's) that resets at least once per 24 h, no day or hour promised; `BUSY`: the reading service is
- * busy or briefly unavailable; `PAUSED`: reading paused, no time promised. Several reasons: the longest wins
- * (`HOLD_CODE_ORDER`). A document that needs more than a whole limit is never `DAILY_LIMIT`.
+ * busy or briefly unavailable; `PAUSED`: reading paused, no time promised; `MONTHLY_LIMIT` (4.67.0): a monthly reading
+ * allowance of her account, reset with the calendar month, no hour promised. Several reasons: the longest wins
+ * (`HOLD_CODE_ORDER`). A document that needs more than a whole limit is never `DAILY_LIMIT` or `MONTHLY_LIMIT`.
  */
-exports.HOLD_CODES = { DAILY_LIMIT: 'daily-limit', BUSY: 'busy', PAUSED: 'paused' };
+exports.HOLD_CODES = { DAILY_LIMIT: 'daily-limit', MONTHLY_LIMIT: 'monthly-limit', BUSY: 'busy', PAUSED: 'paused' };
 /** The hold codes from the longest wait to the shortest: a document waiting for several reasons gives the first */
-exports.HOLD_CODE_ORDER = [exports.HOLD_CODES.PAUSED, exports.HOLD_CODES.DAILY_LIMIT, exports.HOLD_CODES.BUSY];
+exports.HOLD_CODE_ORDER = [exports.HOLD_CODES.PAUSED, exports.HOLD_CODES.MONTHLY_LIMIT, exports.HOLD_CODES.DAILY_LIMIT, exports.HOLD_CODES.BUSY];
 /**
  * The hold code of a `task-status` alert, read tolerantly (4.60.0): null unless its status is `on-hold` and it carries a
  * code; a code this version does not know is returned as it is (her app shows its generic on-hold text for it).
@@ -54793,7 +54794,11 @@ describe('[CNV] cmcConversation', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf({ hds: { ...hold, status: 'reading' } }), null, 'ignored on any other status');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf({ hds: { kind: 'task-status', about: DOC, status: 'on-hold', attempt: 1 } }), null);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf(null), null);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.HOLD_CODE_ORDER], ['paused', 'daily-limit', 'busy']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.HOLD_CODE_ORDER], ['paused', 'monthly-limit', 'daily-limit', 'busy']);
+      // 4.67.0: monthly-limit, a code like the others
+      const monthly = { ...hold, holdCode: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.HOLD_CODES.MONTHLY_LIMIT };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds(monthly), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.holdCodeOf({ hds: monthly }), 'monthly-limit');
     });
 
     it('[CNV10c] notRead is a count a contact may post (4.36.0)', () => {
