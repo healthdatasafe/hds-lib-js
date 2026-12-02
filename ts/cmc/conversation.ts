@@ -312,8 +312,9 @@ export function buildConversationAlertContent (hds: Record<string, unknown>): Re
 
 /**
  * Pure part of `listConversationAlerts`: the conversation alerts, oldest first, a duplicate (two devices) kept once
- * per direction, keyed as CUSTOM-FIELDS-AND-SYSTEM.md says: `task-status` by (about, attempt, status), `notice` by
- * (code, about), `question` and `answer` by eventId, `proposed-values` by about (a wake-up).
+ * per direction, keyed as CUSTOM-FIELDS-AND-SYSTEM.md says: `task-status` by (about, attempt, status, progress.step,
+ * progress.done) (the last two from data-model 4.69.0), `notice` by (code, about), `question` and `answer` by eventId,
+ * `proposed-values` by about (a wake-up). Of two alerts with one key, the latest by time is kept (4.69.0).
  */
 export function parseConversationAlerts (events: Array<{ id: string; type: string; time?: number; content?: Record<string, any> | null }>): ConversationAlert[] {
   const kinds = new Set<string>(Object.values(CONVERSATION_ALERT_KINDS));
@@ -332,12 +333,10 @@ export function parseConversationAlerts (events: Array<{ id: string; type: strin
     const key = direction + ':' + alertKey(hds);
     const alert: ConversationAlert = { alertEventId: e.id, kind: hds.kind, hds, time: e.time ?? 0, direction, from };
     const earlier = byKey.get(key);
-    if (earlier != null) {
-      // a `task-status` repeated later (a restarted contact reusing an attempt) is the newer state (R4), and a notice
-      // repeated later is the one of a later read (4.45.0): keep the latest
-      if (hds.kind !== 'task-status' && hds.kind !== 'notice') continue;
-      out[earlier] = null;
-    }
+    // of two alerts with one key the latest by time is kept (4.69.0): a `task-status` repeated later (a restarted contact
+    // reusing an attempt, a document shared again after an error) is the newer state (R4), a notice repeated later is the
+    // one of a later read (4.45.0)
+    if (earlier != null) out[earlier] = null;
     byKey.set(key, out.length);
     out.push(alert);
   }
@@ -359,7 +358,8 @@ export function parseConversationAlerts (events: Array<{ id: string; type: strin
 
 function alertKey (hds: Record<string, any>): string {
   switch (hds.kind) {
-    case 'task-status': return ['task-status', hds.about, hds.attempt, hds.status].join('|');
+    // 4.69.0: a reading's progress is part of the key (both absent without `progress`), so each step of one attempt shows
+    case 'task-status': return ['task-status', hds.about, hds.attempt, hds.status, hds.progress?.step ?? '', hds.progress?.done ?? ''].join('|');
     case 'notice': return ['notice', hds.code, hds.about ?? ''].join('|');
     case 'proposed-values': return ['proposed-values', hds.about].join('|');
     default: return [hds.kind, hds.eventId].join('|');

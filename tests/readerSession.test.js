@@ -174,4 +174,30 @@ describe('[RSC] the Reader session clients', function () {
     assert.throws(() => rs.sessionClient({ baseUrl: 'https://reader.example', key: '' }), (e) => e.innerObject.reason === 'bad-options');
     await assert.rejects(c.draft('', 'd1'), (e) => e.innerObject.reason === 'bad-request');
   });
+
+  it('[RSC4] bytes from another realm (an iframe, a worker, a test DOM) are sent; anything that is not bytes is bad-request (B-2026-12-02-14)', async () => {
+    const { fetch, seen } = fakeServer({ 'POST /sessions/s1/documents': () => [200, env('prepared', { documents: [] })] });
+    const c = rs.sessionClient({ baseUrl: 'https://reader.example', key: KEY, fetch, pollMs: 0 });
+    const foreign = otherRealm();
+    const u8 = foreign('new Uint8Array([37, 80, 68, 70])');
+    assert.ok(!(u8 instanceof Uint8Array), 'the test needs a Uint8Array of another realm');
+    const PDF = new Uint8Array([37, 80, 68, 70]);
+    for (const bytes of [u8, foreign('new Uint8Array([37, 80, 68, 70]).buffer'), foreign('new DataView(new Uint8Array([0, 37, 80, 68, 70, 0]).buffer, 1, 4)')]) {
+      assert.strictEqual((await c.submit('s1', { bytes, mediaType: 'application/pdf' })).status, 'prepared');
+      assert.deepStrictEqual(seen.at(-1).body, PDF);
+    }
+    for (const bytes of [undefined, '%PDF', [37, 80, 68, 70], { length: 4 }]) {
+      await assert.rejects(c.submit('s1', { bytes, mediaType: 'application/pdf' }), (e) => e.innerObject.reason === 'bad-request');
+    }
+    assert.strictEqual(seen.length, 3);
+  });
 });
+
+/** Evaluates code in another realm: node's `vm`, or a same-origin iframe in the browser suite. */
+function otherRealm () {
+  const vm = globalThis.process?.getBuiltinModule?.('node:vm');
+  if (vm != null) { const ctx = vm.createContext({}); return (code) => vm.runInContext(code, ctx); }
+  const frame = document.createElement('iframe');
+  document.body.appendChild(frame);
+  return (code) => frame.contentWindow.eval(code);
+}

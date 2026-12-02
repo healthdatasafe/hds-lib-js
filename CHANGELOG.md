@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.105.0] - 2026-12-02
+
+### Fixed
+
+- `readerSession.sessionClient().submit` (B-2026-12-02-14): bytes made in another realm (an iframe, a worker, a test
+  DOM's `TextEncoder`) were refused with `bad-request`, because of `instanceof Uint8Array`. Any typed array, `DataView`
+  or `ArrayBuffer` of any realm is now sent (`ArrayBuffer.isView`, the `ArrayBuffer` tag); anything else is still
+  `bad-request`. Type `bytes: ArrayBufferView | ArrayBuffer`. Test `[RSC4]`.
+- `cmcConversation.parseConversationAlerts` (data-model 4.69.0, CUSTOM-FIELDS-AND-SYSTEM.md): the `task-status`
+  duplicate key adds `progress.step` and `progress.done` (absent without `progress`), so each step of a reading's
+  progress in one attempt shows; a true duplicate (two devices) still shows once. Of two alerts with one key the latest
+  by `time` is kept for every kind (before, `question`, `answer` and `proposed-values` kept the first). Tests `[CNV12]`,
+  `[CNV12b]`.
+
 ## [2.104.1] - 2026-12-02
 
 ### Fixed
