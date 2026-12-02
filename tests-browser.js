@@ -33690,8 +33690,9 @@ function sameBox(a, b) {
  * grid (with `grid` and `anchor`), open or skipped, not changed since `shownAt`, the conversation not `not-mine`; the
  * engine that placed the box is vouched for (the box is its claim); the value passes `checkValueProposal`; `time` is
  * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day. Since 2.101.0
- * (data-model 4.66.0) the box's row must have her day, kept by the contact (`gridRows`: `checking` or `dated`), else
- * `row-not-dated`, and `time` is that day by the box's column, else `day-differs`.
+ * (data-model 4.66.0) a box of an asked row needs her day, kept by the contact (`gridRows`: `checking` or `dated`), else
+ * `row-not-dated`, and `time` is that day by the box's column, else `day-differs`; a row with no question keeps the
+ * caller's day (2.103.1).
  */
 function enteredRefusal(conv, entry, params) {
     const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
@@ -33718,9 +33719,13 @@ function enteredRefusal(conv, entry, params) {
     const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== 'not-read' && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
     if (read != null && read.item.content.proposal.time !== t)
         return 'day-differs';
-    // 4.66.0: the box's row must have her day, kept by the contact; the day is that day by the box's column
+    // 4.66.0: a box of an asked row needs her day, kept by the contact; the day is that day by the box's column. A row with no
+    // question (nothing read in it to date, or its question gone after `done`) keeps the caller's day, as before 2.101.0
+    // (2.103.1: a chart read with every box not-read could not be sent at all, Easy-Monitor 2026-12-02)
     const row = (0, conversation_ts_1.gridRows)(conv).find(r => r.values.includes(pv));
-    if (row == null || row.question == null || (row.state !== 'checking' && row.state !== 'dated') || row.day == null || row.askedColumn == null)
+    if (row == null || row.question == null)
+        return null;
+    if ((row.state !== 'checking' && row.state !== 'dated') || row.day == null || row.askedColumn == null)
         return 'row-not-dated';
     if (t !== Date.parse(row.day + 'T12:00:00Z') / 1000 + (c.grid.column - row.askedColumn) * DAY_S)
         return 'day-differs';
@@ -58837,7 +58842,9 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'n-6', time: D + 86400 }), p), null);
       // 2.101.0: box 5 by its column is D; the row's day not given, skipped or handed back: refused
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ time: D - 86400 }), p), 'day-differs');
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, questions: [] }, entry(), p), 'row-not-dated');
+      // 2.103.1: a row with no question (nothing read in it, or its question gone after done): the caller's day, as before 2.101.0
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, questions: [] }, entry(), p), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, questions: [] }, entry({ time: D - 86400 }), p), null);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, questions: [{ ...q2, state: 'skipped', answer: null }], answers: [] }, entry(), p), 'row-not-dated');
       const handedBack = { ...q2, item: { ...q2.item, modified: 30 }, state: 'open', answer: null };
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, questions: [handedBack] }, entry(), p), 'row-not-dated');
