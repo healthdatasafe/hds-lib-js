@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [2.104.0] - 2026-12-02
+
+### Added (data-model 4.69.0, plan 128 C-8, C-9, C-10)
+
+- `cmcConversation`: a `which-row-date` may carry `context.printedDate` (`{ dayOfMonth, month }`, the asked box's written
+  date, no year) and, once handed back, `context.mismatches`; a `not-read` box may carry `mismatch` (refused on any other
+  value); one mismatch per column. `rewriteQuestion(…, mismatches?)` sets them on the rewrite (the content unchanged but
+  for `context.mismatches`, checked). `rowMismatchesOf(conv, questionId)`: the mismatches to show, only while the voided
+  `confirm` is her latest answer. Type `RowMismatch`.
+- `cmcConversation`: `task-status.progress` `{ step, done?, total? }` in the alert schema copy, with `reading` only;
+  `grid-found` carries `total`, `rows-read` `done` and `total`, `done` below `total`. `PROGRESS_STEPS`, `progressOf(alert)`
+  (tolerant reader). `ERROR_CODES.NOT_ACCEPTED` (`not-accepted`).
+- `corrections`: kind `annotate` (a remark on an entry): `CORRECTION_KINDS`, `checkCorrection` (`entryId`,
+  `entryModified` and a 1 to 4000 character `comment` required, no `corrected`, no grid or `hdsExtraction`),
+  `buildCorrection` takes the entry, `correctionState` never `applied` (`open`, `outdated`, `entry-gone`).
+  `isApplicable(correction)` (change, add, remove only) and `isAnnotation(correction)`: a remark is never offered to apply
+  and never counted as a correction.
+- `cmcHandOver.annotationOfEntry(entry, { streamId, authorRole, itemKey, comment, markdown?, source?, box? })`: the
+  `annotate` for one of her entries, `about` and the anchor on her attachment from `source`.
+- Tests `[CNVW7]`, `[CNVP1]`, `[CORR-BLD-5]`, `[CORR-STA-6]`, `[HOV-C10]`.
+
 ## [2.103.2] - 2026-12-02
 
 ### Fixed
