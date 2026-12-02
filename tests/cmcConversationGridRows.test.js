@@ -1,0 +1,184 @@
+/**
+ * Data-model 4.66.0 (plan 128 D84, C-5): a dated grid read in one pass. Undated values, the rows' states, the pre-filled
+ * day of a row, a day refused before sending, a day handed back by the contact, and the writer's checks. Needs the
+ * published pack (HDS_TEST_MODEL_BASE to override) for the schema checks.
+ */
+import { assert } from './test-utils/deps-node.js';
+import { cmcConversation as cv } from '../ts/index.ts';
+import { getModel } from '../ts/HDSModel/HDSModelInitAndSingleton.ts';
+
+const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
+const DOC = 'ckdoc0000001';
+const DAY = 86400;
+const noon = (day) => Date.parse(day + 'T12:00:00Z') / 1000;
+const X = { engine: 'hds-reader', engineVersion: '0.51.0', kbVersion: '0.4.0', backend: 'bedrock:sonnet' };
+const box = (column, row = 1, page = 1) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page, bbox: [column * 2.5, 10 + row * 12, 2.5, 12] } });
+const proposal = (time) => ({ itemKey: 'fertility-cycles-peak-day', type: 'activity/plain', content: null, ...(time == null ? {} : { time, clientData: { hdsTimePrecision: 'day' } }) });
+const value = (column, row = 1, time = null, page = 1) => ({ kind: 'proposed-value', about: DOC, candidateId: `c-${page}-${row}-${column}${time == null ? '' : '-' + time}`, printed: { label: String(column), value: 'P' }, ...box(column, row, page), proposal: proposal(time), status: 'check', extraction: X });
+const notRead = (column, row = 1, page = 1) => ({ kind: 'proposed-value', about: DOC, candidateId: `n-${page}-${row}-${column}`, printed: { label: String(column) }, ...box(column, row, page), status: 'unmapped', reason: 'not-read', extraction: X });
+const rowDate = (row = 1, column = 1, page = 1) => ({ kind: 'question', about: DOC, code: 'which-row-date', context: box(column, row, page) });
+const item = (id, kind, content, created = 10, modified = created) => ({ id, kind, about: DOC, direction: kind === 'answer' ? 'sent' : 'received', content, created, modified, time: created });
+const confirm = (id, q, day, created = 20) => item(id, 'answer', { kind: 'answer', inReplyTo: q, about: DOC, action: 'confirm', time: noon(day), timePrecision: 'day' }, created);
+const skip = (id, q, created = 20) => item(id, 'answer', { kind: 'answer', inReplyTo: q, about: DOC, action: 'skip' }, created);
+/** A row of `n` boxes from column 1, undated; the last one `not-read` when `lastNotRead`. */
+const undatedRow = (row, n, lastNotRead = false, page = 1) => Array.from({ length: n }, (_, i) => item(`v-${page}-${row}-${i + 1}`, 'proposed-value', lastNotRead && i === n - 1 ? notRead(i + 1, row, page) : value(i + 1, row, null, page)));
+const datedRow = (row, n, day, page = 1) => Array.from({ length: n }, (_, i) => item(`d-${page}-${row}-${i + 1}`, 'proposed-value', value(i + 1, row, noon(day) + i * DAY, page), 30));
+const TODAY = '2026-12-01';
+
+describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
+  it('[CNVW1] undated values: what they are; gridRows states asked, checking, dated, set-aside, day not kept, unasked', () => {
+    assert.strictEqual(cv.isUndatedGridValue(value(3)), true);
+    assert.strictEqual(cv.isUndatedGridValue(value(3, 1, noon('2026-09-03'))), false);
+    assert.strictEqual(cv.isUndatedGridValue(notRead(3)), false);
+    assert.strictEqual(cv.isUndatedGridValue({ ...value(3), grid: undefined }), false);
+    const items = [
+      item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'), // answered, still undated: checking
+      item('q2', 'question', rowDate(2)), ...datedRow(2, 30, '2026-09-29'), confirm('a2', 'q2', '2026-09-29'), // dated
+      item('q3', 'question', rowDate(3)), ...undatedRow(3, 25), // asked
+      item('q4', 'question', rowDate(4)), ...undatedRow(4, 25), skip('s4', 'q4'), // set aside
+      item('q5', 'question', rowDate(5), 10, 40), ...undatedRow(5, 25), confirm('a5', 'q5', '2026-11-29', 30), // handed back
+      item('n6', 'proposed-value', notRead(4, 6)) // a row with nothing to date
+    ];
+    const rows = cv.gridRows(cv.conversationOf(items, DOC));
+    assert.deepStrictEqual(rows.map(r => [r.row, r.state]), [[1, 'checking'], [2, 'dated'], [3, 'asked'], [4, 'set-aside'], [5, 'day-not-kept'], [6, 'unasked']]);
+    assert.deepStrictEqual(rows.map(r => r.day), ['2026-09-01', '2026-09-29', null, null, null, null]);
+    assert.strictEqual(rows[4].notKeptDay, '2026-11-29');
+    assert.deepStrictEqual([rows[0].askedColumn, rows[0].lastColumn, rows[0].lastRead], [1, 28, true]);
+  });
+
+  it('[CNVW2] a contact before 4.66.0: an answered row whose boxes became not-read after her answer reads as day not kept', () => {
+    const old = [item('q2', 'question', rowDate(2)), item('n1', 'proposed-value', notRead(3, 2), 10), confirm('a2', 'q2', '2026-11-29', 20),
+      ...Array.from({ length: 5 }, (_, i) => item('m' + i, 'proposed-value', notRead(10 + i, 2), 25))];
+    const [r] = cv.gridRows(cv.conversationOf(old, DOC));
+    assert.deepStrictEqual([r.state, r.notKeptDay, r.day], ['day-not-kept', '2026-11-29', null]);
+    // the same before the contact worked on her answer: checking
+    const before = cv.gridRows(cv.conversationOf(old.slice(0, 3), DOC));
+    assert.strictEqual(before[0].state, 'checking');
+  });
+
+  it('[CNVW3] the pre-filled day: the day after the row above, at the asked box; firstDay for the first row; never when it cannot be deduced', () => {
+    const q = (row, column = 1) => item('q' + row, 'question', rowDate(row, column));
+    // row 1: 28 boxes from 2026-09-01 (asked at box 1); row 2 asked at box 3
+    const base = [q(1), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'), q(2, 3), ...undatedRow(2, 30), q(3), ...undatedRow(3, 20)];
+    let s = cv.suggestedRowDays(cv.conversationOf(base, DOC), { today: TODAY });
+    // row 1 ends 2026-09-28; row 2 starts 2026-09-29, its box 3 is 2026-10-01; row 3 waits for row 2
+    assert.deepStrictEqual(s, { q2: '2026-10-01' });
+    s = cv.suggestedRowDays(cv.conversationOf([...base, confirm('a2', 'q2', '2026-10-01')], DOC), { today: TODAY });
+    // row 2 (box 3 = 2026-10-01) ends at box 30 = 2026-10-28; row 3 starts 2026-10-29
+    assert.deepStrictEqual(s, { q3: '2026-10-29' });
+    // firstDay pre-fills the first row (column 1's day, moved to the asked box)
+    const first = [item('q1', 'question', rowDate(1, 2)), ...undatedRow(1, 28)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(first, DOC), { today: TODAY, firstDay: '2026-10-05' }), { q1: '2026-10-06' });
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(first, DOC), { today: TODAY }), {});
+    // the row above ends on a box not read: no pre-fill
+    const unread = [q(1), ...undatedRow(1, 28, true), confirm('a1', 'q1', '2026-09-01'), q(2), ...undatedRow(2, 20)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(unread, DOC), { today: TODAY }), {});
+    // the row above skipped or handed back: no pre-fill
+    const skipped = [q(1), ...undatedRow(1, 28), skip('s1', 'q1'), q(2), ...undatedRow(2, 20)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(skipped, DOC), { today: TODAY }), {});
+    const back = [item('q1', 'question', rowDate(1), 10, 40), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01', 30), q(2), ...undatedRow(2, 20)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(back, DOC), { today: TODAY }), {});
+    // a gap row (row 2 without a question) between rows 1 and 3: row 3 is not pre-filled
+    const gap = [q(1), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'), q(3), ...undatedRow(3, 20)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(gap, DOC), { today: TODAY }), {});
+    // the row would run past today: no pre-fill
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(base, DOC), { today: '2026-10-15' }), {});
+    // never across pages
+    const pages = [q(6), ...undatedRow(6, 28), confirm('a6', 'q6', '2026-09-01'), item('p2', 'question', rowDate(1, 1, 2)), ...undatedRow(1, 20, false, 2)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(pages, DOC), { today: TODAY }), {});
+    // the row above dated by the contact: the same day
+    const dated = [q(1), ...datedRow(1, 28, '2026-09-01'), confirm('a1', 'q1', '2026-09-01'), q(2), ...undatedRow(2, 20)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(dated, DOC), { today: TODAY }), { q2: '2026-09-29' });
+  });
+
+  it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
+    const items = [item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'),
+      item('q2', 'question', rowDate(2)), ...undatedRow(2, 30),
+      item('q3', 'question', rowDate(3)), ...undatedRow(3, 10), confirm('a3', 'q3', '2026-11-10')];
+    const conv = cv.conversationOf(items, DOC);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-29', TODAY), null);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-28', TODAY), 'overlaps-row-above');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-10-12', TODAY), 'overlaps-row-below');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-11-29', TODAY), 'after-today');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '29.09.2026', TODAY), 'invalid-day');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'nope', '2026-09-29', TODAY), 'unknown-question');
+  });
+
+  it('[CNVW5] at done an undated value goes with its row\'s question', () => {
+    const items = [item('q4', 'question', rowDate(4)), ...undatedRow(4, 3), skip('s4', 'q4'), item('n9', 'proposed-value', notRead(9, 4))];
+    const gone = cv.itemsToDeleteAtDone(cv.conversationOf(items, DOC)).sort();
+    assert.deepStrictEqual(gone, ['q4', 'v-1-4-1', 'v-1-4-2', 'v-1-4-3'].sort(), 'a not-read box stays until she answers it');
+  });
+});
+
+/** An account in memory (the calls the writers make). */
+function account () {
+  const state = { streams: [], events: new Map(), grant: null, n: 0, clock: 1000 };
+  const tick = () => ++state.clock;
+  state.apiOne = async function (method, params, key) {
+    const out = (k, v) => key ? v : { [k]: v };
+    switch (method) {
+      case 'streams.get': return out('streams', state.streams.filter(s => s.parentId === params.parentId));
+      case 'streams.create': state.streams.push({ parentId: null, ...structuredClone(params) }); return out('stream', params);
+      case 'events.create': { const now = tick(); const e = { id: 'ev-' + (++state.n), time: now, ...structuredClone(params), created: now, modified: now }; state.events.set(e.id, e); return out('event', structuredClone(e)); }
+      case 'events.getOne': {
+        const e = state.events.get(params.id);
+        if (e.type === 'consent/scope-update-cmc' && e.content.applied == null) { e.content = { ...e.content, applied: true, status: 'completed' }; state.grant = e.content.newPermissions; }
+        return out('event', structuredClone(e));
+      }
+      case 'accesses.get': return out('accesses', []);
+      case 'events.update': { const e = state.events.get(params.id); Object.assign(e, structuredClone(params.update), { modified: tick() }); return out('event', structuredClone(e)); }
+      case 'events.get': return out('events', [...state.events.values()].filter(e => !e.trashed && e.streamIds.some(id => params.streams.includes(id))).map(e => structuredClone(e)));
+      case 'events.delete': { const e = state.events.get(params.id); if (e.trashed) state.events.delete(params.id); else Object.assign(e, { trashed: true, modified: tick() }); return out('event', structuredClone(e)); }
+      default: throw new Error('unexpected ' + method);
+    }
+  };
+  return state;
+}
+
+describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () {
+  before(async function () {
+    this.timeout(20000);
+    await getModel().load(`${MODEL_BASE}/pack.json`);
+  });
+  const COLLECTORS = ':_cmc:apps:hds-patient:collectors:reader--api-x';
+  const CHANNEL = [{ streamId: ':_cmc:inbox', level: 'create-only' }, { streamId: COLLECTORS, level: 'contribute' }];
+
+  async function setup () {
+    const person = account();
+    const r = { accessId: 'acc-1:2', localCollectorStreamId: COLLECTORS, grantedPermissions: CHANNEL };
+    await cv.ensureConversationStreams(person, r);
+    const streams = cv.conversationStreamsOf(person.grant);
+    const rel = { ...r, grantedPermissions: person.grant.concat(CHANNEL) };
+    const conv = async () => cv.conversationOf(await cv.listConversationItems(person, streams, { about: DOC }), DOC);
+    return { person, rel, streams, conv };
+  }
+
+  it('[CNVW6] undated values written before her answer; dated only after her confirm, her day by column; a day handed back voids her answer', async () => {
+    const { person, rel, streams, conv } = await setup();
+    const q1 = await cv.writeQuestion(person, streams, { ...rowDate(1, 2) });
+    // undated: no time, no precision
+    assert.strictEqual((await cv.writeProposedValues(person, streams, DOC, [value(2), value(3), notRead(4)])).created.length, 3);
+    await assert.rejects(cv.writeProposedValues(person, streams, DOC, [{ ...value(5), proposal: { ...proposal(null), clientData: { hdsTimePrecision: 'day' } } }]), /no hdsTimePrecision/);
+    // dated before her confirm: refused
+    await assert.rejects(cv.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02'))]), /not confirmed/);
+    await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-02'), timePrecision: 'day', shownAt: person.clock });
+    // her day is box 2's: box 3 is 2026-09-03
+    await assert.rejects(cv.writeProposedValues(person, streams, DOC, [value(3, 1, noon('2026-09-02'))]), /by its column/);
+    assert.strictEqual((await cv.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02')), value(3, 1, noon('2026-09-03'))])).created.length, 2);
+    let rows = cv.gridRows(await conv());
+    assert.deepStrictEqual([rows[0].state, rows[0].day], ['dated', '2026-09-02']);
+    // handed back: her answer void, the question open again, state day-not-kept
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1), true);
+    const c = await conv();
+    assert.strictEqual(c.questions[0].state, 'open');
+    assert.deepStrictEqual(c.questions[0].item.content, { ...rowDate(1, 2) });
+    // nothing to hand back any more
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1), false);
+    rows = cv.gridRows(c);
+    assert.deepStrictEqual([rows[0].state, rows[0].notKeptDay], ['day-not-kept', '2026-09-02'], 'handed back, whatever values are still there');
+    // only a which-row-date
+    const q0 = await cv.writeQuestion(person, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q0), /only a which-row-date/);
+  });
+});

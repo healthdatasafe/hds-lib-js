@@ -23,6 +23,7 @@ import './cmcHandOver.test.js';
 import './readerSession.test.js';
 import './cmcConversationDone.test.js';
 import './cmcConversationDocument.test.js';
+import './cmcConversationGridRows.test.js';
 import './cmcScope.test.js';
 import './codedMedicationTemplate.test.js';
 import './connectors.test.js';
