@@ -369,13 +369,15 @@ export function correctionOfEnteredValue (
 
 /**
  * Whether `event` carries provenance `existing` (the same add, `sameAddCorrection`) lacks (data-model 4.64.0): who read
- * and checked it (`hdsExtraction`), or its box on her chart (`hdsSourceAnchor`). Such an add, sent before D76, is
- * superseded rather than reused (B-2026-12-01-24). Pure.
+ * and checked it (`hdsExtraction`), her document (`about`, 2.103.2) or its box on her chart (`hdsSourceAnchor`). Such an
+ * add, sent before D76 or without `source`, is superseded rather than reused (B-2026-12-01-24, B-2026-12-02-19). Pure.
  */
-export function provenanceAdded (existing: CorrectionLike, event: { clientData?: Record<string, any> }): boolean {
+export function provenanceAdded (existing: CorrectionLike, event: { content?: Record<string, any>; clientData?: Record<string, any> }): boolean {
   const had = existing?.clientData ?? {};
   const has = event?.clientData ?? {};
-  return (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null);
+  // 2.103.2 (B-2026-12-02-19): her document too, else an add sent without `source` was kept without `about`
+  const aboutAdded = typeof event?.content?.about === 'string' && typeof (existing as any)?.content?.about !== 'string';
+  return aboutAdded || (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null);
 }
 
 const EXTRACTION_STRING_FIELDS =['engine', 'engineVersion', 'kbVersion', 'backend'] as const;
@@ -525,6 +527,11 @@ export interface HandOverTarget {
  * 2.100.0, a Reader session's draft (plan 128 phase S, `readerSession.toDocumentConversation`): with `params.conversation`
  * that conversation is used as is, `readerConnection` and `readerRel` may be null, and no answer is written (`answer`
  * null: the session is the Reader's side, its answers go through the session's `answer`).
+ *
+ * 2.103.2 (B-2026-12-02-19): with `source`, every add names `about`; one already on her child without it is superseded.
+ * A `source` without a string `about` throws `bad-request`; a non-empty `attachments` map matching none of the sent
+ * values' attachment ids (the copy's, as `anchor.attachmentId`; never hers) throws `source-attachments-mismatch` before
+ * anything is written. An empty map is allowed: `about` only, no anchor, no grid.
  */
 export async function handOverProposedValues (
   readerConnection: pryv.Connection | null,
@@ -538,6 +545,9 @@ export async function handOverProposedValues (
   const to = params.to;
   if (to?.connection == null || !isCorrectionStreamId(to.streamId)) throw new HDSLibError('handOverProposedValues: `to` needs the contact\'s connection and its corr- child', { reason: 'no-hand-over-target' });
   if (!(PROFESSIONAL_ROLES as readonly string[]).includes(to.authorRole)) throw new HDSLibError(`handOverProposedValues: unknown role ${to.authorRole}`, { reason: 'invalid-role' });
+  if (params.source != null && (typeof params.source.about !== 'string' || params.source.about === '' || (params.source.attachments != null && typeof params.source.attachments !== 'object'))) {
+    throw new HDSLibError('handOverProposedValues: source needs `about`, her document\'s id, and `attachments`, a map', { reason: 'bad-request' });
+  }
   // 2.95.2: no vouched engine refuses every value (R9) one by one: said once, loudly (a hand-built relationship without
   // its appCode gives `vouchedEnginesFor` nothing)
   if (!Array.isArray(params.engines) || params.engines.length === 0) {
@@ -583,7 +593,13 @@ export async function handOverProposedValues (
     }
   }
   if (accepted.length === 0) return { answer: null, refused, sent: [] };
-  const existing = currentCorrections(await to.connection.apiOne('events.get', { streams: [to.streamId], types: [ENTRY_CORRECTION], state: 'all', limit: 2000 } as any, 'events') as CorrectionLike[]);
+  // 2.103.2 (B-2026-12-02-19): a map keyed by anything but the anchors' attachment ids dropped every anchor silently
+  const map = params.source?.attachments ?? {};
+  const anchored = [...new Set(accepted.map(a => a.pv.item.content.anchor?.attachmentId).filter((id): id is string => typeof id === 'string'))];
+  if (Object.keys(map).length > 0 && anchored.length > 0 && !anchored.some(id => typeof map[id] === 'string')) {
+    throw new HDSLibError(`handOverProposedValues: source.attachments matches none of the values' attachments (keys are the copy's attachment ids: ${anchored.join(', ')})`, { reason: 'source-attachments-mismatch', expected: anchored });
+  }
+  const existing =currentCorrections(await to.connection.apiOne('events.get', { streams: [to.streamId], types: [ENTRY_CORRECTION], state: 'all', limit: 2000 } as any, 'events') as CorrectionLike[]);
   const sent: Array<{ candidateId: string; correctionId: string }> = [];
   for (const a of accepted) {
     const found = existing.find(c => sameAddCorrection(a.event, c));
