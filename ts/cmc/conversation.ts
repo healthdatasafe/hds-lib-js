@@ -1706,21 +1706,18 @@ function printedDateOf (q: QuestionView): { dayOfMonth: number; month: number } 
   return { dayOfMonth: p.dayOfMonth, month: p.month };
 }
 
+/** 2.107.1: with no kept row above, a printed day and month more than this many days after `firstDay` is not pre-filled. */
+const MAX_PRINTED_FROM_FIRST_DAY_DAYS = 366;
+
 /**
  * The day of a printed day and month (4.69.0, § A dated grid, "The printed day and month"): the first such date on or after
- * `from` (her day for the row above's asked box) when given, else the latest such date not after `today`; null when that
- * day does not exist in the year found (a 29.02 in a year that is not a leap year, a misread 31.02). Never another year.
+ * `from` (her day for the row above's asked box, else, 2.107.1, the chart's `firstDay`); null when that day does not exist
+ * in the year found (a 29.02 in a year that is not a leap year, a misread 31.02). Never another year, never today's year.
  */
-function printedRowDay (p: { dayOfMonth: number; month: number }, from: string | null, today: string): string | null {
+function printedRowDay (p: { dayOfMonth: number; month: number }, from: string): string | null {
   const monthDay = String(p.month).padStart(2, '0') + '-' + String(p.dayOfMonth).padStart(2, '0');
-  let year: number;
-  if (from != null) {
-    year = Number(from.slice(0, 4));
-    if (monthDay < from.slice(5)) year++;
-  } else {
-    year = Number(today.slice(0, 4));
-    if (monthDay > today.slice(5)) year--;
-  }
+  let year = Number(from.slice(0, 4));
+  if (monthDay < from.slice(5)) year++;
   const d = new Date(Date.UTC(year, p.month - 1, p.dayOfMonth));
   if (d.getUTCMonth() !== p.month - 1 || d.getUTCDate() !== p.dayOfMonth) return null;
   return String(year).padStart(4, '0') + '-' + monthDay;
@@ -1739,14 +1736,18 @@ function printedRowDay (p: { dayOfMonth: number; month: number }, from: string |
  * 2.106.0 (4.69.0, "The printed day and month"): a question with `context.printedDate` is pre-filled from it instead, and
  * only from it (it wins over the row above and over `firstDay`): its day and month in the year of the first such date on
  * or after her day for the row above's asked box (same attachment and page, her `confirm` that counts and was kept), else
- * of the latest such date not after `today`; nothing when that day does not exist in that year, or when it is the day that
- * was not kept. No other year is ever inferred.
+ * (2.107.1) on or after `firstDay`; nothing when that day does not exist in that year, or when it is the day that was not
+ * kept. No other year is ever inferred.
  *
  * 2.107.0 (4.72.0, never a day her app would refuse): nothing is pre-filled from it either when, with that day, a box of
  * the row (its asked box or one with a proposed value) would fall after `today`, the row would overlap the nearest row
  * above or below that has her day (same attachment and page), or the date is more than 100 days after her day for the row
  * above's asked box. No other year is tried, and the day after the row above is not pre-filled in its place: the
  * question stays asked. Every day returned, printed or deduced, is one `rowDayRefusal` accepts.
+ *
+ * 2.107.1 (never today's year): with no kept row above, the year of a printed day and month comes from `firstDay`: the
+ * first such date on or after it, and only when within 366 days of it (then the same drops). Without `firstDay`, nothing
+ * is pre-filled from the printed date. Before, the latest such date not after `today` gave an older chart this year's dates.
  */
 export function suggestedRowDays (conv: DocumentConversation, opts: { today: string; firstDay?: string | null; answered?: boolean }): Record<string, string> {
   const out: Record<string, string> = {};
@@ -1765,12 +1766,18 @@ export function suggestedRowDays (conv: DocumentConversation, opts: { today: str
     const printed = printedDateOf(r.question as QuestionView);
     let day: string | null = null;
     if (printed != null) {
-      // 4.69.0: the printed day and month, the year from the row above's day, else from today; it wins over the deduction
+      // 4.69.0: the printed day and month, the year from the row above's day; it wins over the deduction. 2.107.1: with no
+      // kept row above, the year from the chart's firstDay, and nothing when firstDay is unknown (never today's year)
       const from = aboveKept ? (above as GridRow).day : null;
-      day = printedRowDay(printed, from, opts.today);
+      const anchor = from ?? (opts.firstDay != null && ISO_DAY.test(opts.firstDay) ? opts.firstDay : null);
+      if (anchor == null) continue;
+      day = printedRowDay(printed, anchor);
       if (day == null || day === r.notKeptDay) continue;
+      const gap = Date.parse(day + 'T12:00:00Z') - Date.parse(anchor + 'T12:00:00Z');
       // 4.72.0: a row is one cycle: a date more than 100 days after the row above's is misread, never a year to guess
-      if (from != null && Date.parse(day + 'T12:00:00Z') - Date.parse(from + 'T12:00:00Z') > MAX_PRINTED_GAP_DAYS * DAY * 1000) continue;
+      if (from != null && gap > MAX_PRINTED_GAP_DAYS * DAY * 1000) continue;
+      // 2.107.1: within a year of the chart's first day
+      if (from == null && gap > MAX_PRINTED_FROM_FIRST_DAY_DAYS * DAY * 1000) continue;
     } else {
       if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay)) day = dayOffset(opts.firstDay, r.askedColumn - 1);
       else {
