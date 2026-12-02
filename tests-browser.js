@@ -33769,13 +33769,15 @@ function correctionOfEnteredValue(pv, entry, p, opts = {}) {
 }
 /**
  * Whether `event` carries provenance `existing` (the same add, `sameAddCorrection`) lacks (data-model 4.64.0): who read
- * and checked it (`hdsExtraction`), or its box on her chart (`hdsSourceAnchor`). Such an add, sent before D76, is
- * superseded rather than reused (B-2026-12-01-24). Pure.
+ * and checked it (`hdsExtraction`), her document (`about`, 2.103.2) or its box on her chart (`hdsSourceAnchor`). Such an
+ * add, sent before D76 or without `source`, is superseded rather than reused (B-2026-12-01-24, B-2026-12-02-19). Pure.
  */
 function provenanceAdded(existing, event) {
     const had = existing?.clientData ?? {};
     const has = event?.clientData ?? {};
-    return (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null);
+    // 2.103.2 (B-2026-12-02-19): her document too, else an add sent without `source` was kept without `about`
+    const aboutAdded = typeof event?.content?.about === 'string' && typeof existing?.content?.about !== 'string';
+    return aboutAdded || (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null);
 }
 const EXTRACTION_STRING_FIELDS = ['engine', 'engineVersion', 'kbVersion', 'backend'];
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -33918,6 +33920,11 @@ function utcDay(t) {
  * 2.100.0, a Reader session's draft (plan 128 phase S, `readerSession.toDocumentConversation`): with `params.conversation`
  * that conversation is used as is, `readerConnection` and `readerRel` may be null, and no answer is written (`answer`
  * null: the session is the Reader's side, its answers go through the session's `answer`).
+ *
+ * 2.103.2 (B-2026-12-02-19): with `source`, every add names `about`; one already on her child without it is superseded.
+ * A `source` without a string `about` throws `bad-request`; a non-empty `attachments` map matching none of the sent
+ * values' attachment ids (the copy's, as `anchor.attachmentId`; never hers) throws `source-attachments-mismatch` before
+ * anything is written. An empty map is allowed: `about` only, no anchor, no grid.
  */
 async function handOverProposedValues(readerConnection, readerRel, params) {
     const given = params?.conversation ?? null;
@@ -33932,6 +33939,9 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
         throw new errors_ts_1.HDSLibError('handOverProposedValues: `to` needs the contact\'s connection and its corr- child', { reason: 'no-hand-over-target' });
     if (!corrections_ts_1.PROFESSIONAL_ROLES.includes(to.authorRole))
         throw new errors_ts_1.HDSLibError(`handOverProposedValues: unknown role ${to.authorRole}`, { reason: 'invalid-role' });
+    if (params.source != null && (typeof params.source.about !== 'string' || params.source.about === '' || (params.source.attachments != null && typeof params.source.attachments !== 'object'))) {
+        throw new errors_ts_1.HDSLibError('handOverProposedValues: source needs `about`, her document\'s id, and `attachments`, a map', { reason: 'bad-request' });
+    }
     // 2.95.2: no vouched engine refuses every value (R9) one by one: said once, loudly (a hand-built relationship without
     // its appCode gives `vouchedEnginesFor` nothing)
     if (!Array.isArray(params.engines) || params.engines.length === 0) {
@@ -33989,6 +33999,12 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
     }
     if (accepted.length === 0)
         return { answer: null, refused, sent: [] };
+    // 2.103.2 (B-2026-12-02-19): a map keyed by anything but the anchors' attachment ids dropped every anchor silently
+    const map = params.source?.attachments ?? {};
+    const anchored = [...new Set(accepted.map(a => a.pv.item.content.anchor?.attachmentId).filter((id) => typeof id === 'string'))];
+    if (Object.keys(map).length > 0 && anchored.length > 0 && !anchored.some(id => typeof map[id] === 'string')) {
+        throw new errors_ts_1.HDSLibError(`handOverProposedValues: source.attachments matches none of the values' attachments (keys are the copy's attachment ids: ${anchored.join(', ')})`, { reason: 'source-attachments-mismatch', expected: anchored });
+    }
     const existing = (0, corrections_ts_1.currentCorrections)(await to.connection.apiOne('events.get', { streams: [to.streamId], types: [corrections_ts_1.ENTRY_CORRECTION], state: 'all', limit: 2000 }, 'events'));
     const sent = [];
     for (const a of accepted) {
@@ -58792,6 +58808,42 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(again.sent[0].correctionId, fresh.id);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
+  });
+
+  it('[HOV15] B-2026-12-02-19: with source every add names about; an add sent without it is superseded; a wrong map throws', async () => {
+    const HER = 'ckher0000001';
+    const { pro, rel, her, contact } = await setup([ferritin('c1', 48, { grid: { row: 2, column: 14 } }), ferritin('c2', 84)]);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'confirm' }];
+    const count = () => [...her.events.values()].filter(e => e.type === 'correction/entry-v1').length;
+    // a map keyed by her attachment ids (or anything but the copy's): refused, nothing written
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { herAtt: 'att1' } } }),
+      (err) => err.innerObject?.reason === 'source-attachments-mismatch' && err.innerObject.expected.includes('att1'));
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { attachments: { att1: 'herAtt' } } }),
+      (err) => err.innerObject?.reason === 'bad-request');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(count(), 0);
+    // sent once without source (hds-lib 2.97 to 2.103.1 kept these on a re-run)
+    const first = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(first.sent.every(s => her.events.get(s.correctionId).content.about === undefined));
+    // again with source and an empty map: about only, each old add superseded
+    const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: {} } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(again.sent.length, 2);
+    for (const [i, s] of again.sent.entries()) {
+      const e = her.events.get(s.correctionId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(e.content.about, HER);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(e.content.replaces, first.sent[i].correctionId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(e.clientData.hdsSourceAnchor, undefined);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(e, { writer: true }), []);
+    }
+    // the right map: the anchor is added on top, superseded once more; then a run with the same provenance reuses
+    const mapped = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(mapped.sent.every(s => her.events.get(s.correctionId).clientData.hdsSourceAnchor?.attachmentId === 'herAtt'));
+    const last = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(last.sent.map(s => s.correctionId), mapped.sent.map(s => s.correctionId));
+    const all = [...her.events.values()].filter(e => e.type === 'correction/entry-v1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.currentCorrections(all).map(e => e.id).sort(), mapped.sent.map(s => s.correctionId).sort());
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.provenanceAdded({ content: { about: HER }, clientData: {} }, { content: { about: HER }, clientData: {} }), false);
   });
 
   it('[HOV14] 2.100.0: a Reader session\'s draft handed over as a conversation: no Reader account, no answer written, her box', async () => {
