@@ -20161,6 +20161,8 @@ exports.isCountedCorrection = isCountedCorrection;
 exports.currentCorrections = currentCorrections;
 exports.correctionsByEntry = correctionsByEntry;
 exports.correctionState = correctionState;
+exports.isApplicable = isApplicable;
+exports.isAnnotation = isAnnotation;
 exports.professionalRoleLabel = professionalRoleLabel;
 exports.isMarkdown = isMarkdown;
 exports.formattedText = formattedText;
@@ -20178,7 +20180,8 @@ const conversation_ts_1 = __webpack_require__(/*! ../cmc/conversation.js */ "./t
  */
 exports.ENTRY_CORRECTION = 'correction/entry-v1';
 exports.ENTRY_CORRECTION_ITEM = 'entry-correction';
-exports.CORRECTION_KINDS = ['change', 'add', 'remove'];
+/** `annotate` (data-model 4.69.0): a remark on an entry, in `comment`; nothing corrected, never applied. */
+exports.CORRECTION_KINDS = ['change', 'add', 'remove', 'annotate'];
 /** The `authorRole` values of data-model 4.43.0, in the vocabulary's order. A newer pack may hold more. */
 exports.PROFESSIONAL_ROLES = ['physician', 'midwife', 'nurse', 'pharmacist', 'psychologist', 'dietitian', 'physiotherapist', 'health-educator', 'other'];
 exports.PROFESSIONAL_ROLE_VOCABULARY = 'professional-role';
@@ -20244,7 +20247,7 @@ function checkCorrection(event, opts = {}) {
     if (opts.writer === true && !exports.PROFESSIONAL_ROLES.includes(c.authorRole) && !knownRole(c.authorRole, opts.model)) {
         issues.push({ code: 'unknown-role' });
     }
-    const withEntry = kind === 'change' || kind === 'remove';
+    const withEntry = kind === 'change' || kind === 'remove' || kind === 'annotate';
     const withCorrected = kind === 'change' || kind === 'add';
     const need = (field, wanted) => {
         if (hasOwn(c, field) !== wanted)
@@ -20254,6 +20257,12 @@ function checkCorrection(event, opts = {}) {
         need('entryId', withEntry);
         need('entryModified', withEntry);
         need('corrected', withCorrected);
+        // 4.69.0: a remark is its comment
+        if (kind === 'annotate')
+            need('comment', true);
+    }
+    if (kind === 'annotate' && hasOwn(c, 'comment') && !(typeof c.comment === 'string' && c.comment.length >= 1 && c.comment.length <= 4000)) {
+        issues.push({ code: 'field-for-kind', field: 'comment' });
     }
     const corrected = isPlainObject(c.corrected) ? c.corrected : {};
     const hasTypeContent = hasOwn(corrected, 'type') && hasOwn(corrected, 'content');
@@ -20341,7 +20350,7 @@ function buildCorrection(p, opts = {}) {
     const content = { kind: p.kind, authorRole: p.authorRole, itemKey: p.itemKey };
     const clientData = {};
     let time;
-    if (p.kind === 'change' || p.kind === 'remove') {
+    if (p.kind === 'change' || p.kind === 'remove' || p.kind === 'annotate') {
         if (p.entry == null)
             throw new errors_ts_1.HDSLibError(`buildCorrection: a ${p.kind} needs the entry`);
         content.entryId = p.entry.id;
@@ -20426,7 +20435,7 @@ function currentCorrections(events) {
         .filter((e) => e.trashed !== true && !(e.id != null && superseded.has(slotOf(e) + '|' + e.id)))
         .sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
 }
-/** The current corrections of each entry, by `entryId` (`change` and `remove`; an `add` names no entry). */
+/** The current corrections of each entry, by `entryId` (`change`, `remove` and `annotate`; an `add` names no entry). */
 function correctionsByEntry(events) {
     const out = new Map();
     for (const e of currentCorrections(events)) {
@@ -20450,8 +20459,9 @@ function correctionsByEntry(events) {
  *   already has compares them, comparator included, absent equals absent; time and its precision; `hdsBasis` when
  *   `corrected` holds it), a `remove` whose entry is gone or trashed, an `add` whose entry exists;
  * - `outdated`: not applied, and the entry changed after the writer saw it (a signal, never a reason to refuse applying);
- * - `entry-gone`: a `change` whose entry is gone or trashed;
+ * - `entry-gone`: a `change` or an `annotate` whose entry is gone or trashed;
  * - `open`: otherwise.
+ * An `annotate` (4.69.0) is never `applied`: there is nothing to apply (`isApplicable`).
  */
 function correctionState(correction, entry) {
     const c = correction?.content ?? {};
@@ -20465,6 +20475,10 @@ function correctionState(correction, entry) {
         if (live == null)
             return 'applied';
     }
+    else if (c.kind === 'annotate') {
+        if (live == null)
+            return 'entry-gone';
+    }
     else {
         if (live == null)
             return 'entry-gone';
@@ -20474,6 +20488,18 @@ function correctionState(correction, entry) {
     if (typeof c.entryModified === 'number' && typeof live?.modified === 'number' && live.modified > c.entryModified)
         return 'outdated';
     return 'open';
+}
+/**
+ * Whether her app may offer to apply the correction (data-model CORRECTIONS.md § Applying is hers): a `change`, `add` or
+ * `remove`; never an `annotate` (4.69.0, a remark shown beside the entry), nor a kind it does not know.
+ */
+function isApplicable(correction) {
+    const kind = correction?.content?.kind;
+    return kind === 'change' || kind === 'add' || kind === 'remove';
+}
+/** An `annotate` (4.69.0): a remark on the entry, never applied. */
+function isAnnotation(correction) {
+    return correction?.content?.kind === 'annotate';
 }
 /** The live entry is as `corrected` says, on what it holds; false when it holds neither a type nor a time. */
 function isAsCorrected(live, corrected, itemKey) {
@@ -28174,7 +28200,8 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
+exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
+exports.progressOf = progressOf;
 exports.holdCodeOf = holdCodeOf;
 exports.vouchedEnginesFor = vouchedEnginesFor;
 exports.delegateOfAccess = delegateOfAccess;
@@ -28247,6 +28274,7 @@ exports.postConversationAlert = postConversationAlert;
 exports.listConversationAlerts = listConversationAlerts;
 exports.writeQuestion = writeQuestion;
 exports.rewriteQuestion = rewriteQuestion;
+exports.rowMismatchesOf = rowMismatchesOf;
 exports.writeProposedValues = writeProposedValues;
 exports.writeProposedDocument = writeProposedDocument;
 exports.deleteConversationItems = deleteConversationItems;
@@ -28332,9 +28360,33 @@ exports.NOTICE_CODES = {
     /** 4.45.0: the contact does not read this kind of document; ends the work. */
     KIND_NOT_READ: 'kind-not-read',
     /** 4.47.0: a document read page by page has at least one page not read; the other pages' values stand, the work goes on. */
-    PAGES_NOT_READ: 'pages-not-read'
+    PAGES_NOT_READ: 'pages-not-read',
+    /** 4.70.0: a picture of the document has fewer pixels than the contact needs; nothing read, ends the work. No size said. */
+    PICTURE_TOO_SMALL: 'picture-too-small'
 };
-exports.ERROR_CODES = { NO_ATTACHMENT: 'no-attachment', WRITE_FAILED: 'write-failed', READING_FAILED: 'reading-failed' };
+/**
+ * `task-status.errorCode` values. `NOT_ACCEPTED` (4.69.0): a document the contact is set never to read; never which rule or
+ * why, not retried, posted again on a share again while it still does not accept it.
+ */
+exports.ERROR_CODES = { NO_ATTACHMENT: 'no-attachment', WRITE_FAILED: 'write-failed', READING_FAILED: 'reading-failed', NOT_ACCEPTED: 'not-accepted' };
+/**
+ * The steps of a reading's `progress` (4.69.0, with `reading` only): `GRID_FOUND` (`total`: the grid rows to read, every
+ * page counted), `ROWS_READ` (`done` of `total`). An open code: a step this version does not know reads as the plain
+ * `reading`.
+ */
+exports.PROGRESS_STEPS = { GRID_FOUND: 'grid-found', ROWS_READ: 'rows-read' };
+/**
+ * The progress of a `task-status` alert, read tolerantly (4.69.0): null unless its status is `reading` and it carries a
+ * step code; `done` and `total` only when they are counts.
+ */
+function progressOf(alert) {
+    const h = alert?.hds;
+    const p = h?.progress;
+    if (h?.kind !== 'task-status' || h.status !== 'reading' || p == null || typeof p.step !== 'string')
+        return null;
+    const count = (n) => Number.isInteger(n) && n >= 0;
+    return { step: p.step, ...(count(p.done) ? { done: p.done } : {}), ...(count(p.total) ? { total: p.total } : {}) };
+}
 /**
  * Why a document is on hold (data-model 4.60.0, `task-status.holdCode`, with `on-hold` only). `DAILY_LIMIT`: a reading
  * limit (hers or everyone's) that resets at least once per 24 h, no day or hour promised; `BUSY`: the reading service is
@@ -28398,7 +28450,8 @@ exports.CONVERSATION_ALERT_HDS_SCHEMA = {
             attempt: { type: 'integer', minimum: 1 },
             counts: { type: 'object', additionalProperties: false, properties: { proposed: COUNT, questions: COUNT, keptAside: COUNT, dropped: COUNT, notRead: COUNT } },
             errorCode: CODE,
-            holdCode: CODE
+            holdCode: CODE,
+            progress: { type: 'object', additionalProperties: false, required: ['step'], properties: { step: CODE, done: { type: 'integer', minimum: 0, maximum: 9999 }, total: { type: 'integer', minimum: 1, maximum: 9999 } } }
         }),
         alertBranch('notice', ['code'], { code: CODE, about: ID }),
         alertBranch('question', ['eventId', 'about'], { eventId: ID, about: ID }),
@@ -28414,6 +28467,18 @@ function checkConversationAlertHds(hds) {
         issues.push('hds: errorCode is required with status error');
     if (h?.kind === 'task-status' && h.holdCode != null && h.status !== 'on-hold')
         issues.push('hds: holdCode only with status on-hold');
+    // 4.69.0: progress with reading only; grid-found carries total, rows-read done and total, done below total
+    const p = h?.kind === 'task-status' ? h.progress : null;
+    if (p != null) {
+        if (h.status !== 'reading')
+            issues.push('hds: progress only with status reading');
+        if (p.step === exports.PROGRESS_STEPS.GRID_FOUND && p.total == null)
+            issues.push('hds: progress grid-found carries total');
+        if (p.step === exports.PROGRESS_STEPS.ROWS_READ && (p.done == null || p.total == null))
+            issues.push('hds: progress rows-read carries done and total');
+        if (typeof p.done === 'number' && typeof p.total === 'number' && p.done >= p.total)
+            issues.push('hds: progress done below total');
+    }
     return issues;
 }
 /**
@@ -29037,8 +29102,12 @@ function checkConversationItem(content) {
                 issues.push('question which-row-date: no candidateId, no options');
             if (c.context?.grid == null || c.context?.anchor?.bbox == null)
                 issues.push('question which-row-date: context.grid and context.anchor with its bbox are required');
-            if (c.context != null && Object.keys(c.context).some(k => k !== 'grid' && k !== 'anchor'))
-                issues.push('question which-row-date: context holds grid and anchor only');
+            // 4.69.0: the asked box's printed day and month, and once handed back the boxes whose written date disagrees
+            if (c.context != null && Object.keys(c.context).some(k => k !== 'grid' && k !== 'anchor' && k !== 'printedDate' && k !== 'mismatches'))
+                issues.push('question which-row-date: context holds grid, anchor, printedDate and mismatches only');
+            const cols = Array.isArray(c.context?.mismatches) ? c.context.mismatches.map((m) => m?.column) : [];
+            if (new Set(cols).size !== cols.length)
+                issues.push('question which-row-date: one mismatch per column');
         }
         else if (code === exports.QUESTION_CODES.WHICH_COLUMN_DATE) {
             if (has('candidateId') || has('options'))
@@ -29092,6 +29161,8 @@ function checkConversationItem(content) {
             if (c.printed?.value != null || c.proposal != null || c.requestKey != null)
                 issues.push('proposed-value not-read: no printed.value, no proposal, no requestKey');
         }
+        if (c.mismatch != null && c.reason !== exports.REASON_NOT_READ)
+            issues.push('proposed-value: mismatch on a not-read box only (4.69.0)');
         const p = c.proposal;
         if (p?.time != null && p.clientData?.hdsTimePrecision == null)
             issues.push('proposed-value: proposal with time needs clientData.hdsTimePrecision');
@@ -30825,7 +30896,7 @@ async function writeQuestion(personConnection, streams, content) {
  * `which-row-date` of the document on the `received` child, and only while a `confirm` of hers on it counts. Returns
  * false (nothing written) when there is no such answer to hand back.
  */
-async function rewriteQuestion(personConnection, streams, about, questionId) {
+async function rewriteQuestion(personConnection, streams, about, questionId, mismatches) {
     const items = await listConversationItems(personConnection, streams, { about });
     const conv = conversationOf(items, about);
     if (conv.identity === 'not-mine')
@@ -30837,8 +30908,27 @@ async function rewriteQuestion(personConnection, streams, about, questionId) {
         throw new errors_ts_1.HDSLibError('rewriteQuestion: only a which-row-date is handed back', { reason: 'invalid-item', questionId });
     if (confirmedRowDays(conv, q).length === 0)
         return false;
-    await personConnection.apiOne('events.update', { id: q.item.id, update: { content: q.item.content } }, 'event');
+    // 4.69.0: the content unchanged but for `context.mismatches`, set to the boxes whose written date disagrees, or left out
+    const { mismatches: _old, ...context } = (q.item.content.context ?? {});
+    const content = { ...q.item.content, context: { ...context, ...(mismatches != null && mismatches.length > 0 ? { mismatches } : {}) } };
+    const issues = checkConversationItem(content);
+    if (issues.length > 0)
+        throw new errors_ts_1.HDSLibError('rewriteQuestion: invalid question: ' + issues.join('; '), { reason: 'invalid-item', issues });
+    await personConnection.apiOne('events.update', { id: q.item.id, update: { content } }, 'event');
     return true;
+}
+/**
+ * `context.mismatches` of a `which-row-date` to show (4.69.0): only while the `confirm` they speak of is her latest answer
+ * on the question, voided by the rewrite (no answer later than the question's `modified`); else none (stale, never cleared
+ * by the contact).
+ */
+function rowMismatchesOf(conv, questionId) {
+    const q = conv.questions.find(x => x.item.id === questionId);
+    const list = q?.item.content.context?.mismatches;
+    if (q == null || q.code !== exports.QUESTION_CODES.WHICH_ROW_DATE || !Array.isArray(list))
+        return [];
+    const later = conv.answers.some(a => a.content.inReplyTo === q.item.id && a.created > q.item.modified);
+    return later ? [] : list;
 }
 /**
  * Write the proposed values of one document on the person's `received` child (R5: idempotent per `candidateId`): a
@@ -33446,6 +33536,7 @@ exports.correctionOfProposedValue = correctionOfProposedValue;
 exports.sameAddCorrection = sameAddCorrection;
 exports.enteredRefusal = enteredRefusal;
 exports.correctionOfEnteredValue = correctionOfEnteredValue;
+exports.annotationOfEntry = annotationOfEntry;
 exports.provenanceAdded = provenanceAdded;
 exports.addProvenanceOf = addProvenanceOf;
 exports.sentCandidates = sentCandidates;
@@ -33765,6 +33856,35 @@ function correctionOfEnteredValue(pv, entry, p, opts = {}) {
         time: entry.time,
         timePrecision: 'day',
         ...(p.comment != null ? { comment: p.comment } : {})
+    }, opts);
+}
+// ---- C-10: a remark on one of her entries (data-model 4.69.0, pure) ---- //
+/**
+ * The `correction/entry-v1` `annotate` for one entry of hers (data-model 4.69.0, CORRECTIONS.md § A remark on an entry):
+ * the remark in `comment`, nothing corrected, never applied; her app shows it beside the entry. The entry as read gives
+ * `entryId`, `entryModified` and the event `time` (with its `hdsTimePrecision`). With `source` (her original document) and
+ * `box` (where the author looked, on the copy: `attachmentId`, `page`, `bbox?`), `about` and the anchor on her attachment;
+ * an attachment not in `source.attachments` gets no anchor. Never a grid, never `hdsExtraction` (an `add` only). Throws
+ * `buildCorrection`'s issues when it does not pass the writer's checks (an empty comment included).
+ */
+function annotationOfEntry(entry, p, opts = {}) {
+    const provenance = {};
+    if (p.source != null && typeof p.source.about === 'string') {
+        provenance.about = p.source.about;
+        const herAttachment = p.box != null ? p.source.attachments?.[p.box.attachmentId] : undefined;
+        if (p.box != null && typeof herAttachment === 'string' && Number.isInteger(p.box.page)) {
+            provenance.anchor = { attachmentId: herAttachment, page: p.box.page, ...(Array.isArray(p.box.bbox) ? { bbox: p.box.bbox } : {}) };
+        }
+    }
+    return (0, corrections_ts_1.buildCorrection)({
+        ...provenance,
+        streamId: p.streamId,
+        kind: 'annotate',
+        authorRole: p.authorRole,
+        itemKey: p.itemKey,
+        entry,
+        comment: p.comment,
+        ...(p.markdown === true ? { markdown: true } : {})
     }, opts);
 }
 /**
@@ -56902,6 +57022,48 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     const q0 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q0), /only a which-row-date/);
   });
+
+  it('[CNVW7] 4.69.0: a row\'s printedDate; a handed-back day with its mismatches, shown while her voided confirm is the latest; mismatch on a not-read box only', async () => {
+    const { person, rel, streams, conv } = await setup();
+    const printedDate = { dayOfMonth: 27, month: 10 };
+    const q1 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(1, 2), context: { ...box(2), printedDate } });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(2, 1), context: { ...box(1, 2), printedDate: { ...printedDate, year: 2026 } } }), 'never a year');
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-29'), timePrecision: 'day', shownAt: person.clock });
+    const mismatches = [{ column: 2, printedDate, day: '2026-09-29' }];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, mismatches), true);
+    let c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.questions[0].item.content.context, { ...box(2), printedDate, mismatches }, 'the content unchanged but for mismatches');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.questions[0].state, 'open');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowMismatchesOf(c, q1), mismatches);
+    // she answers again: the mismatches speak of the voided confirm, no longer shown
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-10-25'), timePrecision: 'day', shownAt: person.clock });
+    c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowMismatchesOf(c, q1), []);
+    // a kept row's not-read box carries its mismatch; a read value never does
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [{ ...notRead(5), mismatch: { printedDate: { dayOfMonth: 1, month: 11 }, day: '2026-10-28' } }])).created.length, 1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem({ ...value(6), mismatch: { printedDate, day: '2026-10-29' } }).filter((i) => /mismatch/.test(i)).length > 0, true);
+    // one mismatch per column
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem({ ...rowDate(1, 2), context: { ...box(2), mismatches: [mismatches[0], mismatches[0]] } }).some((i) => /one mismatch per column/.test(i)));
+  });
+});
+
+describe('[CNV-P] a reading\'s progress and not-accepted (4.69.0)', () => {
+  it('[CNVP1] progress: with reading only, its counts; progressOf reads it tolerantly; not-accepted is an error code', () => {
+    const ok = { kind: 'task-status', about: DOC, status: 'reading', attempt: 1, progress: { step: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.PROGRESS_STEPS.ROWS_READ, done: 3, total: 12 } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds(ok), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ ...ok, progress: { step: 'grid-found', total: 12 } }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ ...ok, status: 'on-hold' }).some((i) => /progress only with status reading/.test(i)));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ ...ok, progress: { step: 'rows-read', done: 3 } }).some((i) => /done and total/.test(i)));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ ...ok, progress: { step: 'rows-read', done: 12, total: 12 } }).some((i) => /done below total/.test(i)));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ ...ok, progress: { step: 'Row 3' } }).length > 0, 'a code');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.progressOf({ hds: ok }), { step: 'rows-read', done: 3, total: 12 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.progressOf({ hds: { ...ok, progress: { step: 'x-acme-pages', done: -1 } } }), { step: 'x-acme-pages' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.progressOf({ hds: { ...ok, status: 'done' } }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ERROR_CODES.NOT_ACCEPTED, 'not-accepted');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.NOTICE_CODES.PICTURE_TOO_SMALL, 'picture-too-small');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ kind: 'notice', code: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.NOTICE_CODES.PICTURE_TOO_SMALL, about: DOC }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds({ kind: 'task-status', about: DOC, status: 'error', attempt: 1, errorCode: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ERROR_CODES.NOT_ACCEPTED }), []);
+  });
 });
 
 
@@ -58936,6 +59098,23 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       const bare = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfEnteredValue({ content: notRead(5) }, entry(), { streamId: CORR, authorRole: 'other' });
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([bare.content.about, bare.clientData.hdsSourceAnchor, bare.clientData.hdsSourceGrid, bare.clientData.hdsExtraction], [undefined, undefined, undefined, undefined]);
     });
+  });
+
+  it('[HOV-C10] annotationOfEntry (4.69.0): a remark on her entry, the box on her attachment, never applied', () => {
+    const HER = 'ckher0000001';
+    const mine = { id: 'ckentry0042', streamIds: [streamOf('body-vulva-bleeding')], type: 'ratio/proportion', time: D, modified: D + 10.5, clientData: { hdsTimePrecision: 'day' } };
+    const ann = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.annotationOfEntry(mine, { streamId: CORR, authorRole: 'health-educator', itemKey: 'body-vulva-bleeding', comment: 'Looks like 8C: check next time.', source: { about: HER, attachments: { att1: 'herAtt' } }, box: { attachmentId: 'att1', page: 1, bbox: [12.5, 22.4, 2.5, 12.9] } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(ann, { writer: true, entry: mine }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([ann.content.kind, ann.content.entryId, ann.content.entryModified, ann.content.comment, ann.content.about, ann.time], ['annotate', 'ckentry0042', D + 10.5, 'Looks like 8C: check next time.', HER, D]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ann.content.corrected, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(ann.clientData.hdsSourceAnchor, { eventId: HER, attachmentId: 'herAtt', page: 1, bbox: [12.5, 22.4, 2.5, 12.9] });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([ann.clientData.hdsSourceGrid, ann.clientData.hdsExtraction], [undefined, undefined]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(ann.clientData.related, { ckentry0042: true, [HER]: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.isApplicable(ann), false);
+    // an attachment she does not have: no anchor; without her document: no about
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.annotationOfEntry(mine, { streamId: CORR, authorRole: 'other', itemKey: 'body-vulva-bleeding', comment: 'x', source: { about: HER, attachments: {} }, box: { attachmentId: 'att1', page: 1 } }).clientData.hdsSourceAnchor, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.annotationOfEntry(mine, { streamId: CORR, authorRole: 'other', itemKey: 'body-vulva-bleeding', comment: 'x' }).content.about, undefined);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.annotationOfEntry(mine, { streamId: CORR, authorRole: 'other', itemKey: 'body-vulva-bleeding', comment: '' }), /comment/);
   });
 
   it('[HOV8] no vouched engine (a relationship without its appCode): refused at once, nothing written', async () => {
@@ -61948,6 +62127,20 @@ describe('[CORR] corrections of an entry', () => {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(remove.clientData.related, { ckentry0001: true });
     });
 
+    it('[CORR-BLD-5] an annotate (4.69.0): the entry and the remark, nothing corrected, never a grid or an extraction', () => {
+      const codes = (fn) => { try { fn(); } catch (e) { return e.innerObject?.issues?.map((i) => i.code + (i.field ? ':' + i.field : '')) ?? e.message; } return []; };
+      const ann = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.buildCorrection({ streamId: CHILD, kind: 'annotate', authorRole: 'health-educator', itemKey: 'body-vulva-bleeding', entry: entry(), comment: 'Looks like 8C: check next time.', about: 'ckdoc0001', anchor: { attachmentId: 'ckdoc0001a', page: 1 } });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(ann.time, 1773316800);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual([ann.content.entryId, ann.content.entryModified, ann.content.corrected], ['ckentry0001', 1773320000.5, undefined]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(ann.clientData.related, { ckentry0001: true, ckdoc0001: true });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(ann, { entry: entry() }), []);
+      const base = { streamId: CHILD, kind: 'annotate', authorRole: 'health-educator', itemKey: 'body-vulva-bleeding', entry: entry() };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(codes(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.buildCorrection(base)), ['field-for-kind:comment']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(codes(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.buildCorrection({ ...base, comment: 'x', corrected: { type: 'ratio/proportion', content: 0 } })), ['field-for-kind:corrected']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(codes(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.buildCorrection({ ...base, comment: 'x', about: 'ckdoc0001', anchor: { attachmentId: 'a', page: 1 }, grid: { row: 1, column: 2 } })), ['field-for-kind:clientData.hdsSourceGrid']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.CORRECTION_KINDS.includes('annotate'));
+    });
+
     it('[CORR-BLD-3] refuses what a writer MUST NOT write', () => {
       const codes = (fn) => { try { fn(); } catch (e) { return e.innerObject?.issues?.map((i) => i.code + (i.field ? ':' + i.field : '')) ?? e.message; } return []; };
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(codes(() => change({ streamId: 'my-app-corrections' })), ['not-on-correction-child']);
@@ -62038,6 +62231,18 @@ describe('[CORR] corrections of an entry', () => {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.correctionState(corr, entry()), 'open');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.correctionState(corr, { ...entry(), time: 1773403200 }), 'applied');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.correctionState(corr, { ...entry(), time: 1773403200, clientData: {} }), 'open');
+    });
+
+    it('[CORR-STA-6] annotate (4.69.0): never applied; open, outdated, entry-gone; never applicable', () => {
+      const ann = c({ kind: 'annotate', comment: 'Looks like 8C' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.correctionState(ann, entry()), 'open');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.correctionState(ann, { ...entry(), modified: 1773400000 }), 'outdated');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.correctionState(ann, null), 'entry-gone');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.correctionState(ann, { ...entry(), trashed: true }), 'entry-gone');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.isApplicable(ann), false);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.isAnnotation(ann), true);
+      for (const kind of ['change', 'add', 'remove']) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.isApplicable(c({ kind })), true, kind);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.isApplicable(c({ kind: 'x-later' })), false, 'a kind it does not know');
     });
 
     it('[CORR-STA-3] remove and add', () => {
