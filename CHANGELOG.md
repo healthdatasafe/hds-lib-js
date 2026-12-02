@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [2.102.0] - 2026-12-02
+
+### Added
+
+- `cmcConversation.suggestedRowDays(conv, { today, firstDay?, answered? })`: with `answered: true`, an answered row
+  (`checking` or `dated`) none of whose values is confirmed or written is also suggested when the rule now gives another
+  day than hers (the row above changed), so a host that answers rows itself follows the row above without its own copy of
+  the rule (Easy-Monitor's ask, plan 128 C-5). Without the option, as 2.101.x. Test `[CNVW7]`.
+
 ## [2.101.1] - 2026-12-02
 
 ### Fixed
