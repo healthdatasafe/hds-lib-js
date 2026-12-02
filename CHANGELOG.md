@@ -13,7 +13,8 @@
   `confirm` is her latest answer. Type `RowMismatch`.
 - `cmcConversation`: `task-status.progress` `{ step, done?, total? }` in the alert schema copy, with `reading` only;
   `grid-found` carries `total`, `rows-read` `done` and `total`, `done` below `total`. `PROGRESS_STEPS`, `progressOf(alert)`
-  (tolerant reader). `ERROR_CODES.NOT_ACCEPTED` (`not-accepted`).
+  (tolerant reader). `ERROR_CODES.NOT_ACCEPTED` (`not-accepted`). `NOTICE_CODES.PICTURE_TOO_SMALL` (`picture-too-small`,
+  data-model 4.70.0: a picture under the contact's floor, nothing read, ends the work).
 - `corrections`: kind `annotate` (a remark on an entry): `CORRECTION_KINDS`, `checkCorrection` (`entryId`,
   `entryModified` and a 1 to 4000 character `comment` required, no `corrected`, no grid or `hdsExtraction`),
   `buildCorrection` takes the entry, `correctionState` never `applied` (`open`, `outdated`, `entry-gone`).

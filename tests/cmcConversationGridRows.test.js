@@ -238,6 +238,8 @@ describe('[CNV-P] a reading\'s progress and not-accepted (4.69.0)', () => {
     assert.deepStrictEqual(cv.progressOf({ hds: { ...ok, progress: { step: 'x-acme-pages', done: -1 } } }), { step: 'x-acme-pages' });
     assert.strictEqual(cv.progressOf({ hds: { ...ok, status: 'done' } }), null);
     assert.strictEqual(cv.ERROR_CODES.NOT_ACCEPTED, 'not-accepted');
+    assert.strictEqual(cv.NOTICE_CODES.PICTURE_TOO_SMALL, 'picture-too-small');
+    assert.deepStrictEqual(cv.checkConversationAlertHds({ kind: 'notice', code: cv.NOTICE_CODES.PICTURE_TOO_SMALL, about: DOC }), []);
     assert.deepStrictEqual(cv.checkConversationAlertHds({ kind: 'task-status', about: DOC, status: 'error', attempt: 1, errorCode: cv.ERROR_CODES.NOT_ACCEPTED }), []);
   });
 });

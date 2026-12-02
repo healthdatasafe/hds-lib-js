@@ -127,7 +127,9 @@ export const NOTICE_CODES = {
   /** 4.45.0: the contact does not read this kind of document; ends the work. */
   KIND_NOT_READ: 'kind-not-read',
   /** 4.47.0: a document read page by page has at least one page not read; the other pages' values stand, the work goes on. */
-  PAGES_NOT_READ: 'pages-not-read'
+  PAGES_NOT_READ: 'pages-not-read',
+  /** 4.70.0: a picture of the document has fewer pixels than the contact needs; nothing read, ends the work. No size said. */
+  PICTURE_TOO_SMALL: 'picture-too-small'
 } as const;
 /**
  * `task-status.errorCode` values. `NOT_ACCEPTED` (4.69.0): a document the contact is set never to read; never which rule or
