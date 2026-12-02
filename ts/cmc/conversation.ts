@@ -1663,15 +1663,22 @@ function boxDay (r: GridRow, day: string, column: number): string {
  * last box of the row above, at the asked box; `firstDay` (`YYYY-MM-DD`, the day of column 1 that her app was given for
  * the chart) for the first asked row of the first page. Only when the row above, on the same attachment and page, has her
  * `confirm` that counts and was kept (`checking` or `dated`), its last box has a part that was read, and the row would not
- * end after `today`; never the day that was not kept. A pre-filled day is never an answer: she saves it.
+ * end after `today`; never the day that was not kept. A pre-filled day is never an answer: she saves it. With `answered`
+ * (2.102.0), also an answered row (`checking` or `dated`) none of whose values is confirmed or written, when the rule now
+ * gives another day than hers (the row above changed): her app may then offer the new day (a host that answers rows itself
+ * re-answers them); a row with a written value keeps its day.
  */
-export function suggestedRowDays (conv: DocumentConversation, opts: { today: string; firstDay?: string | null }): Record<string, string> {
+export function suggestedRowDays (conv: DocumentConversation, opts: { today: string; firstDay?: string | null; answered?: boolean }): Record<string, string> {
   const out: Record<string, string> = {};
   const rows = gridRows(conv);
   const asked = rows.filter(r => r.question != null);
   const first = asked[0];
+  // `answered` (2.102.0): also an answered row none of whose values is written, when the rule now gives another day (the row
+  // above changed); a row with a written value keeps its day
+  const resuggest = (r: GridRow): boolean => opts.answered === true && (r.state === 'checking' || r.state === 'dated') &&
+    !r.values.some(v => v.writtenEventId != null || v.state === 'confirmed' || v.state === 'corrected');
   for (const r of asked) {
-    if (r.state !== 'asked' && r.state !== 'day-not-kept') continue;
+    if (r.state !== 'asked' && r.state !== 'day-not-kept' && !resuggest(r)) continue;
     if (r.askedColumn == null || r.lastColumn == null) continue;
     let day: string | null = null;
     if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay)) day = dayOffset(opts.firstDay, r.askedColumn - 1);
@@ -1681,6 +1688,8 @@ export function suggestedRowDays (conv: DocumentConversation, opts: { today: str
       day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
     }
     if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn) > opts.today) continue;
+    // an answered row: only when the rule gives another day than hers
+    if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day) continue;
     out[(r.question as QuestionView).item.id] = day;
   }
   return out;

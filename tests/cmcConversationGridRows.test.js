@@ -94,6 +94,22 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(dated, DOC), { today: TODAY }), { q2: '2026-09-29' });
   });
 
+  it('[CNVW7] answered (2.102.0): an answered row is re-suggested when the row above changed, unless a value of it is confirmed', () => {
+    const q = (row) => item('q' + row, 'question', rowDate(row));
+    // row 1 moved from 2026-09-01 to 2026-09-03 (her later answer); row 2 answered 2026-09-29 (deduced from the old day)
+    const moved = [q(1), ...datedRow(1, 28, '2026-09-03'), confirm('a1', 'q1', '2026-09-01', 20), confirm('a1b', 'q1', '2026-09-03', 22),
+      q(2), ...undatedRow(2, 20), confirm('a2', 'q2', '2026-09-29', 21)];
+    const conv = cv.conversationOf(moved, DOC);
+    assert.deepStrictEqual(cv.suggestedRowDays(conv, { today: TODAY }), {}, 'without the option: only rows still asked');
+    assert.deepStrictEqual(cv.suggestedRowDays(conv, { today: TODAY, answered: true }), { q2: '2026-10-01' });
+    // the same day as hers: nothing to offer
+    const same = [q(1), ...datedRow(1, 28, '2026-09-01'), confirm('a1', 'q1', '2026-09-01'), q(2), ...undatedRow(2, 20), confirm('a2', 'q2', '2026-09-29', 21)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(same, DOC), { today: TODAY, answered: true }), {});
+    // a value of row 2 confirmed (written): its day is kept
+    const written = [...moved, item('w2', 'answer', { kind: 'answer', inReplyTo: 'v-1-2-1', about: DOC, action: 'confirm', candidateIds: ['c-1-2-1'], written: [{ candidateId: 'c-1-2-1', eventId: 'e1' }] }, 30)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(written, DOC), { today: TODAY, answered: true }), {});
+  });
+
   it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
     const items = [item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'),
       item('q2', 'question', rowDate(2)), ...undatedRow(2, 30),
