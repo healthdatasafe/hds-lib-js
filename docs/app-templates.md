@@ -711,7 +711,7 @@ appTemplates.isExistingStreamRef(value);
 |--------|---------|
 | `getOrCreateBridgeAccess(conn, { name, permissions, clientData? })` | Find a bridge access by name, or create it |
 | `ensureBridgeAccess(conn, { ..., updateIfDifferent? })` | Same, and optionally update its permissions in place |
-| `findConnectorAccesses`, `getOrCreateConnectorAccess`, `connectorAccessRefusal`, `connectorAccessName`, `syncStatusLeafFor`, `connectorCmcAppCode`, `connectorIdFromCmcAppCode`, `markConnectorDisconnected`, `disconnectedStatusContent`, `CONNECTOR_STATUS_TYPE` | Catalogue connectors (bridges): the user's connection to a connector, its minimal access, its `sync-status/connector-v1` status |
+| `findConnectorAccesses`, `getOrCreateConnectorAccess`, `connectorAccessRefusal`, `connectorAccessName`, `syncStatusLeafFor`, `connectorCmcAppCode`, `connectorIdFromCmcAppCode`, `markConnectorDisconnected`, `disconnectedStatusContent`, `CONNECTOR_STATUS_TYPE`, `CONNECTOR_ACCESS_EXPIRE_AFTER`, `CONNECTOR_ACCESS_REUSE_MIN_SECONDS` | Catalogue connectors (bridges): the user's connection to a connector, its minimal access (expires after an hour; stale leftovers are deleted), its `sync-status/connector-v1` status |
 | `executeHook`, `executeDisconnect`, `expand` | Run a connector's connect / disconnect hook descriptor; `expand` fills the `${variable}` placeholders of a hook template |
 | `offerStreamsToCreate`, `offerStreamsToApiCalls` | Streams to create on the patient account for offered permissions |
 | `getSectionItemLabels`, `collectItemLabelsFromSections`, `collectItemLabels` | Per-item label overrides from section customizations (`collectItemLabels` walks `contact.cmcRelationships[].hdsFormSpec.sections`) |

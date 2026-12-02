@@ -10,6 +10,8 @@ export type { BridgeAccessOptions, BridgeAccessResult } from './bridgeAccess.ts'
 // Catalogue connectors: matching rule, connector access, status; hook executor; offer streams.
 export {
   CONNECTOR_STATUS_TYPE,
+  CONNECTOR_ACCESS_EXPIRE_AFTER,
+  CONNECTOR_ACCESS_REUSE_MIN_SECONDS,
   connectorCmcAppCode,
   connectorIdFromCmcAppCode,
   findConnectorAccesses,
