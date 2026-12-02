@@ -131,8 +131,10 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     const fd = { firstDay: '2025-12-01' };
     assert.deepStrictEqual(s([q(1), ...undatedRow(1, 28), skip('s1', 'q1'), qp(2, 3, 1), ...undatedRow(2, 25)], fd), { q2: '2026-01-03' });
     assert.deepStrictEqual(s([item('q1', 'question', rowDate(1), 10, 40), ...undatedRow(1, 28), confirm('a1', 'q1', '2024-12-25', 30), qp(2, 3, 1), ...undatedRow(2, 25)], fd), { q1: '2025-12-01', q2: '2026-01-03' }, 'row 1 handed back: firstDay for it');
-    assert.deepStrictEqual(s([q(6), ...undatedRow(6, 28), confirm('a6', 'q6', '2024-12-25'), qp(1, 3, 1, 10, 10, 2), ...undatedRow(1, 25, false, 2)], fd), { q1: '2026-01-03' });
-    assert.deepStrictEqual(s([...above('2024-12-25'), qp(3, 3, 1), ...undatedRow(3, 25)], fd), { q3: '2026-01-03' }, 'a gap row: no row above');
+    // 2.108.0 (4.73.0): another page and a gap row take the year from the nearest row before them that has a day
+    assert.deepStrictEqual(s([q(6), ...undatedRow(6, 28), confirm('a6', 'q6', '2024-12-25'), qp(1, 3, 1, 10, 10, 2), ...undatedRow(1, 25, false, 2)], fd), {}, '2025-01-03 does not start after page 1 row 6 (to 2025-01-21)');
+    assert.deepStrictEqual(s([q(6), ...undatedRow(6, 7), confirm('a6', 'q6', '2024-12-25'), qp(1, 3, 1, 10, 10, 2), ...undatedRow(1, 25, false, 2)], fd), { q1: '2025-01-03' }, 'from page 1 row 6, never firstDay\'s 2026');
+    assert.deepStrictEqual(s([...above('2024-12-25'), qp(3, 3, 1), ...undatedRow(3, 25)], fd), {}, 'a gap row: from row 1, 2025-01-03 overlaps it');
     assert.deepStrictEqual(s([...above('2024-12-25'), qp(3, 3, 1), ...undatedRow(3, 25)], { firstDay: '2024-12-25' }), {}, 'a gap row: 2025-01-03 overlaps row 1');
     // a day that does not exist in the year found: nothing, not the day after the row above either
     assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 28)], { firstDay: '2026-01-01' }), {}, '2026 is not a leap year');
@@ -209,7 +211,7 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     assert.deepStrictEqual(s([...above('2026-01-10', 7), qp(2, 20, 1), ...undatedRow(2, 25)], '2026-12-02'), { q2: '2026-01-20' });
   });
 
-  it('[CNVW11] 2.107.1: with no kept row above, the printed day\'s year comes from firstDay, never from today; nothing without firstDay', () => {
+  it('[CNVW11] 2.107.1 (2.108.0: within 100 days): with no row before it that has a day, the printed day\'s year comes from firstDay, never from today; nothing without firstDay', () => {
     const q = (row, column = 1) => item('q' + row, 'question', rowDate(row, column));
     const qp = (row, dayOfMonth, month) => item('q' + row, 'question', { ...rowDate(row), context: { ...box(1, row), printedDate: { dayOfMonth, month } } });
     const s = (items, today, opts = {}) => {
@@ -233,13 +235,17 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     assert.deepStrictEqual(s(kept, '2026-12-02', FIRST), { q2: '2025-07-20', q3: '2025-08-13', q4: '2025-09-07' });
     // from firstDay, overlapping the nearest dated row above (row 1 to 2025-07-19): nothing
     assert.deepStrictEqual(s([qp(1, 24, 6), ...undatedRow(1, 26), confirm('a1', 'q1', '2025-06-24'), qp(3, 10, 7), ...undatedRow(3, 20)], '2026-12-02', FIRST), {});
-    // printed before firstDay in its calendar year: next year's (within 366 days), then the same drops
-    assert.deepStrictEqual(s([qp(1, 20, 6), ...undatedRow(1, 10)], '2026-12-02', FIRST), { q1: '2026-06-20' });
-    assert.deepStrictEqual(s([qp(1, 20, 6), ...undatedRow(1, 10)], '2026-06-25', FIRST), {}, 'its boxes after today');
-    assert.deepStrictEqual(s([qp(1, 20, 6), ...undatedRow(1, 10), q(2), ...undatedRow(2, 10), confirm('a2', 'q2', '2026-06-25')], '2026-12-02', FIRST), {}, 'overlaps the row below');
+    // printed before firstDay in its calendar year: next year's, more than 100 days after it (2.108.0, 4.73.0): nothing
+    assert.deepStrictEqual(s([qp(1, 20, 6), ...undatedRow(1, 10)], '2026-12-02', FIRST), {}, 'never 2026-06-20: a year to guess');
+    // within 100 days of firstDay, the same drops
+    const MARCH = { firstDay: '2026-03-20' };
+    assert.deepStrictEqual(s([qp(1, 20, 6), ...undatedRow(1, 10)], '2026-12-02', MARCH), { q1: '2026-06-20' });
+    assert.deepStrictEqual(s([qp(1, 20, 6), ...undatedRow(1, 10)], '2026-06-25', MARCH), {}, 'its boxes after today');
+    assert.deepStrictEqual(s([qp(1, 20, 6), ...undatedRow(1, 10), q(2), ...undatedRow(2, 10), confirm('a2', 'q2', '2026-06-25')], '2026-12-02', MARCH), {}, 'overlaps the row below');
     // a day that does not exist in the year found: nothing, never a later leap year
     assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 10)], '2028-12-02', { firstDay: '2025-03-01' }), {}, 'never 2028-02-29');
-    assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 10)], '2028-12-02', { firstDay: '2027-03-01' }), { q1: '2028-02-29' });
+    assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 10)], '2028-12-02', { firstDay: '2027-03-01' }), {}, '2.108.0: 365 days after firstDay');
+    assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 10)], '2028-12-02', { firstDay: '2028-02-01' }), { q1: '2028-02-29' });
     // with a kept row above: 2.107.0 unchanged, firstDay plays no part
     const above = (day, n) => [q(1), ...undatedRow(1, n), confirm('a1', 'q1', day)];
     assert.deepStrictEqual(s([...above('2026-10-01', 30), qp(2, 31, 10), ...undatedRow(2, 28)], '2026-12-02', FIRST), { q2: '2026-10-31' });
@@ -247,6 +253,72 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     assert.deepStrictEqual(s([...above('2026-01-01', 28), qp(2, 12, 4), ...undatedRow(2, 28)], '2026-12-02', FIRST), {}, '101 days after the row above');
     // without printedDate: the deduction, unchanged
     assert.deepStrictEqual(s([...above('2026-11-01', 28), q(2)], '2026-12-02', FIRST), { q2: '2026-11-29' });
+  });
+
+  it('[CNVW12] 2.108.0 (4.73.0): the year chains from the nearest row before it that has a day, across pages; 100 days from it; after its last box', () => {
+    const at = (column, row, page, att) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: att, page, bbox: [column * 2.5, 10 + row * 12, 2.5, 12] } });
+    // a question `id` at (row, page, attachment), with a printed day and month or none; a row of `n` undated boxes
+    const Q = (id, row, printed = null, page = 1, att = 'att1') => item(id, 'question', { kind: 'question', about: DOC, code: 'which-row-date', context: { ...at(1, row, page, att), ...(printed == null ? {} : { printedDate: { dayOfMonth: printed[0], month: printed[1] } }) } });
+    const R = (row, n, page = 1, att = 'att1') => Array.from({ length: n }, (_, i) => item(`u-${att}-${page}-${row}-${i + 1}`, 'proposed-value',
+      { kind: 'proposed-value', about: DOC, candidateId: `u-${att}-${page}-${row}-${i + 1}`, printed: { label: String(i + 1), value: 'P' }, ...at(i + 1, row, page, att), proposal: proposal(null), status: 'check', extraction: X }));
+    const P = (id, row, printed, n = 26, page = 1, att = 'att1') => [Q(id, row, printed, page, att), ...R(row, n, page, att)];
+    const s = (items, today, opts = {}) => {
+      const conv = cv.conversationOf(items, DOC);
+      const out = cv.suggestedRowDays(conv, { today, ...opts });
+      for (const [id, day] of Object.entries(out)) assert.strictEqual(cv.rowDayRefusal(conv, id, day, today), null, `${id} ${day}`);
+      return out;
+    };
+    const T = '2026-12-02';
+    const FIRST = { firstDay: '2025-06-24' };
+    // (1) a chart longer than a year, none kept: 15 rows, 8 on page 1, 7 on page 2
+    const printed = [[24, 6], [22, 7], [19, 8], [16, 9], [14, 10], [11, 11], [9, 12], [6, 1], [3, 2], [3, 3], [31, 3], [28, 4], [26, 5], [23, 6], [21, 7]];
+    const long = printed.flatMap((p, i) => P('q' + (i + 1), i < 8 ? i + 1 : i - 7, p, 26, i < 8 ? 1 : 2));
+    const days = ['2025-06-24', '2025-07-22', '2025-08-19', '2025-09-16', '2025-10-14', '2025-11-11', '2025-12-09', '2026-01-06',
+      '2026-02-03', '2026-03-03', '2026-03-31', '2026-04-28', '2026-05-26', '2026-06-23', '2026-07-21'];
+    assert.deepStrictEqual(s(long, T, FIRST), Object.fromEntries(days.map((d, i) => ['q' + (i + 1), d])), 'row 15 never 2025-07-21');
+    // (2) a row with no day is passed over
+    assert.deepStrictEqual(s([...P('q1', 1, [24, 6]), Q('q2', 2), ...R(2, 26), ...P('q3', 3, [19, 8])], T, FIRST), { q1: '2025-06-24', q3: '2025-08-19' });
+    // (3) 100 days from the day that gives the year (row 1's, three rows passed over), 101 not
+    const plain = [Q('q2', 2), ...R(2, 26), Q('q3', 3), ...R(3, 26), Q('q4', 4), ...R(4, 26)];
+    assert.deepStrictEqual(s([...P('q1', 1, [24, 6]), ...plain, ...P('q5', 5, [2, 10], 10)], T, FIRST), { q1: '2025-06-24', q5: '2025-10-02' });
+    assert.deepStrictEqual(s([...P('q1', 1, [24, 6]), ...plain, ...P('q5', 5, [3, 10], 10)], T, FIRST), { q1: '2025-06-24' });
+    // (4) from firstDay, the same bound
+    assert.deepStrictEqual(s(P('q1', 1, [2, 10], 10), T, FIRST), { q1: '2025-10-02' });
+    assert.deepStrictEqual(s(P('q1', 1, [3, 10], 10), T, FIRST), {});
+    assert.deepStrictEqual(s(P('q1', 1, [20, 6], 10), T, FIRST), {}, 'never 2026-06-20: a year to guess');
+    // (5) a dropped row gives no year: row 3 from row 1
+    assert.deepStrictEqual(s([...P('q1', 1, [24, 6]), ...P('q2', 2, [13, 3]), ...P('q3', 3, [19, 8])], T, FIRST), { q1: '2025-06-24', q3: '2025-08-19' }, 'q2 would be 2026-03-13');
+    // (6) after a drop, no row further up
+    assert.deepStrictEqual(s([...P('q1', 1, [24, 6]), ...P('q2', 2, [22, 9]), ...P('q3', 3, [19, 8])], T, FIRST), { q1: '2025-06-24', q2: '2025-09-22' }, 'q3 neither 2025-08-19 from row 1 nor 2026-08-19');
+    // (7) the row starts after the last box of the row that gives the year (row 1 to 2025-07-19)
+    assert.deepStrictEqual(s([...P('q1', 1, [24, 6]), ...P('q2', 2, [10, 7]), ...P('q3', 3, [22, 7])], T, FIRST), { q1: '2025-06-24', q3: '2025-07-22' });
+    // (8) her day gives the year, firstDay plays no part
+    const hers = [Q('q1', 1), ...R(1, 26), confirm('a1', 'q1', '2024-06-24')];
+    assert.deepStrictEqual(s([...hers, ...P('q2', 2, [22, 7]), ...P('q3', 3, [19, 8])], T, FIRST), { q2: '2024-07-22', q3: '2024-08-19' });
+    // (9) page 2 chains from page 1; another attachment does not
+    const p1 = (n, att = 'att1') => [Q('q6', 6, null, 1, att), ...R(6, n, 1, att), confirm('a6', 'q6', '2026-07-01')];
+    assert.deepStrictEqual(s([...p1(20), ...P('p2q1', 1, [27, 7], 10, 2)], T, FIRST), { p2q1: '2026-07-27' }, 'never 2025-07-27');
+    assert.deepStrictEqual(s([...p1(28), ...P('p2q1', 1, [27, 7], 10, 2)], T, FIRST), {}, 'page 1 row 6 runs to 2026-07-28');
+    assert.deepStrictEqual(s([...p1(20, 'att2'), ...P('p2q1', 1, [27, 7], 10, 2)], T, FIRST), { p2q1: '2025-07-27' }, 'another attachment: firstDay');
+    // firstDay only on the first asked row's attachment
+    assert.deepStrictEqual(s([...P('a1q1', 1, [24, 6]), ...P('b1q1', 1, [5, 7], 26, 1, 'att2')], T, FIRST), { a1q1: '2025-06-24' });
+    // (10) no firstDay: nothing until a row has her day
+    assert.deepStrictEqual(s(long, T), {});
+    assert.deepStrictEqual(s([...[Q('q1', 1), ...R(1, 26), confirm('a1', 'q1', '2025-06-24')], ...P('q2', 2, [22, 7]), ...P('q3', 3, [19, 8])], T), { q2: '2025-07-22', q3: '2025-08-19' });
+    // (11) a row dropped for today is passed over
+    assert.deepStrictEqual(s([...P('q1', 1, [24, 6]), ...P('q2', 2, [22, 7]), ...P('q3', 3, [19, 8]), ...P('q4', 4, [16, 9])], '2025-08-20', FIRST), { q1: '2025-06-24', q2: '2025-07-22' });
+    // (12) a deduced pre-fill is a link
+    assert.deepStrictEqual(s([Q('q1', 1), ...R(1, 28), confirm('a1', 'q1', '2025-06-24'), Q('q2', 2), ...R(2, 20), ...P('q3', 3, [19, 8])], T), { q2: '2025-07-22', q3: '2025-08-19' });
+    // an answered row re-suggested: her day, not the offered one, gives the year
+    const moved = [Q('q1', 1, [24, 6]), ...R(1, 26), confirm('a1', 'q1', '2025-06-20'), ...P('q2', 2, [17, 7])];
+    assert.deepStrictEqual(s(moved, T, { ...FIRST, answered: true }), { q1: '2025-06-24', q2: '2025-07-17' }, 'from 2025-06-24 row 1 would run to 2025-07-19');
+  });
+
+  it('[CNVW13] 2.108.0 (4.73.0): rowDayRefusal: a dated row with no proposed value blocks an overlap by its asked box', () => {
+    const items = [item('q1', 'question', rowDate(1, 3)), confirm('a1', 'q1', '2026-09-10'), item('q2', 'question', rowDate(2)), ...undatedRow(2, 10)];
+    const conv = cv.conversationOf(items, DOC);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-10', TODAY), 'overlaps-row-above');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-11', TODAY), null);
   });
 
   it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
@@ -361,6 +433,23 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     assert.deepStrictEqual(cv.checkConversationItem({ ...value(6), mismatch: { printedDate, day: '2026-10-29' } }).filter((i) => /mismatch/.test(i)).length > 0, true);
     // one mismatch per column
     assert.ok(cv.checkConversationItem({ ...rowDate(1, 2), context: { ...box(2), mismatches: [mismatches[0], mismatches[0]] } }).some((i) => /one mismatch per column/.test(i)));
+  });
+
+  it('[CNVW14] 2.108.0 (4.73.0): writeQuestion refuses a second is-this-yours while one exists, answered or not', async () => {
+    const { person, rel, streams } = await setup();
+    const ask = { kind: 'question', about: DOC, code: 'is-this-yours' };
+    const refused = (e) => e.innerObject?.reason === 'invalid-item' && e.innerObject.issues.includes('question is-this-yours: the document has one');
+    const q0 = await cv.writeQuestion(person, streams, ask);
+    await assert.rejects(cv.writeQuestion(person, streams, ask), refused);
+    await assert.rejects(cv.writeQuestion(person, streams, { ...ask, context: { anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [1, 1, 10, 5] } } }), refused);
+    await cv.answerQuestion(person, rel, { questionId: q0, action: 'confirm', shownAt: person.clock });
+    await assert.rejects(cv.writeQuestion(person, streams, ask), refused, 'answered: still refused');
+    // once it is gone (R10), asked again
+    await person.apiOne('events.delete', { id: q0 });
+    await person.apiOne('events.delete', { id: q0 });
+    assert.ok(await cv.writeQuestion(person, streams, ask));
+    // a which-row-date is not concerned
+    assert.ok(await cv.writeQuestion(person, streams, rowDate(1)));
   });
 });
 
