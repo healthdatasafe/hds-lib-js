@@ -28223,6 +28223,10 @@ exports.sourceGridOf = sourceGridOf;
 exports.isDatedGrid = isDatedGrid;
 exports.isTableByColumn = isTableByColumn;
 exports.isDatedPerPage = isDatedPerPage;
+exports.isUndatedGridValue = isUndatedGridValue;
+exports.gridRows = gridRows;
+exports.suggestedRowDays = suggestedRowDays;
+exports.rowDayRefusal = rowDayRefusal;
 exports.answeredDateOf = answeredDateOf;
 exports.acceptProposedValues = acceptProposedValues;
 exports.answerQuestion = answerQuestion;
@@ -28242,6 +28246,7 @@ exports.removeNotes = removeNotes;
 exports.postConversationAlert = postConversationAlert;
 exports.listConversationAlerts = listConversationAlerts;
 exports.writeQuestion = writeQuestion;
+exports.rewriteQuestion = rewriteQuestion;
 exports.writeProposedValues = writeProposedValues;
 exports.writeProposedDocument = writeProposedDocument;
 exports.deleteConversationItems = deleteConversationItems;
@@ -28913,8 +28918,9 @@ function basisFits(answer, target) {
 function itemsToDeleteAtDone(conv) {
     const out = new Set();
     const shown = new Set(conv.proposedValues.map(p => p.item.id));
+    // 4.66.0: an undated value can never be confirmed once its row's question goes; it goes with it
     for (const pv of conv.proposedValues)
-        if (pv.state !== 'open')
+        if (pv.state !== 'open' || isUndatedGridValue(pv.item.content))
             out.add(pv.item.id);
     for (const i of conv.received)
         if (i.kind === 'proposed-value' && !shown.has(i.id))
@@ -29743,6 +29749,161 @@ function gridRowKeyOf(anchor, grid) {
 /** The page a `which-page-date` question or a proposed value's anchor names: `attachmentId|page`. */
 function pageKeyOf(anchor) {
     return [anchor?.attachmentId, anchor?.page].join('|');
+}
+// ---- 4.66.0: a dated grid read in one pass (CONVERSATION.md § A dated grid) ---- //
+/** Whether a proposed value is an undated value of a dated grid (4.66.0): a box read, its row's day not given yet. */
+function isUndatedGridValue(content) {
+    return content?.grid != null && content.reason !== exports.REASON_NOT_READ && content.proposal != null && content.proposal.time == null;
+}
+/** Her `confirm` answers to a `which-row-date` that count (not void, R3: given after the question's last change), their `time`s. */
+function confirmedRowDays(conv, q) {
+    return conv.answers.filter(a => a.content.inReplyTo === q.item.id && a.content.action === 'confirm' && !(q.item.modified > a.created) &&
+        typeof a.content.time === 'number' && a.content.timePrecision === 'day').map(a => a.content.time);
+}
+const isoDay = (t) => new Date(t * 1000).toISOString().slice(0, 10);
+const dayOffset = (day, n) => new Date(Date.parse(day + 'T12:00:00Z') + n * DAY * 1000).toISOString().slice(0, 10);
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+/** The rows of a dated grid (4.66.0), ordered by attachment, page and row; pure, from the conversation only. */
+function gridRows(conv) {
+    const rows = new Map();
+    const rowOf = (anchor, grid) => {
+        const key = gridRowKeyOf(anchor, grid);
+        if (key == null)
+            return null;
+        let r = rows.get(key);
+        if (r == null) {
+            r = { key, attachmentId: anchor?.attachmentId ?? null, page: anchor?.page ?? null, row: grid.row, question: null, state: 'unasked', askedColumn: null, lastColumn: null, lastRead: false, day: null, notKeptDay: null, values: [] };
+            rows.set(key, r);
+        }
+        return r;
+    };
+    for (const q of conv.questions) {
+        if (q.code !== exports.QUESTION_CODES.WHICH_ROW_DATE)
+            continue;
+        const r = rowOf(q.item.content.context?.anchor, q.item.content.context?.grid);
+        if (r == null)
+            continue;
+        r.question = q;
+        r.askedColumn = Number.isInteger(q.item.content.context?.grid?.column) ? q.item.content.context.grid.column : null;
+    }
+    for (const pv of conv.proposedValues) {
+        if (pv.state === 'replaced')
+            continue;
+        const r = rowOf(pv.item.content.anchor, pv.item.content.grid);
+        if (r != null)
+            r.values.push(pv);
+    }
+    for (const r of rows.values()) {
+        const columns = r.values.map(v => v.item.content.grid.column).filter((n) => Number.isInteger(n));
+        r.lastColumn = columns.length === 0 ? null : Math.max(...columns);
+        r.lastRead = r.values.some(v => v.item.content.grid.column === r.lastColumn && v.item.content.reason !== exports.REASON_NOT_READ);
+        const dated = r.values.some(v => typeof v.item.content.proposal?.time === 'number');
+        const q = r.question;
+        if (q == null) {
+            r.state = dated ? 'dated' : 'unasked';
+            continue;
+        }
+        const days = confirmedRowDays(conv, q);
+        if (q.state === 'answered' && days.length > 0) {
+            r.day = isoDay(q.answer?.content.time ?? days[days.length - 1]);
+            if (dated)
+                r.state = 'dated';
+            else if (r.values.some(v => isUndatedGridValue(v.item.content)))
+                r.state = 'checking';
+            // a contact before 4.66.0: the row's boxes written `not-read` after her answer
+            else if (r.values.some(v => v.item.content.reason === exports.REASON_NOT_READ && v.item.created > (q.answer?.created ?? Infinity))) {
+                r.state = 'day-not-kept';
+                r.notKeptDay = r.day;
+                r.day = null;
+            }
+            else
+                r.state = 'checking';
+            continue;
+        }
+        if (q.state === 'skipped') {
+            r.state = 'set-aside';
+            continue;
+        }
+        const voided = conv.answers.filter(a => a.content.inReplyTo === q.item.id && a.content.action === 'confirm' && q.item.modified > a.created && typeof a.content.time === 'number').at(-1);
+        if (voided != null) {
+            r.state = 'day-not-kept';
+            r.notKeptDay = isoDay(voided.content.time);
+        }
+        else
+            r.state = dated ? 'dated' : 'asked';
+    }
+    return [...rows.values()].sort((a, b) => String(a.attachmentId).localeCompare(String(b.attachmentId)) || (a.page ?? 0) - (b.page ?? 0) || a.row - b.row);
+}
+/** The day of a row's box at `column`, from its asked box's day. */
+function boxDay(r, day, column) {
+    return dayOffset(day, column - (r.askedColumn ?? 1));
+}
+/**
+ * The day to pre-fill in each open `which-row-date` (4.66.0, § A row's pre-filled day), by question id: the day after the
+ * last box of the row above, at the asked box; `firstDay` (`YYYY-MM-DD`, the day of column 1 that her app was given for
+ * the chart) for the first asked row of the first page. Only when the row above, on the same attachment and page, has her
+ * `confirm` that counts and was kept (`checking` or `dated`), its last box has a part that was read, and the row would not
+ * end after `today`; never the day that was not kept. A pre-filled day is never an answer: she saves it.
+ */
+function suggestedRowDays(conv, opts) {
+    const out = {};
+    const rows = gridRows(conv);
+    const asked = rows.filter(r => r.question != null);
+    const first = asked[0];
+    for (const r of asked) {
+        if (r.state !== 'asked' && r.state !== 'day-not-kept')
+            continue;
+        if (r.askedColumn == null || r.lastColumn == null)
+            continue;
+        let day = null;
+        if (r === first && opts.firstDay != null && ISO_DAY.test(opts.firstDay))
+            day = dayOffset(opts.firstDay, r.askedColumn - 1);
+        else {
+            const above = rows.find(x => x.attachmentId === r.attachmentId && x.page === r.page && x.row === r.row - 1);
+            if (above == null || (above.state !== 'checking' && above.state !== 'dated') || above.day == null || above.lastColumn == null || !above.lastRead)
+                continue;
+            day = dayOffset(boxDay(above, above.day, above.lastColumn), 1 + r.askedColumn - 1);
+        }
+        if (day == null || !ISO_DAY.test(day) || day === r.notKeptDay || boxDay(r, day, r.lastColumn) > opts.today)
+            continue;
+        out[r.question.item.id] = day;
+    }
+    return out;
+}
+/**
+ * Why a day for a `which-row-date` would not be kept (4.66.0), null when it can be sent: a day that is not `YYYY-MM-DD`, a
+ * box of the row after `today`, or a row that does not start after the nearest dated row above it ends, or end before the
+ * nearest dated row below it starts (same attachment and page). Her app says so before sending; the contact checks again
+ * (and the dates written on the row, which only it sees).
+ */
+function rowDayRefusal(conv, questionId, day, today) {
+    const rows = gridRows(conv);
+    const r = rows.find(x => x.question?.item.id === questionId);
+    if (r == null || r.askedColumn == null)
+        return 'unknown-question';
+    if (typeof day !== 'string' || !ISO_DAY.test(day) || Number.isNaN(Date.parse(day + 'T12:00:00Z')))
+        return 'invalid-day';
+    const columns = r.values.map(v => v.item.content.grid.column);
+    const from = boxDay(r, day, Math.min(r.askedColumn, ...columns));
+    const to = boxDay(r, day, Math.max(r.askedColumn, ...columns));
+    if (to > today)
+        return 'after-today';
+    const span = (x) => {
+        if (x.day == null || x.askedColumn == null || x.values.length === 0)
+            return null;
+        const cs = x.values.map(v => v.item.content.grid.column);
+        return [boxDay(x, x.day, Math.min(...cs)), boxDay(x, x.day, Math.max(...cs))];
+    };
+    const same = rows.filter(x => x !== r && x.attachmentId === r.attachmentId && x.page === r.page && (x.state === 'checking' || x.state === 'dated'));
+    const above = same.filter(x => x.row < r.row).at(-1);
+    const below = same.find(x => x.row > r.row);
+    const a = above == null ? null : span(above);
+    if (a != null && from <= a[1])
+        return 'overlaps-row-above';
+    const b = below == null ? null : span(below);
+    if (b != null && to >= b[0])
+        return 'overlaps-row-below';
+    return null;
 }
 /** The `which-date` answer that dates a proposed value without `proposal.time`; never one on a dated grid, a table read per column or a document dated per page. */
 function answeredDateOf(conv, candidateId) {
@@ -30647,6 +30808,27 @@ async function writeQuestion(personConnection, streams, content) {
     return event.id;
 }
 /**
+ * 4.66.0, § A dated grid, a day handed back: the contact rewrites a `which-row-date` in place, its content unchanged, so
+ * her `confirm` on it is void (R3: the question was modified after the answer) and the question waits again. Only a
+ * `which-row-date` of the document on the `received` child, and only while a `confirm` of hers on it counts. Returns
+ * false (nothing written) when there is no such answer to hand back.
+ */
+async function rewriteQuestion(personConnection, streams, about, questionId) {
+    const items = await listConversationItems(personConnection, streams, { about });
+    const conv = conversationOf(items, about);
+    if (conv.identity === 'not-mine')
+        notMine('rewriteQuestion');
+    const q = conv.questions.find(x => x.item.id === questionId);
+    if (q == null || q.item.direction !== 'received')
+        throw new errors_ts_1.HDSLibError('rewriteQuestion: not a question of the document on the received child', { reason: 'invalid-item', questionId });
+    if (q.code !== exports.QUESTION_CODES.WHICH_ROW_DATE)
+        throw new errors_ts_1.HDSLibError('rewriteQuestion: only a which-row-date is handed back', { reason: 'invalid-item', questionId });
+    if (confirmedRowDays(conv, q).length === 0)
+        return false;
+    await personConnection.apiOne('events.update', { id: q.item.id, update: { content: q.item.content } }, 'event');
+    return true;
+}
+/**
  * Write the proposed values of one document on the person's `received` child (R5: idempotent per `candidateId`): a
  * new candidate is created, an unanswered one rewritten in place, one already answered or written left alone. Each
  * is checked first (schema, § What a writer MUST include, `replaces` naming a proposed value of the document that she
@@ -30679,8 +30861,26 @@ async function writeProposedValues(personConnection, streams, about, contents) {
             const p = c.proposal;
             if (c.grid == null)
                 own.push('grid is required on a dated grid');
-            if (p != null && (typeof p.time !== 'number' || ((p.time % DAY) + DAY) % DAY !== 12 * HOUR || p.clientData?.hdsTimePrecision !== 'day'))
+            // 4.66.0: undated (no time, no precision) before her confirm of its row; dated only after it, with her day by column
+            else if (p != null && p.time == null) {
+                if (p.clientData?.hdsTimePrecision != null)
+                    own.push('an undated value of a dated grid has no hdsTimePrecision');
+            }
+            else if (p != null && (typeof p.time !== 'number' || ((p.time % DAY) + DAY) % DAY !== 12 * HOUR || p.clientData?.hdsTimePrecision !== 'day')) {
                 own.push('a value of a dated grid has its day: proposal.time at 12:00 UTC, hdsTimePrecision day');
+            }
+            else if (p != null) {
+                const asked = conv.questions.find(q => q.code === exports.QUESTION_CODES.WHICH_ROW_DATE && gridRowKeyOf(q.item.content.context?.anchor, q.item.content.context?.grid) === gridRowKeyOf(c.anchor, c.grid));
+                if (asked != null) {
+                    // her days that count (a later answer changes nothing once a value of the row is written, so any of them)
+                    const column = asked.item.content.context?.grid?.column;
+                    const days = confirmedRowDays(conv, asked).map(t => t + (c.grid.column - column) * DAY);
+                    if (days.length === 0)
+                        own.push('its row is asked (which-row-date) and not confirmed');
+                    else if (!days.includes(p.time))
+                        own.push('a value of an asked row takes her day by its column');
+                }
+            }
         }
         if (own.length === 0 && (c.column != null || isTableByColumn(conv))) {
             const p = c.proposal;
@@ -33477,7 +33677,9 @@ function sameBox(a, b) {
  * Why a typed value cannot be sent for a box (D77), null when it can (pure): the candidate is a `not-read` box of a dated
  * grid (with `grid` and `anchor`), open or skipped, not changed since `shownAt`, the conversation not `not-mine`; the
  * engine that placed the box is vouched for (the box is its claim); the value passes `checkValueProposal`; `time` is
- * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day.
+ * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day. Since 2.101.0
+ * (data-model 4.66.0) the box's row must have her day, kept by the contact (`gridRows`: `checking` or `dated`), else
+ * `row-not-dated`, and `time` is that day by the box's column, else `day-differs`.
  */
 function enteredRefusal(conv, entry, params) {
     const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
@@ -33503,6 +33705,12 @@ function enteredRefusal(conv, entry, params) {
         return 'invalid-time';
     const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== 'not-read' && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
     if (read != null && read.item.content.proposal.time !== t)
+        return 'day-differs';
+    // 4.66.0: the box's row must have her day, kept by the contact; the day is that day by the box's column
+    const row = (0, conversation_ts_1.gridRows)(conv).find(r => r.values.includes(pv));
+    if (row == null || row.question == null || (row.state !== 'checking' && row.state !== 'dated') || row.day == null || row.askedColumn == null)
+        return 'row-not-dated';
+    if (t !== Date.parse(row.day + 'T12:00:00Z') / 1000 + (c.grid.column - row.askedColumn) * DAY_S)
         return 'day-differs';
     return null;
 }
@@ -56444,6 +56652,205 @@ describe('[CNVX] a value she already has (basis existing-value), the self-contai
 
 /***/ },
 
+/***/ "./tests/cmcConversationGridRows.test.js"
+/*!***********************************************!*\
+  !*** ./tests/cmcConversationGridRows.test.js ***!
+  \***********************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+/**
+ * Data-model 4.66.0 (plan 128 D84, C-5): a dated grid read in one pass. Undated values, the rows' states, the pre-filled
+ * day of a row, a day refused before sending, a day handed back by the contact, and the writer's checks. Needs the
+ * published pack (HDS_TEST_MODEL_BASE to override) for the schema checks.
+ */
+
+
+
+
+const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
+const DOC = 'ckdoc0000001';
+const DAY = 86400;
+const noon = (day) => Date.parse(day + 'T12:00:00Z') / 1000;
+const X = { engine: 'hds-reader', engineVersion: '0.51.0', kbVersion: '0.4.0', backend: 'bedrock:sonnet' };
+const box = (column, row = 1, page = 1) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page, bbox: [column * 2.5, 10 + row * 12, 2.5, 12] } });
+const proposal = (time) => ({ itemKey: 'fertility-cycles-peak-day', type: 'activity/plain', content: null, ...(time == null ? {} : { time, clientData: { hdsTimePrecision: 'day' } }) });
+const value = (column, row = 1, time = null, page = 1) => ({ kind: 'proposed-value', about: DOC, candidateId: `c-${page}-${row}-${column}${time == null ? '' : '-' + time}`, printed: { label: String(column), value: 'P' }, ...box(column, row, page), proposal: proposal(time), status: 'check', extraction: X });
+const notRead = (column, row = 1, page = 1) => ({ kind: 'proposed-value', about: DOC, candidateId: `n-${page}-${row}-${column}`, printed: { label: String(column) }, ...box(column, row, page), status: 'unmapped', reason: 'not-read', extraction: X });
+const rowDate = (row = 1, column = 1, page = 1) => ({ kind: 'question', about: DOC, code: 'which-row-date', context: box(column, row, page) });
+const item = (id, kind, content, created = 10, modified = created) => ({ id, kind, about: DOC, direction: kind === 'answer' ? 'sent' : 'received', content, created, modified, time: created });
+const confirm = (id, q, day, created = 20) => item(id, 'answer', { kind: 'answer', inReplyTo: q, about: DOC, action: 'confirm', time: noon(day), timePrecision: 'day' }, created);
+const skip = (id, q, created = 20) => item(id, 'answer', { kind: 'answer', inReplyTo: q, about: DOC, action: 'skip' }, created);
+/** A row of `n` boxes from column 1, undated; the last one `not-read` when `lastNotRead`. */
+const undatedRow = (row, n, lastNotRead = false, page = 1) => Array.from({ length: n }, (_, i) => item(`v-${page}-${row}-${i + 1}`, 'proposed-value', lastNotRead && i === n - 1 ? notRead(i + 1, row, page) : value(i + 1, row, null, page)));
+const datedRow = (row, n, day, page = 1) => Array.from({ length: n }, (_, i) => item(`d-${page}-${row}-${i + 1}`, 'proposed-value', value(i + 1, row, noon(day) + i * DAY, page), 30));
+const TODAY = '2026-12-01';
+
+describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
+  it('[CNVW1] undated values: what they are; gridRows states asked, checking, dated, set-aside, day not kept, unasked', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isUndatedGridValue(value(3)), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isUndatedGridValue(value(3, 1, noon('2026-09-03'))), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isUndatedGridValue(notRead(3)), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isUndatedGridValue({ ...value(3), grid: undefined }), false);
+    const items = [
+      item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'), // answered, still undated: checking
+      item('q2', 'question', rowDate(2)), ...datedRow(2, 30, '2026-09-29'), confirm('a2', 'q2', '2026-09-29'), // dated
+      item('q3', 'question', rowDate(3)), ...undatedRow(3, 25), // asked
+      item('q4', 'question', rowDate(4)), ...undatedRow(4, 25), skip('s4', 'q4'), // set aside
+      item('q5', 'question', rowDate(5), 10, 40), ...undatedRow(5, 25), confirm('a5', 'q5', '2026-11-29', 30), // handed back
+      item('n6', 'proposed-value', notRead(4, 6)) // a row with nothing to date
+    ];
+    const rows = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(rows.map(r => [r.row, r.state]), [[1, 'checking'], [2, 'dated'], [3, 'asked'], [4, 'set-aside'], [5, 'day-not-kept'], [6, 'unasked']]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(rows.map(r => r.day), ['2026-09-01', '2026-09-29', null, null, null, null]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(rows[4].notKeptDay, '2026-11-29');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([rows[0].askedColumn, rows[0].lastColumn, rows[0].lastRead], [1, 28, true]);
+  });
+
+  it('[CNVW2] a contact before 4.66.0: an answered row whose boxes became not-read after her answer reads as day not kept', () => {
+    const old = [item('q2', 'question', rowDate(2)), item('n1', 'proposed-value', notRead(3, 2), 10), confirm('a2', 'q2', '2026-11-29', 20),
+      ...Array.from({ length: 5 }, (_, i) => item('m' + i, 'proposed-value', notRead(10 + i, 2), 25))];
+    const [r] = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(old, DOC));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([r.state, r.notKeptDay, r.day], ['day-not-kept', '2026-11-29', null]);
+    // the same before the contact worked on her answer: checking
+    const before = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(old.slice(0, 3), DOC));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(before[0].state, 'checking');
+  });
+
+  it('[CNVW3] the pre-filled day: the day after the row above, at the asked box; firstDay for the first row; never when it cannot be deduced', () => {
+    const q = (row, column = 1) => item('q' + row, 'question', rowDate(row, column));
+    // row 1: 28 boxes from 2026-09-01 (asked at box 1); row 2 asked at box 3
+    const base = [q(1), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'), q(2, 3), ...undatedRow(2, 30), q(3), ...undatedRow(3, 20)];
+    let s = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(base, DOC), { today: TODAY });
+    // row 1 ends 2026-09-28; row 2 starts 2026-09-29, its box 3 is 2026-10-01; row 3 waits for row 2
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s, { q2: '2026-10-01' });
+    s = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([...base, confirm('a2', 'q2', '2026-10-01')], DOC), { today: TODAY });
+    // row 2 (box 3 = 2026-10-01) ends at box 30 = 2026-10-28; row 3 starts 2026-10-29
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s, { q3: '2026-10-29' });
+    // firstDay pre-fills the first row (column 1's day, moved to the asked box)
+    const first = [item('q1', 'question', rowDate(1, 2)), ...undatedRow(1, 28)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(first, DOC), { today: TODAY, firstDay: '2026-10-05' }), { q1: '2026-10-06' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(first, DOC), { today: TODAY }), {});
+    // the row above ends on a box not read: no pre-fill
+    const unread = [q(1), ...undatedRow(1, 28, true), confirm('a1', 'q1', '2026-09-01'), q(2), ...undatedRow(2, 20)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(unread, DOC), { today: TODAY }), {});
+    // the row above skipped or handed back: no pre-fill
+    const skipped = [q(1), ...undatedRow(1, 28), skip('s1', 'q1'), q(2), ...undatedRow(2, 20)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(skipped, DOC), { today: TODAY }), {});
+    const back = [item('q1', 'question', rowDate(1), 10, 40), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01', 30), q(2), ...undatedRow(2, 20)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(back, DOC), { today: TODAY }), {});
+    // a gap row (row 2 without a question) between rows 1 and 3: row 3 is not pre-filled
+    const gap = [q(1), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'), q(3), ...undatedRow(3, 20)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(gap, DOC), { today: TODAY }), {});
+    // the row would run past today: no pre-fill
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(base, DOC), { today: '2026-10-15' }), {});
+    // never across pages
+    const pages = [q(6), ...undatedRow(6, 28), confirm('a6', 'q6', '2026-09-01'), item('p2', 'question', rowDate(1, 1, 2)), ...undatedRow(1, 20, false, 2)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(pages, DOC), { today: TODAY }), {});
+    // the row above dated by the contact: the same day
+    const dated = [q(1), ...datedRow(1, 28, '2026-09-01'), confirm('a1', 'q1', '2026-09-01'), q(2), ...undatedRow(2, 20)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(dated, DOC), { today: TODAY }), { q2: '2026-09-29' });
+  });
+
+  it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
+    const items = [item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'),
+      item('q2', 'question', rowDate(2)), ...undatedRow(2, 30),
+      item('q3', 'question', rowDate(3)), ...undatedRow(3, 10), confirm('a3', 'q3', '2026-11-10')];
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-29', TODAY), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-28', TODAY), 'overlaps-row-above');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-10-12', TODAY), 'overlaps-row-below');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-11-29', TODAY), 'after-today');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '29.09.2026', TODAY), 'invalid-day');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'nope', '2026-09-29', TODAY), 'unknown-question');
+  });
+
+  it('[CNVW5] at done an undated value goes with its row\'s question', () => {
+    const items = [item('q4', 'question', rowDate(4)), ...undatedRow(4, 3), skip('s4', 'q4'), item('n9', 'proposed-value', notRead(9, 4))];
+    const gone = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.itemsToDeleteAtDone(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC)).sort();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(gone, ['q4', 'v-1-4-1', 'v-1-4-2', 'v-1-4-3'].sort(), 'a not-read box stays until she answers it');
+  });
+});
+
+/** An account in memory (the calls the writers make). */
+function account () {
+  const state = { streams: [], events: new Map(), grant: null, n: 0, clock: 1000 };
+  const tick = () => ++state.clock;
+  state.apiOne = async function (method, params, key) {
+    const out = (k, v) => key ? v : { [k]: v };
+    switch (method) {
+      case 'streams.get': return out('streams', state.streams.filter(s => s.parentId === params.parentId));
+      case 'streams.create': state.streams.push({ parentId: null, ...structuredClone(params) }); return out('stream', params);
+      case 'events.create': { const now = tick(); const e = { id: 'ev-' + (++state.n), time: now, ...structuredClone(params), created: now, modified: now }; state.events.set(e.id, e); return out('event', structuredClone(e)); }
+      case 'events.getOne': {
+        const e = state.events.get(params.id);
+        if (e.type === 'consent/scope-update-cmc' && e.content.applied == null) { e.content = { ...e.content, applied: true, status: 'completed' }; state.grant = e.content.newPermissions; }
+        return out('event', structuredClone(e));
+      }
+      case 'accesses.get': return out('accesses', []);
+      case 'events.update': { const e = state.events.get(params.id); Object.assign(e, structuredClone(params.update), { modified: tick() }); return out('event', structuredClone(e)); }
+      case 'events.get': return out('events', [...state.events.values()].filter(e => !e.trashed && e.streamIds.some(id => params.streams.includes(id))).map(e => structuredClone(e)));
+      case 'events.delete': { const e = state.events.get(params.id); if (e.trashed) state.events.delete(params.id); else Object.assign(e, { trashed: true, modified: tick() }); return out('event', structuredClone(e)); }
+      default: throw new Error('unexpected ' + method);
+    }
+  };
+  return state;
+}
+
+describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () {
+  before(async function () {
+    this.timeout(20000);
+    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().load(`${MODEL_BASE}/pack.json`);
+  });
+  const COLLECTORS = ':_cmc:apps:hds-patient:collectors:reader--api-x';
+  const CHANNEL = [{ streamId: ':_cmc:inbox', level: 'create-only' }, { streamId: COLLECTORS, level: 'contribute' }];
+
+  async function setup () {
+    const person = account();
+    const r = { accessId: 'acc-1:2', localCollectorStreamId: COLLECTORS, grantedPermissions: CHANNEL };
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ensureConversationStreams(person, r);
+    const streams = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationStreamsOf(person.grant);
+    const rel = { ...r, grantedPermissions: person.grant.concat(CHANNEL) };
+    const conv = async () => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: DOC }), DOC);
+    return { person, rel, streams, conv };
+  }
+
+  it('[CNVW6] undated values written before her answer; dated only after her confirm, her day by column; a day handed back voids her answer', async () => {
+    const { person, rel, streams, conv } = await setup();
+    const q1 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(1, 2) });
+    // undated: no time, no precision
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(2), value(3), notRead(4)])).created.length, 3);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [{ ...value(5), proposal: { ...proposal(null), clientData: { hdsTimePrecision: 'day' } } }]), /no hdsTimePrecision/);
+    // dated before her confirm: refused
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02'))]), /not confirmed/);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-02'), timePrecision: 'day', shownAt: person.clock });
+    // her day is box 2's: box 3 is 2026-09-03
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(3, 1, noon('2026-09-02'))]), /by its column/);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02')), value(3, 1, noon('2026-09-03'))])).created.length, 2);
+    let rows = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(await conv());
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([rows[0].state, rows[0].day], ['dated', '2026-09-02']);
+    // handed back: her answer void, the question open again, state day-not-kept
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1), true);
+    const c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.questions[0].state, 'open');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.questions[0].item.content, { ...rowDate(1, 2) });
+    // nothing to hand back any more
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1), false);
+    rows = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(c);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([rows[0].state, rows[0].notKeptDay], ['day-not-kept', '2026-09-02'], 'handed back, whatever values are still there');
+    // only a which-row-date
+    const q0 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q0), /only a which-row-date/);
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/cmcDataExport.test.js"
 /*!*************************************!*\
   !*** ./tests/cmcDataExport.test.js ***!
@@ -58378,8 +58785,11 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
 
     it('[HOV12] refused: a read box, an unvouched engine, a bad day, another day than the box\'s read part, an invalid value', () => {
       const pvOf = (content, state = 'open') => ({ candidateId: content.candidateId, state, item: { id: 'i-' + content.candidateId, modified: 10, content } });
-      const read = pvOf({ ...ferritin('c1'), ...box(6) });
-      const conv = { identity: 'open', proposedValues: [pvOf(notRead(5)), read, pvOf({ ...notRead(6), candidateId: 'n-6' }), pvOf(notRead(7), 'confirmed')], questions: [], received: [] };
+      // 4.66.0: row 2 asked at its box 1, her day 4 days before D, so box 5 is D and box 6 is D + 1 day
+      const read = pvOf({ ...ferritin('c1'), ...box(6), proposal: { ...ferritin('c1').proposal, time: D + 86400 } });
+      const answer = { id: 'a2', created: 20, content: { kind: 'answer', action: 'confirm', inReplyTo: 'q2', time: D - 4 * 86400, timePrecision: 'day' } };
+      const q2 = { item: { id: 'q2', modified: 10, content: { code: 'which-row-date', context: box(1) } }, code: 'which-row-date', state: 'answered', answer };
+      const conv = { identity: 'open', proposedValues: [pvOf(notRead(5)), read, pvOf({ ...notRead(6), candidateId: 'n-6' }), pvOf(notRead(7), 'confirmed')], questions: [q2], answers: [answer], received: [] };
       const p = { shownAt: 100, engines: ENGINES, now: D + 86400 * 30 };
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry(), p), null);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'c1' }), p), 'not-a-not-read-box');
@@ -58388,14 +58798,23 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry(), { ...p, engines: ['another'] }), 'engine-not-vouched');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry(), { ...p, shownAt: 5 }), 'changed-since-shown');
       for (const time of [D + 3600, D + 0.5, D + 86400 * 60, 'x']) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ time }), p), 'invalid-time', String(time));
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'n-6', time: D + 86400 }), p), 'day-differs', 'the read part of box 6 is on D');
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'n-6' }), p), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'n-6' }), p), 'day-differs', 'the read part of box 6 is on D + 1');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ candidateId: 'n-6', time: D + 86400 }), p), null);
+      // 2.101.0: box 5 by its column is D; the row's day not given, skipped or handed back: refused
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ time: D - 86400 }), p), 'day-differs');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, questions: [] }, entry(), p), 'row-not-dated');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, questions: [{ ...q2, state: 'skipped', answer: null }], answers: [] }, entry(), p), 'row-not-dated');
+      const handedBack = { ...q2, item: { ...q2.item, modified: 30 }, state: 'open', answer: null };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, questions: [handedBack] }, entry(), p), 'row-not-dated');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry({ value: { ...bleeding, type: 'mass/kg' } }), p), null);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal({ ...conv, identity: 'not-mine' }, entry(), p), 'not-mine');
     });
 
     it('[HOV13] sent as a plain add pointing at the box (no hdsExtraction); once; applied as a plain add; shown as sent', async () => {
-      const { pro, rel, her, contact, conv } = await setup([notRead(5)]);
+      const { pro, rel, streams, her, contact, conv } = await setup([notRead(5)]);
+      // the row's day, given (4.66.0: a typed value needs it)
+      const qid = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(pro, streams, { kind: 'question', about: DOC, code: 'which-row-date', context: box(1) });
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(pro, rel, { questionId: qid, action: 'confirm', time: D - 4 * 86400, timePrecision: 'day', shownAt: pro.clock });
       await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
       const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
       const run = () => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [], entries: [entry()], shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
@@ -71971,71 +72390,73 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _readerSession_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./readerSession.test.js */ "./tests/readerSession.test.js");
 /* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
 /* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
-/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
-/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
-/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
-/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
-/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
-/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
-/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
-/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
-/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
-/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
-/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
-/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
-/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
-/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
-/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
-/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
-/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
-/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
-/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
-/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
-/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
-/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
-/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
-/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
-/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
-/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
-/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
-/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
-/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
-/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
-/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
-/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
-/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
-/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
-/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
-/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _cmcConversationGridRows_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./cmcConversationGridRows.test.js */ "./tests/cmcConversationGridRows.test.js");
+/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
+/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
+/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
+/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
+/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
+/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
+/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
+/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
+/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
+/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
+/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
+/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
+/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
+/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
+/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
+/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
+/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
+/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
+/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
+/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
+/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
+/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
+/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
+/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
+/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
+/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
+/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
+/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
+/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
+/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
+/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
+/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
+/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
+/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
+/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
+/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
