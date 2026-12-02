@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [2.107.1] - 2026-12-02
+
+### Fixed (plan 128 C-8)
+
+- `cmcConversation.suggestedRowDays` gave an older chart this year's dates. With a `printedDate` and no kept row above,
+  the year came from today (the latest such date not after today), so a chart started in 2025 was pre-filled with 2026
+  days (rows printed 24.06, 20.07, 13.08, 07.09 → 2026-06-24, 2026-07-20, 2026-08-13, 2026-09-07), and row 1's printed
+  day beat `firstDay` with today's year. Now, with no kept row above, the year comes from `firstDay`: the first date with
+  that day and month on or after it, only when within 366 days of it, then the same 2.107.0 drops (a box after today,
+  an overlap with the nearest dated row above or below). Without `firstDay`, nothing is pre-filled from the printed
+  date. With a kept row above, and for rows without a printed date, nothing changes. Test `[CNVW11]`; the `[CNVW8]` and
+  `[CNVW10]` cases with no row above now pass `firstDay`.
+
 ## [2.107.0] - 2026-12-02
 
 ### Changed (data-model 4.72.0, CONVERSATION.md § A dated grid, "The printed day and month"; plan 128 C-8)
