@@ -274,6 +274,42 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
   });
 
+  it('[HOV15] B-2026-12-02-19: with source every add names about; an add sent without it is superseded; a wrong map throws', async () => {
+    const HER = 'ckher0000001';
+    const { pro, rel, her, contact } = await setup([ferritin('c1', 48, { grid: { row: 2, column: 14 } }), ferritin('c2', 84)]);
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'confirm' }];
+    const count = () => [...her.events.values()].filter(e => e.type === 'correction/entry-v1').length;
+    // a map keyed by her attachment ids (or anything but the copy's): refused, nothing written
+    await assert.rejects(ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { herAtt: 'att1' } } }),
+      (err) => err.innerObject?.reason === 'source-attachments-mismatch' && err.innerObject.expected.includes('att1'));
+    await assert.rejects(ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { attachments: { att1: 'herAtt' } } }),
+      (err) => err.innerObject?.reason === 'bad-request');
+    assert.strictEqual(count(), 0);
+    // sent once without source (hds-lib 2.97 to 2.103.1 kept these on a re-run)
+    const first = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+    assert.ok(first.sent.every(s => her.events.get(s.correctionId).content.about === undefined));
+    // again with source and an empty map: about only, each old add superseded
+    const again = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: {} } });
+    assert.strictEqual(again.sent.length, 2);
+    for (const [i, s] of again.sent.entries()) {
+      const e = her.events.get(s.correctionId);
+      assert.strictEqual(e.content.about, HER);
+      assert.strictEqual(e.content.replaces, first.sent[i].correctionId);
+      assert.strictEqual(e.clientData.hdsSourceAnchor, undefined);
+      assert.deepStrictEqual(corrections.checkCorrection(e, { writer: true }), []);
+    }
+    // the right map: the anchor is added on top, superseded once more; then a run with the same provenance reuses
+    const mapped = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+    assert.ok(mapped.sent.every(s => her.events.get(s.correctionId).clientData.hdsSourceAnchor?.attachmentId === 'herAtt'));
+    const last = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, source: { about: HER, attachments: { att1: 'herAtt' } } });
+    assert.deepStrictEqual(last.sent.map(s => s.correctionId), mapped.sent.map(s => s.correctionId));
+    const all = [...her.events.values()].filter(e => e.type === 'correction/entry-v1');
+    assert.deepStrictEqual(corrections.currentCorrections(all).map(e => e.id).sort(), mapped.sent.map(s => s.correctionId).sort());
+    assert.strictEqual(ho.provenanceAdded({ content: { about: HER }, clientData: {} }, { content: { about: HER }, clientData: {} }), false);
+  });
+
   it('[HOV14] 2.100.0: a Reader session\'s draft handed over as a conversation: no Reader account, no answer written, her box', async () => {
     const HER = 'ckher0000001';
     const { her, contact } = await setup([]);

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [2.103.2] - 2026-12-02
+
+### Fixed
+
+- `cmcHandOver.handOverProposedValues` (B-2026-12-02-19, Easy-Monitor): with `source`, every add names `about`. A re-run
+  reused an add already on her child that had no `about` (sent without `source`), because `provenanceAdded` only looked at
+  `hdsExtraction` and `hdsSourceAnchor`: it now supersedes it too. A `source` without a string `about` throws `bad-request`;
+  a non-empty `source.attachments` matching none of the sent values' attachment ids (keys are the copy's ids, as
+  `anchor.attachmentId`) throws `source-attachments-mismatch` before anything is written, instead of dropping every anchor
+  silently. Test `[HOV15]`.
+
 ## [2.103.1] - 2026-12-02
 
 ### Fixed
