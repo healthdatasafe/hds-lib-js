@@ -29810,8 +29810,9 @@ function gridRows(conv) {
                 r.state = 'dated';
             else if (r.values.some(v => isUndatedGridValue(v.item.content)))
                 r.state = 'checking';
-            // a contact before 4.66.0: the row's boxes written `not-read` after her answer
-            else if (r.values.some(v => v.item.content.reason === exports.REASON_NOT_READ && v.item.created > (q.answer?.created ?? Infinity))) {
+            // a contact before 4.66.0: the row's boxes written `not-read` after her answer. A kept row turns one box at most
+            // (its own day in doubt), and keeps it after `done` once its dated values are gone: two or more is a refused row
+            else if (r.values.filter(v => v.item.content.reason === exports.REASON_NOT_READ && v.item.created > (q.answer?.created ?? Infinity)).length >= 2) {
                 r.state = 'day-not-kept';
                 r.notKeptDay = r.day;
                 r.day = null;
@@ -56719,6 +56720,9 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     // the same before the contact worked on her answer: checking
     const before = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(old.slice(0, 3), DOC));
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(before[0].state, 'checking');
+    // a kept row whose one box's own day is in doubt, after done (its dated values gone): not a day not kept
+    const kept = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([...old.slice(0, 3), item('m9', 'proposed-value', notRead(12, 2), 25)], DOC));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([kept[0].state, kept[0].day], ['checking', '2026-11-29']);
   });
 
   it('[CNVW3] the pre-filled day: the day after the row above, at the asked box; firstDay for the first row; never when it cannot be deduced', () => {
