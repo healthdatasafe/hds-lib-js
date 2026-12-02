@@ -175,6 +175,38 @@ describe('[RSC] the Reader session clients', function () {
     await assert.rejects(c.draft('', 'd1'), (e) => e.innerObject.reason === 'bad-request');
   });
 
+  it('[RSC5] 2.106.0: a reading envelope\'s progress; onPoll gets each reading envelope while it polls, never the last; a throwing callback never breaks the wait', async () => {
+    const steps = [undefined, { step: 'grid-found', total: 12 }, { step: 'rows-read', done: 4, total: 12 }];
+    let polls = 0;
+    const server = () => fakeServer({
+      'POST /sessions/s1/documents/d1/read': () => { polls = 0; return [202, env('reading', LAB[0].results)]; },
+      'GET /sessions/s1/documents/d1': () => (++polls < 3 ? [200, env('reading', LAB[0].results, { progress: steps[polls] })] : [200, env('awaiting-answers', LAB[0].results)]),
+      'POST /partner/v1/checks': () => [201, env('reading', LAB[0].results, { progress: steps[1] })],
+      'GET /partner/v1/checks/s1': () => [200, env('awaiting-answers', LAB[0].results)]
+    });
+    const { fetch } = server();
+    const seen = [];
+    const c = rs.sessionClient({ baseUrl: 'https://reader.example', key: KEY, fetch, pollMs: 0, onPoll: (e) => seen.push(e.progress) });
+    assert.strictEqual((await c.read('s1', 'd1')).status, 'awaiting-answers');
+    assert.deepStrictEqual(seen, steps, 'the first reading envelope, then each polled one; not the one returned');
+    // per call, over the client's
+    const mine = [];
+    await c.read('s1', 'd1', { onPoll: (e) => mine.push(e.status) });
+    assert.deepStrictEqual([mine, seen.length], [['reading', 'reading', 'reading'], 3]);
+    // a callback that throws, or rejects, never breaks the wait
+    assert.strictEqual((await c.read('s1', 'd1', { onPoll: () => { throw new Error('boom'); } })).status, 'awaiting-answers');
+    assert.strictEqual((await c.read('s1', 'd1', { onPoll: async () => { throw new Error('boom'); } })).status, 'awaiting-answers');
+    // no polling, no callback
+    const none = [];
+    assert.strictEqual((await c.read('s1', 'd1', { timeoutMs: 0, onPoll: (e) => none.push(e) })).status, 'reading');
+    assert.strictEqual(none.length, 0);
+    // the partner service too
+    const p = rs.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    const partner = [];
+    assert.strictEqual((await p.openCheck({ apiEndpoint: 'https://grant@her.example/', eventId: HER }, { onPoll: (e) => partner.push(e.progress) })).status, 'awaiting-answers');
+    assert.deepStrictEqual(partner, [steps[1]]);
+  });
+
   it('[RSC4] bytes from another realm (an iframe, a worker, a test DOM) are sent; anything that is not bytes is bad-request (B-2026-12-02-14)', async () => {
     const { fetch, seen } = fakeServer({ 'POST /sessions/s1/documents': () => [200, env('prepared', { documents: [] })] });
     const c = rs.sessionClient({ baseUrl: 'https://reader.example', key: KEY, fetch, pollMs: 0 });

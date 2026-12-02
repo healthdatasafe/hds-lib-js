@@ -14,6 +14,11 @@
   handed-back question the printed day is pre-filled, never the day that was not kept; with `answered`, an answered row
   is offered it when it is another day than hers. No other year is ever inferred. Without `printedDate`, as before.
   Test `[CNVW8]`.
+- `readerSession` (engine 0.57.0, data model 4.69.0 C-9): `Envelope.progress?: { step, done?, total? }`, on a `reading`
+  envelope while a chart is read, absent before the first progress and once the step is over. `WaitOptions.onPoll`
+  (so also `ClientOptions`, per call over per client): called with each `reading` envelope a verb that starts a step
+  receives while it polls (the first one included), before it polls again; never with the envelope it returns nor with
+  `timeoutMs` 0; a callback that throws or rejects never breaks the wait. Test `[RSC5]`.
 
 ### Fixed
 
