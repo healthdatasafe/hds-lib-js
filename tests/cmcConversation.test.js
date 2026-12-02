@@ -228,7 +228,8 @@ describe('[CNV] cmcConversation', function () {
         a('x1', 6, { kind: 'answer', eventId: 'ans', inReplyTo: 'q', about: DOC }),
         a('d1', 7, { kind: 'document-shared', eventId: DOC }, true)
       ]);
-      assert.deepStrictEqual(parsed.map(p => [p.alertEventId, p.direction]), [['t1', 'received'], ['t2b', 'received'], ['p1', 'received'], ['q1', 'received'], ['x1', 'sent']]);
+      // of two alerts with one key the latest by time is kept (4.69.0): p2, not p1
+      assert.deepStrictEqual(parsed.map(p => [p.alertEventId, p.direction]), [['t1', 'received'], ['t2b', 'received'], ['p2', 'received'], ['q1', 'received'], ['x1', 'sent']]);
       assert.strictEqual(cv.taskStatusOf(parsed, DOC).hds.status, 'reading');
       assert.strictEqual(cv.taskStatusOf(parsed, 'other'), null);
       // a restarted contact reuses attempt 1: its later `reading` is the state, not the earlier `done` (R4)
@@ -238,6 +239,30 @@ describe('[CNV] cmcConversation', function () {
         a('r3', 3, { kind: 'task-status', about: DOC, status: 'reading', attempt: 1 }, true)
       ]);
       assert.strictEqual(cv.taskStatusOf(restarted, DOC).hds.status, 'reading');
+    });
+
+    it('[CNV12b] parse: a reading\'s progress is part of the task-status key (4.69.0); a true duplicate still shows once, the latest', () => {
+      const a = (id, time, hds) => ({ id, time, type: 'notification/alert-cmc', content: { hds, from: { username: 'reader', host: 'x' } } });
+      const reading = (progress) => ({ kind: 'task-status', about: DOC, status: 'reading', attempt: 1, ...(progress ? { progress } : {}) });
+      const parsed = cv.parseConversationAlerts([
+        a('r0', 1, reading()),
+        a('g1', 2, reading({ step: 'grid-found', total: 12 })),
+        a('g1b', 3, reading({ step: 'grid-found', total: 12 })), // second device
+        a('p3', 4, reading({ step: 'rows-read', done: 3, total: 12 })),
+        a('p6', 5, reading({ step: 'rows-read', done: 6, total: 12 })),
+        a('p6b', 6, reading({ step: 'rows-read', done: 6, total: 12 })), // second device
+        a('r0b', 7, reading()) // the plain reading again: one key with r0, the latest kept
+      ]);
+      assert.deepStrictEqual(parsed.map(p => p.alertEventId), ['g1b', 'p3', 'p6b', 'r0b']);
+      assert.strictEqual(cv.taskStatusOf(parsed, DOC).alertEventId, 'r0b');
+      // a document shared again after an error is read from attempt 1: its new `received` does not fold into the first
+      const again = cv.parseConversationAlerts([
+        a('x1', 1, { kind: 'task-status', about: DOC, status: 'received', attempt: 1 }),
+        a('x2', 2, { kind: 'task-status', about: DOC, status: 'error', attempt: 1, errorCode: 'unreadable' }),
+        a('x3', 3, { kind: 'task-status', about: DOC, status: 'received', attempt: 1 })
+      ]);
+      assert.deepStrictEqual(again.map(p => p.alertEventId), ['x2', 'x3']);
+      assert.strictEqual(cv.taskStatusOf(again, DOC).hds.status, 'received');
     });
 
     it('[CNV13] parse: a notice speaks of one read (4.45.0): a later read drops the earlier read\'s notices, a repeated one is the latest', () => {

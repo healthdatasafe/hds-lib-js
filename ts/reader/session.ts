@@ -135,6 +135,18 @@ function caller (o: ClientOptions, key: string): Caller {
   };
 }
 
+/**
+ * The document's bytes as a `Uint8Array` of this realm, null when they are not bytes. A typed array, a `DataView` or an
+ * `ArrayBuffer` made in another realm (an iframe, a worker, a test DOM's `TextEncoder`) fails `instanceof`
+ * (B-2026-12-02-14): `ArrayBuffer.isView` and the `ArrayBuffer` tag hold across realms.
+ */
+function bytesOf (x: unknown): Uint8Array | null {
+  if (x instanceof Uint8Array) return x;
+  if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+  if (Object.prototype.toString.call(x) === '[object ArrayBuffer]') return new Uint8Array(x as ArrayBuffer);
+  return null;
+}
+
 const sleep = async (ms: number): Promise<void> => { await new Promise(resolve => setTimeout(resolve, ms)); };
 
 /** While the envelope says `reading`, its draft polled; `still-reading` past the time. */
@@ -191,8 +203,11 @@ export function partnerClient (o: ClientOptions & { partnerKey: string }): Partn
 
 export interface SessionClient {
   open: (profile: Profile) => Promise<Envelope<OpenResults>>;
-  /** The document's bytes (`application/pdf`, `image/png`, `image/jpeg`); sent again when a step answers `needs-document`. */
-  submit: (session: string, document: { bytes: Uint8Array; mediaType: string }, opts?: WaitOptions) => Promise<Envelope<SubmitResults | DraftView>>;
+  /**
+   * The document's bytes (`application/pdf`, `image/png`, `image/jpeg`); sent again when a step answers `needs-document`.
+   * Any typed array, `DataView` or `ArrayBuffer`, from any realm (an iframe, a worker); anything else is `bad-request`.
+   */
+  submit: (session: string, document: { bytes: ArrayBufferView | ArrayBuffer; mediaType: string }, opts?: WaitOptions) => Promise<Envelope<SubmitResults | DraftView>>;
   read: (session: string, documentId: string, opts?: WaitOptions) => Promise<Envelope<DraftView>>;
   /** The draft as it is (`reading` while a step runs). */
   draft: (session: string, documentId: string) => Promise<Envelope<DraftView>>;
@@ -212,8 +227,9 @@ export function sessionClient (o: ClientOptions & { key: string }): SessionClien
   return {
     open: async (profile) => await call('POST', '/sessions', profile),
     submit: async (session, document, wait) => {
-      if (!(document?.bytes instanceof Uint8Array)) throw new HDSLibError('readerSession: the document\'s bytes are required', { reason: 'bad-request' });
-      const first = await call('POST', `/sessions/${seg(session)}/documents`, document.bytes, document.mediaType);
+      const bytes = bytesOf(document?.bytes);
+      if (bytes == null) throw new HDSLibError('readerSession: the document\'s bytes are required', { reason: 'bad-request' });
+      const first = await call('POST', `/sessions/${seg(session)}/documents`, bytes, document.mediaType);
       // the same document again resumes a step: a draft, polled like the others
       const documentId = first?.results?.documentId;
       return typeof documentId === 'string' ? await stepped(first, session, documentId, wait) : first;
