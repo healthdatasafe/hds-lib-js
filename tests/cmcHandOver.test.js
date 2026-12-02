@@ -322,7 +322,9 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       assert.strictEqual(ho.enteredRefusal(conv, entry({ candidateId: 'n-6', time: D + 86400 }), p), null);
       // 2.101.0: box 5 by its column is D; the row's day not given, skipped or handed back: refused
       assert.strictEqual(ho.enteredRefusal(conv, entry({ time: D - 86400 }), p), 'day-differs');
-      assert.strictEqual(ho.enteredRefusal({ ...conv, questions: [] }, entry(), p), 'row-not-dated');
+      // 2.103.1: a row with no question (nothing read in it, or its question gone after done): the caller's day, as before 2.101.0
+      assert.strictEqual(ho.enteredRefusal({ ...conv, questions: [] }, entry(), p), null);
+      assert.strictEqual(ho.enteredRefusal({ ...conv, questions: [] }, entry({ time: D - 86400 }), p), null);
       assert.strictEqual(ho.enteredRefusal({ ...conv, questions: [{ ...q2, state: 'skipped', answer: null }], answers: [] }, entry(), p), 'row-not-dated');
       const handedBack = { ...q2, item: { ...q2.item, modified: 30 }, state: 'open', answer: null };
       assert.strictEqual(ho.enteredRefusal({ ...conv, questions: [handedBack] }, entry(), p), 'row-not-dated');

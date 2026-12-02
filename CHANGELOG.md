@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [2.103.1] - 2026-12-02
+
+### Fixed
+
+- `cmcHandOver.enteredRefusal` (D77): `row-not-dated` only for a box of an **asked** row whose day is not given or not kept. A
+  row with no question (nothing read in it to date, or its question gone after `done`) keeps the caller's day, as before
+  2.101.0. Since 2.101.0 a chart read with every box `not-read` (no row question asked) could not be sent at all (Easy-Monitor,
+  2026-12-02, a real handwritten chart). Test `[HOV12]`.
+
 ## [2.103.0] - 2026-12-02
 
 ### Added
