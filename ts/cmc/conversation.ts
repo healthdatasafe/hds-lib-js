@@ -129,7 +129,29 @@ export const NOTICE_CODES = {
   /** 4.47.0: a document read page by page has at least one page not read; the other pages' values stand, the work goes on. */
   PAGES_NOT_READ: 'pages-not-read'
 } as const;
-export const ERROR_CODES = { NO_ATTACHMENT: 'no-attachment', WRITE_FAILED: 'write-failed', READING_FAILED: 'reading-failed' } as const;
+/**
+ * `task-status.errorCode` values. `NOT_ACCEPTED` (4.69.0): a document the contact is set never to read; never which rule or
+ * why, not retried, posted again on a share again while it still does not accept it.
+ */
+export const ERROR_CODES = { NO_ATTACHMENT: 'no-attachment', WRITE_FAILED: 'write-failed', READING_FAILED: 'reading-failed', NOT_ACCEPTED: 'not-accepted' } as const;
+/**
+ * The steps of a reading's `progress` (4.69.0, with `reading` only): `GRID_FOUND` (`total`: the grid rows to read, every
+ * page counted), `ROWS_READ` (`done` of `total`). An open code: a step this version does not know reads as the plain
+ * `reading`.
+ */
+export const PROGRESS_STEPS = { GRID_FOUND: 'grid-found', ROWS_READ: 'rows-read' } as const;
+
+/**
+ * The progress of a `task-status` alert, read tolerantly (4.69.0): null unless its status is `reading` and it carries a
+ * step code; `done` and `total` only when they are counts.
+ */
+export function progressOf (alert: { hds?: Record<string, any> } | null | undefined): { step: string; done?: number; total?: number } | null {
+  const h = alert?.hds;
+  const p = h?.progress;
+  if (h?.kind !== 'task-status' || h.status !== 'reading' || p == null || typeof p.step !== 'string') return null;
+  const count = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0;
+  return { step: p.step, ...(count(p.done) ? { done: p.done } : {}), ...(count(p.total) ? { total: p.total } : {}) };
+}
 /**
  * Why a document is on hold (data-model 4.60.0, `task-status.holdCode`, with `on-hold` only). `DAILY_LIMIT`: a reading
  * limit (hers or everyone's) that resets at least once per 24 h, no day or hour promised; `BUSY`: the reading service is
@@ -248,7 +270,8 @@ export const CONVERSATION_ALERT_HDS_SCHEMA = {
       attempt: { type: 'integer', minimum: 1 },
       counts: { type: 'object', additionalProperties: false, properties: { proposed: COUNT, questions: COUNT, keptAside: COUNT, dropped: COUNT, notRead: COUNT } },
       errorCode: CODE,
-      holdCode: CODE
+      holdCode: CODE,
+      progress: { type: 'object', additionalProperties: false, required: ['step'], properties: { step: CODE, done: { type: 'integer', minimum: 0, maximum: 9999 }, total: { type: 'integer', minimum: 1, maximum: 9999 } } }
     }),
     alertBranch('notice', ['code'], { code: CODE, about: ID }),
     alertBranch('question', ['eventId', 'about'], { eventId: ID, about: ID }),
@@ -263,6 +286,14 @@ export function checkConversationAlertHds (hds: unknown): string[] {
   const h = hds as Record<string, any> | null;
   if (h?.kind === 'task-status' && h.status === 'error' && h.errorCode == null) issues.push('hds: errorCode is required with status error');
   if (h?.kind === 'task-status' && h.holdCode != null && h.status !== 'on-hold') issues.push('hds: holdCode only with status on-hold');
+  // 4.69.0: progress with reading only; grid-found carries total, rows-read done and total, done below total
+  const p = h?.kind === 'task-status' ? h.progress : null;
+  if (p != null) {
+    if (h!.status !== 'reading') issues.push('hds: progress only with status reading');
+    if (p.step === PROGRESS_STEPS.GRID_FOUND && p.total == null) issues.push('hds: progress grid-found carries total');
+    if (p.step === PROGRESS_STEPS.ROWS_READ && (p.done == null || p.total == null)) issues.push('hds: progress rows-read carries done and total');
+    if (typeof p.done === 'number' && typeof p.total === 'number' && p.done >= p.total) issues.push('hds: progress done below total');
+  }
   return issues;
 }
 
@@ -907,7 +938,10 @@ export function checkConversationItem (content: Record<string, any>): string[] {
     } else if (code === QUESTION_CODES.WHICH_ROW_DATE) {
       if (has('candidateId') || has('options')) issues.push('question which-row-date: no candidateId, no options');
       if (c.context?.grid == null || c.context?.anchor?.bbox == null) issues.push('question which-row-date: context.grid and context.anchor with its bbox are required');
-      if (c.context != null && Object.keys(c.context).some(k => k !== 'grid' && k !== 'anchor')) issues.push('question which-row-date: context holds grid and anchor only');
+      // 4.69.0: the asked box's printed day and month, and once handed back the boxes whose written date disagrees
+      if (c.context != null && Object.keys(c.context).some(k => k !== 'grid' && k !== 'anchor' && k !== 'printedDate' && k !== 'mismatches')) issues.push('question which-row-date: context holds grid, anchor, printedDate and mismatches only');
+      const cols = Array.isArray(c.context?.mismatches) ? c.context.mismatches.map((m: any) => m?.column) : [];
+      if (new Set(cols).size !== cols.length) issues.push('question which-row-date: one mismatch per column');
     } else if (code === QUESTION_CODES.WHICH_COLUMN_DATE) {
       if (has('candidateId') || has('options')) issues.push('question which-column-date: no candidateId, no options');
       if (c.context?.column == null || c.context?.anchor?.bbox == null) issues.push('question which-column-date: context.column and context.anchor with the heading\'s bbox are required');
@@ -939,6 +973,7 @@ export function checkConversationItem (content: Record<string, any>): string[] {
       if (c.grid == null || c.anchor?.bbox == null) issues.push('proposed-value not-read: grid and anchor with its bbox are required');
       if (c.printed?.value != null || c.proposal != null || c.requestKey != null) issues.push('proposed-value not-read: no printed.value, no proposal, no requestKey');
     }
+    if (c.mismatch != null && c.reason !== REASON_NOT_READ) issues.push('proposed-value: mismatch on a not-read box only (4.69.0)');
     const p = c.proposal;
     if (p?.time != null && p.clientData?.hdsTimePrecision == null) issues.push('proposed-value: proposal with time needs clientData.hdsTimePrecision');
     if (p?.clientData?.hdsTimePrecision === 'unknown' && c.replaces == null) issues.push('proposed-value: hdsTimePrecision unknown only on a re-proposal (replaces)');
@@ -2628,7 +2663,7 @@ export async function writeQuestion (personConnection: pryv.Connection, streams:
  * `which-row-date` of the document on the `received` child, and only while a `confirm` of hers on it counts. Returns
  * false (nothing written) when there is no such answer to hand back.
  */
-export async function rewriteQuestion (personConnection: pryv.Connection, streams: ConversationStreams, about: string, questionId: string): Promise<boolean> {
+export async function rewriteQuestion (personConnection: pryv.Connection, streams: ConversationStreams, about: string, questionId: string, mismatches?: RowMismatch[] | null): Promise<boolean> {
   const items = await listConversationItems(personConnection, streams, { about });
   const conv = conversationOf(items, about);
   if (conv.identity === 'not-mine') notMine('rewriteQuestion');
@@ -2636,8 +2671,29 @@ export async function rewriteQuestion (personConnection: pryv.Connection, stream
   if (q == null || q.item.direction !== 'received') throw new HDSLibError('rewriteQuestion: not a question of the document on the received child', { reason: 'invalid-item', questionId });
   if (q.code !== QUESTION_CODES.WHICH_ROW_DATE) throw new HDSLibError('rewriteQuestion: only a which-row-date is handed back', { reason: 'invalid-item', questionId });
   if (confirmedRowDays(conv, q).length === 0) return false;
-  await personConnection.apiOne('events.update', { id: q.item.id, update: { content: q.item.content } } as any, 'event');
+  // 4.69.0: the content unchanged but for `context.mismatches`, set to the boxes whose written date disagrees, or left out
+  const { mismatches: _old, ...context } = (q.item.content.context ?? {}) as Record<string, any>;
+  const content = { ...q.item.content, context: { ...context, ...(mismatches != null && mismatches.length > 0 ? { mismatches } : {}) } };
+  const issues = checkConversationItem(content);
+  if (issues.length > 0) throw new HDSLibError('rewriteQuestion: invalid question: ' + issues.join('; '), { reason: 'invalid-item', issues });
+  await personConnection.apiOne('events.update', { id: q.item.id, update: { content } } as any, 'event');
   return true;
+}
+
+/** A box of a dated row whose written date is not the day an answer gives it (data-model 4.69.0, `context.mismatches`, `mismatch`). */
+export interface RowMismatch { column: number; printedDate: { dayOfMonth: number; month: number }; day: string }
+
+/**
+ * `context.mismatches` of a `which-row-date` to show (4.69.0): only while the `confirm` they speak of is her latest answer
+ * on the question, voided by the rewrite (no answer later than the question's `modified`); else none (stale, never cleared
+ * by the contact).
+ */
+export function rowMismatchesOf (conv: DocumentConversation, questionId: string): RowMismatch[] {
+  const q = conv.questions.find(x => x.item.id === questionId);
+  const list = q?.item.content.context?.mismatches;
+  if (q == null || q.code !== QUESTION_CODES.WHICH_ROW_DATE || !Array.isArray(list)) return [];
+  const later = conv.answers.some(a => a.content.inReplyTo === q.item.id && a.created > q.item.modified);
+  return later ? [] : list;
 }
 
 export interface ProposedValuesWritten {

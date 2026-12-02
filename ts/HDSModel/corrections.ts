@@ -14,7 +14,8 @@ import { holdsProposedValue } from '../cmc/conversation.ts';
 
 export const ENTRY_CORRECTION = 'correction/entry-v1';
 export const ENTRY_CORRECTION_ITEM = 'entry-correction';
-export const CORRECTION_KINDS = ['change', 'add', 'remove'] as const;
+/** `annotate` (data-model 4.69.0): a remark on an entry, in `comment`; nothing corrected, never applied. */
+export const CORRECTION_KINDS = ['change', 'add', 'remove', 'annotate'] as const;
 export type CorrectionKind = typeof CORRECTION_KINDS[number];
 /** The `authorRole` values of data-model 4.43.0, in the vocabulary's order. A newer pack may hold more. */
 export const PROFESSIONAL_ROLES = ['physician', 'midwife', 'nurse', 'pharmacist', 'psychologist', 'dietitian', 'physiotherapist', 'health-educator', 'other'] as const;
@@ -120,7 +121,7 @@ export function checkCorrection (
     issues.push({ code: 'unknown-role' });
   }
 
-  const withEntry = kind === 'change' || kind === 'remove';
+  const withEntry = kind === 'change' || kind === 'remove' || kind === 'annotate';
   const withCorrected = kind === 'change' || kind === 'add';
   const need = (field: string, wanted: boolean): void => {
     if (hasOwn(c, field) !== wanted) issues.push({ code: 'field-for-kind', field });
@@ -129,6 +130,11 @@ export function checkCorrection (
     need('entryId', withEntry);
     need('entryModified', withEntry);
     need('corrected', withCorrected);
+    // 4.69.0: a remark is its comment
+    if (kind === 'annotate') need('comment', true);
+  }
+  if (kind === 'annotate' && hasOwn(c, 'comment') && !(typeof c.comment === 'string' && c.comment.length >= 1 && c.comment.length <= 4000)) {
+    issues.push({ code: 'field-for-kind', field: 'comment' });
   }
   const corrected: Corrected = isPlainObject(c.corrected) ? c.corrected : {};
   const hasTypeContent = hasOwn(corrected, 'type') && hasOwn(corrected, 'content');
@@ -200,13 +206,14 @@ export interface BuildCorrectionParams {
   kind: CorrectionKind;
   authorRole: ProfessionalRole | string;
   itemKey: string;
-  /** With `change` and `remove`: the entry, as read (its `id`, `time`, `modified`, `clientData.hdsTimePrecision`). */
+  /** With `change`, `remove` and `annotate`: the entry, as read (its `id`, `time`, `modified`, `clientData.hdsTimePrecision`). */
   entry?: EntryLike;
   /** With `change` and `add`. */
   corrected?: Corrected;
   /** With `add`: the moment the missing entry is about, and its precision (`day`: pass 12:00 UTC of the day). */
   time?: number;
   timePrecision?: 'minute' | 'day' | 'month' | 'year';
+  /** With `annotate` (4.69.0), required: the remark. */
   comment?: string;
   /** The comment is markdown (`clientData.hdsTextFormat`). */
   markdown?: boolean;
@@ -237,7 +244,7 @@ export function buildCorrection (p: BuildCorrectionParams, opts: { model?: any; 
   const content: Record<string, any> = { kind: p.kind, authorRole: p.authorRole, itemKey: p.itemKey };
   const clientData: Record<string, any> = {};
   let time: number | undefined;
-  if (p.kind === 'change' || p.kind === 'remove') {
+  if (p.kind === 'change' || p.kind === 'remove' || p.kind === 'annotate') {
     if (p.entry == null) throw new HDSLibError(`buildCorrection: a ${p.kind} needs the entry`);
     content.entryId = p.entry.id;
     content.entryModified = p.entry.modified;
@@ -310,7 +317,7 @@ export function currentCorrections<T extends CorrectionLike> (events: T[]): T[] 
     .sort((a, b) => (b.created ?? 0) - (a.created ?? 0));
 }
 
-/** The current corrections of each entry, by `entryId` (`change` and `remove`; an `add` names no entry). */
+/** The current corrections of each entry, by `entryId` (`change`, `remove` and `annotate`; an `add` names no entry). */
 export function correctionsByEntry<T extends CorrectionLike> (events: T[]): Map<string, T[]> {
   const out = new Map<string, T[]>();
   for (const e of currentCorrections(events)) {
@@ -335,8 +342,9 @@ export type CorrectionState = 'applied' | 'outdated' | 'entry-gone' | 'open';
  *   already has compares them, comparator included, absent equals absent; time and its precision; `hdsBasis` when
  *   `corrected` holds it), a `remove` whose entry is gone or trashed, an `add` whose entry exists;
  * - `outdated`: not applied, and the entry changed after the writer saw it (a signal, never a reason to refuse applying);
- * - `entry-gone`: a `change` whose entry is gone or trashed;
+ * - `entry-gone`: a `change` or an `annotate` whose entry is gone or trashed;
  * - `open`: otherwise.
+ * An `annotate` (4.69.0) is never `applied`: there is nothing to apply (`isApplicable`).
  */
 export function correctionState (correction: CorrectionLike, entry: EntryLike | null | undefined): CorrectionState {
   const c = correction?.content ?? {};
@@ -347,12 +355,28 @@ export function correctionState (correction: CorrectionLike, entry: EntryLike | 
   }
   if (c.kind === 'remove') {
     if (live == null) return 'applied';
+  } else if (c.kind === 'annotate') {
+    if (live == null) return 'entry-gone';
   } else {
     if (live == null) return 'entry-gone';
     if (isAsCorrected(live, isPlainObject(c.corrected) ? c.corrected : {}, c.itemKey)) return 'applied';
   }
   if (typeof c.entryModified === 'number' && typeof live?.modified === 'number' && live.modified > c.entryModified) return 'outdated';
   return 'open';
+}
+
+/**
+ * Whether her app may offer to apply the correction (data-model CORRECTIONS.md § Applying is hers): a `change`, `add` or
+ * `remove`; never an `annotate` (4.69.0, a remark shown beside the entry), nor a kind it does not know.
+ */
+export function isApplicable (correction: CorrectionLike): boolean {
+  const kind = correction?.content?.kind;
+  return kind === 'change' || kind === 'add' || kind === 'remove';
+}
+
+/** An `annotate` (4.69.0): a remark on the entry, never applied. */
+export function isAnnotation (correction: CorrectionLike): boolean {
+  return correction?.content?.kind === 'annotate';
 }
 
 /** The live entry is as `corrected` says, on what it holds; false when it holds neither a type nor a time. */

@@ -200,4 +200,44 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     const q0 = await cv.writeQuestion(person, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
     await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q0), /only a which-row-date/);
   });
+
+  it('[CNVW7] 4.69.0: a row\'s printedDate; a handed-back day with its mismatches, shown while her voided confirm is the latest; mismatch on a not-read box only', async () => {
+    const { person, rel, streams, conv } = await setup();
+    const printedDate = { dayOfMonth: 27, month: 10 };
+    const q1 = await cv.writeQuestion(person, streams, { ...rowDate(1, 2), context: { ...box(2), printedDate } });
+    await assert.rejects(cv.writeQuestion(person, streams, { ...rowDate(2, 1), context: { ...box(1, 2), printedDate: { ...printedDate, year: 2026 } } }), 'never a year');
+    await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-29'), timePrecision: 'day', shownAt: person.clock });
+    const mismatches = [{ column: 2, printedDate, day: '2026-09-29' }];
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1, mismatches), true);
+    let c = await conv();
+    assert.deepStrictEqual(c.questions[0].item.content.context, { ...box(2), printedDate, mismatches }, 'the content unchanged but for mismatches');
+    assert.strictEqual(c.questions[0].state, 'open');
+    assert.deepStrictEqual(cv.rowMismatchesOf(c, q1), mismatches);
+    // she answers again: the mismatches speak of the voided confirm, no longer shown
+    await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-10-25'), timePrecision: 'day', shownAt: person.clock });
+    c = await conv();
+    assert.deepStrictEqual(cv.rowMismatchesOf(c, q1), []);
+    // a kept row's not-read box carries its mismatch; a read value never does
+    assert.strictEqual((await cv.writeProposedValues(person, streams, DOC, [{ ...notRead(5), mismatch: { printedDate: { dayOfMonth: 1, month: 11 }, day: '2026-10-28' } }])).created.length, 1);
+    assert.deepStrictEqual(cv.checkConversationItem({ ...value(6), mismatch: { printedDate, day: '2026-10-29' } }).filter((i) => /mismatch/.test(i)).length > 0, true);
+    // one mismatch per column
+    assert.ok(cv.checkConversationItem({ ...rowDate(1, 2), context: { ...box(2), mismatches: [mismatches[0], mismatches[0]] } }).some((i) => /one mismatch per column/.test(i)));
+  });
+});
+
+describe('[CNV-P] a reading\'s progress and not-accepted (4.69.0)', () => {
+  it('[CNVP1] progress: with reading only, its counts; progressOf reads it tolerantly; not-accepted is an error code', () => {
+    const ok = { kind: 'task-status', about: DOC, status: 'reading', attempt: 1, progress: { step: cv.PROGRESS_STEPS.ROWS_READ, done: 3, total: 12 } };
+    assert.deepStrictEqual(cv.checkConversationAlertHds(ok), []);
+    assert.deepStrictEqual(cv.checkConversationAlertHds({ ...ok, progress: { step: 'grid-found', total: 12 } }), []);
+    assert.ok(cv.checkConversationAlertHds({ ...ok, status: 'on-hold' }).some((i) => /progress only with status reading/.test(i)));
+    assert.ok(cv.checkConversationAlertHds({ ...ok, progress: { step: 'rows-read', done: 3 } }).some((i) => /done and total/.test(i)));
+    assert.ok(cv.checkConversationAlertHds({ ...ok, progress: { step: 'rows-read', done: 12, total: 12 } }).some((i) => /done below total/.test(i)));
+    assert.ok(cv.checkConversationAlertHds({ ...ok, progress: { step: 'Row 3' } }).length > 0, 'a code');
+    assert.deepStrictEqual(cv.progressOf({ hds: ok }), { step: 'rows-read', done: 3, total: 12 });
+    assert.deepStrictEqual(cv.progressOf({ hds: { ...ok, progress: { step: 'x-acme-pages', done: -1 } } }), { step: 'x-acme-pages' });
+    assert.strictEqual(cv.progressOf({ hds: { ...ok, status: 'done' } }), null);
+    assert.strictEqual(cv.ERROR_CODES.NOT_ACCEPTED, 'not-accepted');
+    assert.deepStrictEqual(cv.checkConversationAlertHds({ kind: 'task-status', about: DOC, status: 'error', attempt: 1, errorCode: cv.ERROR_CODES.NOT_ACCEPTED }), []);
+  });
 });

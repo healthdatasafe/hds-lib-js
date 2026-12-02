@@ -367,6 +367,41 @@ export function correctionOfEnteredValue (
   }, opts);
 }
 
+// ---- C-10: a remark on one of her entries (data-model 4.69.0, pure) ---- //
+
+/**
+ * The `correction/entry-v1` `annotate` for one entry of hers (data-model 4.69.0, CORRECTIONS.md § A remark on an entry):
+ * the remark in `comment`, nothing corrected, never applied; her app shows it beside the entry. The entry as read gives
+ * `entryId`, `entryModified` and the event `time` (with its `hdsTimePrecision`). With `source` (her original document) and
+ * `box` (where the author looked, on the copy: `attachmentId`, `page`, `bbox?`), `about` and the anchor on her attachment;
+ * an attachment not in `source.attachments` gets no anchor. Never a grid, never `hdsExtraction` (an `add` only). Throws
+ * `buildCorrection`'s issues when it does not pass the writer's checks (an empty comment included).
+ */
+export function annotationOfEntry (
+  entry: { id: string; time: number; modified: number; streamIds?: string[]; type?: string; clientData?: any },
+  p: { streamId: string; authorRole: ProfessionalRole | string; itemKey: string; comment: string; markdown?: boolean; source?: HandOverSource | null; box?: { attachmentId: string; page: number; bbox?: number[] } | null },
+  opts: { model?: any } = {}
+): ReturnType<typeof buildCorrection> {
+  const provenance: Record<string, any> = {};
+  if (p.source != null && typeof p.source.about === 'string') {
+    provenance.about = p.source.about;
+    const herAttachment = p.box != null ? p.source.attachments?.[p.box.attachmentId] : undefined;
+    if (p.box != null && typeof herAttachment === 'string' && Number.isInteger(p.box.page)) {
+      provenance.anchor = { attachmentId: herAttachment, page: p.box.page, ...(Array.isArray(p.box.bbox) ? { bbox: p.box.bbox } : {}) };
+    }
+  }
+  return buildCorrection({
+    ...provenance,
+    streamId: p.streamId,
+    kind: 'annotate',
+    authorRole: p.authorRole,
+    itemKey: p.itemKey,
+    entry,
+    comment: p.comment,
+    ...(p.markdown === true ? { markdown: true } : {})
+  }, opts);
+}
+
 /**
  * Whether `event` carries provenance `existing` (the same add, `sameAddCorrection`) lacks (data-model 4.64.0): who read
  * and checked it (`hdsExtraction`), her document (`about`, 2.103.2) or its box on her chart (`hdsSourceAnchor`). Such an
