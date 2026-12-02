@@ -28571,8 +28571,9 @@ function buildConversationAlertContent(hds) {
 }
 /**
  * Pure part of `listConversationAlerts`: the conversation alerts, oldest first, a duplicate (two devices) kept once
- * per direction, keyed as CUSTOM-FIELDS-AND-SYSTEM.md says: `task-status` by (about, attempt, status), `notice` by
- * (code, about), `question` and `answer` by eventId, `proposed-values` by about (a wake-up).
+ * per direction, keyed as CUSTOM-FIELDS-AND-SYSTEM.md says: `task-status` by (about, attempt, status, progress.step,
+ * progress.done) (the last two from data-model 4.69.0), `notice` by (code, about), `question` and `answer` by eventId,
+ * `proposed-values` by about (a wake-up). Of two alerts with one key, the latest by time is kept (4.69.0).
  */
 function parseConversationAlerts(events) {
     const kinds = new Set(Object.values(exports.CONVERSATION_ALERT_KINDS));
@@ -28593,13 +28594,11 @@ function parseConversationAlerts(events) {
         const key = direction + ':' + alertKey(hds);
         const alert = { alertEventId: e.id, kind: hds.kind, hds, time: e.time ?? 0, direction, from };
         const earlier = byKey.get(key);
-        if (earlier != null) {
-            // a `task-status` repeated later (a restarted contact reusing an attempt) is the newer state (R4), and a notice
-            // repeated later is the one of a later read (4.45.0): keep the latest
-            if (hds.kind !== 'task-status' && hds.kind !== 'notice')
-                continue;
+        // of two alerts with one key the latest by time is kept (4.69.0): a `task-status` repeated later (a restarted contact
+        // reusing an attempt, a document shared again after an error) is the newer state (R4), a notice repeated later is the
+        // one of a later read (4.45.0)
+        if (earlier != null)
             out[earlier] = null;
-        }
         byKey.set(key, out.length);
         out.push(alert);
     }
@@ -28623,7 +28622,8 @@ function parseConversationAlerts(events) {
 }
 function alertKey(hds) {
     switch (hds.kind) {
-        case 'task-status': return ['task-status', hds.about, hds.attempt, hds.status].join('|');
+        // 4.69.0: a reading's progress is part of the key (both absent without `progress`), so each step of one attempt shows
+        case 'task-status': return ['task-status', hds.about, hds.attempt, hds.status, hds.progress?.step ?? '', hds.progress?.done ?? ''].join('|');
         case 'notice': return ['notice', hds.code, hds.about ?? ''].join('|');
         case 'proposed-values': return ['proposed-values', hds.about].join('|');
         default: return [hds.kind, hds.eventId].join('|');
@@ -36104,6 +36104,20 @@ function caller(o, key) {
         return json;
     };
 }
+/**
+ * The document's bytes as a `Uint8Array` of this realm, null when they are not bytes. A typed array, a `DataView` or an
+ * `ArrayBuffer` made in another realm (an iframe, a worker, a test DOM's `TextEncoder`) fails `instanceof`
+ * (B-2026-12-02-14): `ArrayBuffer.isView` and the `ArrayBuffer` tag hold across realms.
+ */
+function bytesOf(x) {
+    if (x instanceof Uint8Array)
+        return x;
+    if (ArrayBuffer.isView(x))
+        return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+    if (Object.prototype.toString.call(x) === '[object ArrayBuffer]')
+        return new Uint8Array(x);
+    return null;
+}
 const sleep = async (ms) => { await new Promise(resolve => setTimeout(resolve, ms)); };
 /** While the envelope says `reading`, its draft polled; `still-reading` past the time. */
 async function settled(first, get, defaults, wait = {}) {
@@ -36151,9 +36165,10 @@ function sessionClient(o) {
     return {
         open: async (profile) => await call('POST', '/sessions', profile),
         submit: async (session, document, wait) => {
-            if (!(document?.bytes instanceof Uint8Array))
+            const bytes = bytesOf(document?.bytes);
+            if (bytes == null)
                 throw new errors_ts_1.HDSLibError('readerSession: the document\'s bytes are required', { reason: 'bad-request' });
-            const first = await call('POST', `/sessions/${seg(session)}/documents`, document.bytes, document.mediaType);
+            const first = await call('POST', `/sessions/${seg(session)}/documents`, bytes, document.mediaType);
             // the same document again resumes a step: a draft, polled like the others
             const documentId = first?.results?.documentId;
             return typeof documentId === 'string' ? await stepped(first, session, documentId, wait) : first;
@@ -55055,7 +55070,8 @@ describe('[CNV] cmcConversation', function () {
         a('x1', 6, { kind: 'answer', eventId: 'ans', inReplyTo: 'q', about: DOC }),
         a('d1', 7, { kind: 'document-shared', eventId: DOC }, true)
       ]);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(parsed.map(p => [p.alertEventId, p.direction]), [['t1', 'received'], ['t2b', 'received'], ['p1', 'received'], ['q1', 'received'], ['x1', 'sent']]);
+      // of two alerts with one key the latest by time is kept (4.69.0): p2, not p1
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(parsed.map(p => [p.alertEventId, p.direction]), [['t1', 'received'], ['t2b', 'received'], ['p2', 'received'], ['q1', 'received'], ['x1', 'sent']]);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.taskStatusOf(parsed, DOC).hds.status, 'reading');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.taskStatusOf(parsed, 'other'), null);
       // a restarted contact reuses attempt 1: its later `reading` is the state, not the earlier `done` (R4)
@@ -55065,6 +55081,30 @@ describe('[CNV] cmcConversation', function () {
         a('r3', 3, { kind: 'task-status', about: DOC, status: 'reading', attempt: 1 }, true)
       ]);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.taskStatusOf(restarted, DOC).hds.status, 'reading');
+    });
+
+    it('[CNV12b] parse: a reading\'s progress is part of the task-status key (4.69.0); a true duplicate still shows once, the latest', () => {
+      const a = (id, time, hds) => ({ id, time, type: 'notification/alert-cmc', content: { hds, from: { username: 'reader', host: 'x' } } });
+      const reading = (progress) => ({ kind: 'task-status', about: DOC, status: 'reading', attempt: 1, ...(progress ? { progress } : {}) });
+      const parsed = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.parseConversationAlerts([
+        a('r0', 1, reading()),
+        a('g1', 2, reading({ step: 'grid-found', total: 12 })),
+        a('g1b', 3, reading({ step: 'grid-found', total: 12 })), // second device
+        a('p3', 4, reading({ step: 'rows-read', done: 3, total: 12 })),
+        a('p6', 5, reading({ step: 'rows-read', done: 6, total: 12 })),
+        a('p6b', 6, reading({ step: 'rows-read', done: 6, total: 12 })), // second device
+        a('r0b', 7, reading()) // the plain reading again: one key with r0, the latest kept
+      ]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(parsed.map(p => p.alertEventId), ['g1b', 'p3', 'p6b', 'r0b']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.taskStatusOf(parsed, DOC).alertEventId, 'r0b');
+      // a document shared again after an error is read from attempt 1: its new `received` does not fold into the first
+      const again = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.parseConversationAlerts([
+        a('x1', 1, { kind: 'task-status', about: DOC, status: 'received', attempt: 1 }),
+        a('x2', 2, { kind: 'task-status', about: DOC, status: 'error', attempt: 1, errorCode: 'unreadable' }),
+        a('x3', 3, { kind: 'task-status', about: DOC, status: 'received', attempt: 1 })
+      ]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(again.map(p => p.alertEventId), ['x2', 'x3']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.taskStatusOf(again, DOC).hds.status, 'received');
     });
 
     it('[CNV13] parse: a notice speaks of one read (4.45.0): a later read drops the earlier read\'s notices, a repeated one is the latest', () => {
@@ -69217,7 +69257,33 @@ describe('[RSC] the Reader session clients', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.sessionClient({ baseUrl: 'https://reader.example', key: '' }), (e) => e.innerObject.reason === 'bad-options');
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(c.draft('', 'd1'), (e) => e.innerObject.reason === 'bad-request');
   });
+
+  it('[RSC4] bytes from another realm (an iframe, a worker, a test DOM) are sent; anything that is not bytes is bad-request (B-2026-12-02-14)', async () => {
+    const { fetch, seen } = fakeServer({ 'POST /sessions/s1/documents': () => [200, env('prepared', { documents: [] })] });
+    const c = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.sessionClient({ baseUrl: 'https://reader.example', key: KEY, fetch, pollMs: 0 });
+    const foreign = otherRealm();
+    const u8 = foreign('new Uint8Array([37, 80, 68, 70])');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!(u8 instanceof Uint8Array), 'the test needs a Uint8Array of another realm');
+    const PDF = new Uint8Array([37, 80, 68, 70]);
+    for (const bytes of [u8, foreign('new Uint8Array([37, 80, 68, 70]).buffer'), foreign('new DataView(new Uint8Array([0, 37, 80, 68, 70, 0]).buffer, 1, 4)')]) {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await c.submit('s1', { bytes, mediaType: 'application/pdf' })).status, 'prepared');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(seen.at(-1).body, PDF);
+    }
+    for (const bytes of [undefined, '%PDF', [37, 80, 68, 70], { length: 4 }]) {
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(c.submit('s1', { bytes, mediaType: 'application/pdf' }), (e) => e.innerObject.reason === 'bad-request');
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(seen.length, 3);
+  });
 });
+
+/** Evaluates code in another realm: node's `vm`, or a same-origin iframe in the browser suite. */
+function otherRealm () {
+  const vm = globalThis.process?.getBuiltinModule?.('node:vm');
+  if (vm != null) { const ctx = vm.createContext({}); return (code) => vm.runInContext(code, ctx); }
+  const frame = document.createElement('iframe');
+  document.body.appendChild(frame);
+  return (code) => frame.contentWindow.eval(code);
+}
 
 
 /***/ },
