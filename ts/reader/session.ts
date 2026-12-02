@@ -38,6 +38,12 @@ export interface Envelope<R> {
   holdCode?: string;
   /** With `error`: the conversation's `errorCode`. */
   errorCode?: string;
+  /**
+   * With `reading`, while a chart is read (engine 0.57.0, data model 4.69.0 C-9): how far, coalesced (`grid-found` with
+   * `total` rows, `rows-read` with `done` of `total`, or another step code); absent until the first is said, and never once
+   * the step is over.
+   */
+  progress?: { step: string; done?: number; total?: number };
   results: R;
   cost: CostRecord[];
 }
@@ -97,6 +103,12 @@ export interface WaitOptions {
   timeoutMs?: number;
   /** Between two polls (default 5000 ms). */
   pollMs?: number;
+  /**
+   * 2.106.0: called with each `reading` envelope a verb that starts a step receives while it polls (the first one
+   * included), before it polls again, e.g. to show its `progress`. Not called with the envelope it returns, nor with
+   * `timeoutMs` 0. A callback that throws (or rejects) never breaks the wait.
+   */
+  onPoll?: (envelope: Envelope<any>) => void;
 }
 
 export interface ClientOptions extends WaitOptions {
@@ -153,10 +165,17 @@ const sleep = async (ms: number): Promise<void> => { await new Promise(resolve =
 async function settled<R> (first: Envelope<R>, get: () => Promise<Envelope<R>>, defaults: WaitOptions, wait: WaitOptions = {}): Promise<Envelope<R>> {
   const timeoutMs = wait.timeoutMs ?? defaults.timeoutMs ?? 600_000;
   const pollMs = wait.pollMs ?? defaults.pollMs ?? 5000;
+  const onPoll = wait.onPoll ?? defaults.onPoll;
   let e = first;
   if (timeoutMs <= 0) return e;
   const t0 = Date.now();
   while (e?.status === 'reading') {
+    if (typeof onPoll === 'function') {
+      try {
+        const r: unknown = onPoll(e);
+        if (r != null && typeof (r as Promise<unknown>).then === 'function') (r as Promise<unknown>).then(undefined, () => {});
+      } catch { /* the caller's callback never breaks the wait */ }
+    }
     if (Date.now() - t0 >= timeoutMs) throw new HDSLibError('readerSession: the step is still running', { reason: 'still-reading', session: e.session, envelope: e });
     await sleep(pollMs);
     e = await get();
