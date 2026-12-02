@@ -29988,6 +29988,8 @@ function gridRows(conv) {
 function boxDay(r, day, column) {
     return dayOffset(day, column - (r.askedColumn ?? 1));
 }
+/** 4.72.0: a printed day and month more than this many days after her day for the row above's asked box is not pre-filled. */
+const MAX_PRINTED_GAP_DAYS = 100;
 /** A `which-row-date`'s `context.printedDate` (4.69.0), null when absent or not a day and month. */
 function printedDateOf(q) {
     const p = q.item.content.context?.printedDate;
@@ -30033,6 +30035,12 @@ function printedRowDay(p, from, today) {
  * or after her day for the row above's asked box (same attachment and page, her `confirm` that counts and was kept), else
  * of the latest such date not after `today`; nothing when that day does not exist in that year, or when it is the day that
  * was not kept. No other year is ever inferred.
+ *
+ * 2.107.0 (4.72.0, never a day her app would refuse): nothing is pre-filled from it either when, with that day, a box of
+ * the row (its asked box or one with a proposed value) would fall after `today`, the row would overlap the nearest row
+ * above or below that has her day (same attachment and page), or the date is more than 100 days after her day for the row
+ * above's asked box. No other year is tried, and the day after the row above is not pre-filled in its place: the
+ * question stays asked. Every day returned, printed or deduced, is one `rowDayRefusal` accepts.
  */
 function suggestedRowDays(conv, opts) {
     const out = {};
@@ -30054,8 +30062,12 @@ function suggestedRowDays(conv, opts) {
         let day = null;
         if (printed != null) {
             // 4.69.0: the printed day and month, the year from the row above's day, else from today; it wins over the deduction
-            day = printedRowDay(printed, aboveKept ? above.day : null, opts.today);
+            const from = aboveKept ? above.day : null;
+            day = printedRowDay(printed, from, opts.today);
             if (day == null || day === r.notKeptDay)
+                continue;
+            // 4.72.0: a row is one cycle: a date more than 100 days after the row above's is misread, never a year to guess
+            if (from != null && Date.parse(day + 'T12:00:00Z') - Date.parse(from + 'T12:00:00Z') > MAX_PRINTED_GAP_DAYS * DAY * 1000)
                 continue;
         }
         else {
@@ -30071,6 +30083,9 @@ function suggestedRowDays(conv, opts) {
         }
         // an answered row: only when the rule gives another day than hers
         if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day)
+            continue;
+        // 4.72.0: never a day her app would refuse (a box after today, a row overlapping the nearest dated row above or below)
+        if (rowDayRefusal(conv, r.question.item.id, day, opts.today) != null)
             continue;
         out[r.question.item.id] = day;
     }
@@ -32387,9 +32402,9 @@ function documentsRelationshipOf(rels) {
 /**
  * What a grant on a class stream under `documents` leaves out, for her consent, from the model tree: the documents not
  * filed yet, the other streams, and those filed on a stream above it but not under it. Null on `documents` itself (its
- * model description already says it covers every document, filed or not) and on any other stream. en, fr, es; any
- * other locale reads English (no reviewed it / pt-BR wording yet). One language for the whole note: when a label it
- * uses has none in that language, the note and its labels are English.
+ * model description already says it covers every document, filed or not) and on any other stream. en, fr, es, it, pt-BR
+ * (2.107.0); any other locale reads English. One language for the whole note: when a label it uses has none in that
+ * language, the note and its labels are English.
  */
 function documentsGrantNote(streamId, locale = 'en') {
     const id = (0, shareIds_ts_1.canonicalStreamId)(streamId ?? '');
@@ -32415,7 +32430,9 @@ function documentsGrantNote(streamId, locale = 'en') {
         if (i > 1)
             parts.push({ sid: path[i - 1], other: true });
     }
-    const asked = (0, localizeText_ts_1.matchLocale)(locale);
+    // the model's Portuguese is `pt-BR` (no `pt` labels): `pt` reads it
+    const matched = (0, localizeText_ts_1.matchLocale)(locale);
+    const asked = matched === 'pt' ? 'pt-BR' : matched;
     const labelIn = (sid, l) => streams.getDataById(sid).label?.[l];
     const lang = asked != null && GRANT_NOTE[asked] != null && parts.every(p => labelIn(p.sid, asked) != null) ? asked : 'en';
     const text = GRANT_NOTE[lang];
@@ -33158,7 +33175,9 @@ const TEXT = {
 const GRANT_NOTE = {
     en: { notIncluded: 'Not included: documents not filed yet, {list}.', other: 'other {parent}' },
     fr: { notIncluded: 'Non inclus : documents pas encore classés, {list}.', other: 'autres {parent}' },
-    es: { notIncluded: 'No incluidos: documentos aún sin archivar, {list}.', other: 'otros {parent}' }
+    es: { notIncluded: 'No incluidos: documentos aún sin archivar, {list}.', other: 'otros {parent}' },
+    it: { notIncluded: 'Non inclusi: documenti non ancora archiviati, {list}.', other: 'altri {parent}' },
+    'pt-BR': { notIncluded: 'Não incluídos: documentos ainda não arquivados, {list}.', other: 'outros {parent}' }
 };
 
 
@@ -57111,13 +57130,16 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     // no row above: the latest such date not after today; it wins over firstDay
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28)]), { q1: '2026-10-27' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28)], { firstDay: '2026-09-01' }), { q1: '2026-10-27' });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 1, 12), ...undatedRow(1, 28)]), { q1: '2026-12-01' }, 'today itself');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 1, 12)]), { q1: '2026-12-01' }, 'today itself (its asked box only)');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 1, 12), ...undatedRow(1, 28)]), {}, '2.107.0: its boxes after today');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 15, 12), ...undatedRow(1, 28)]), { q1: '2025-12-15' }, 'after today this year: last year');
     // the row above's confirm counts: the first such date on or after her day for its asked box, December to January
     const above = (day, extra = []) => [q(1), ...undatedRow(1, 28), confirm('a1', 'q1', day), ...extra];
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' }, 'wins over the day after the row above (2026-01-17)');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 20, 12), ...undatedRow(2, 25)]), { q2: '2025-12-20' }, 'on or after: the same day');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2024-12-25'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2025-01-03' });
+    const above7 = (day) => [q(1), ...undatedRow(1, 7), confirm('a1', 'q1', day)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above7('2025-12-20'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' }, 'wins over the day after the row above (2025-12-27)');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 3, 1), ...undatedRow(2, 25)]), {}, '2.107.0: overlaps the row above (to 2026-01-16)');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-20'), qp(2, 20, 12), ...undatedRow(2, 25)]), {}, 'on or after: the same day, which overlaps the row above');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above7('2024-12-25'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2025-01-03' });
     // the row above's confirm does not count (skipped, handed back, another page, no row above): from today
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([q(1), ...undatedRow(1, 28), skip('s1', 'q1'), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([item('q1', 'question', rowDate(1), 10, 40), ...undatedRow(1, 28), confirm('a1', 'q1', '2024-12-25', 30), qp(2, 3, 1), ...undatedRow(2, 25)]), { q2: '2026-01-03' });
@@ -57139,6 +57161,61 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-20'), q(2), ...undatedRow(2, 25)]), { q2: '2026-01-17' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-11-01'), q(2)]), { q2: '2026-11-29' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-11-10'), q(2)]), {}, 'its asked box after today');
+  });
+
+  it('[CNVW10] 4.72.0 (2.107.0): the printed day never pre-fills a day her app would refuse; no other year, no deduction in its place', () => {
+    const q = (row, column = 1, created = 10, modified = created) => item('q' + row, 'question', rowDate(row, column), created, modified);
+    const qp = (row, dayOfMonth, month, { column = 1, created = 10, modified = created } = {}) =>
+      item('q' + row, 'question', { ...rowDate(row, column), context: { ...box(column, row), printedDate: { dayOfMonth, month } } }, created, modified);
+    const above = (day, n) => [q(1), ...undatedRow(1, n), confirm('a1', 'q1', day)];
+    // (14) the invariant, on every call: each day returned is one rowDayRefusal accepts
+    const s = (items, today, opts = {}) => {
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC);
+      const out = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(conv, { today, ...opts });
+      for (const [id, day] of Object.entries(out)) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, id, day, today), null, `${id} ${day}`);
+      return out;
+    };
+    // (1) the year from the row above gives a day after today
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-11-20', 30), qp(2, 15, 11), ...undatedRow(2, 28)], '2026-12-02'), {}, 'never 2027-11-15');
+    // (2) later: still after today and far from the row above; without printedDate the deduction stands
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-11-20', 30), qp(2, 15, 11), ...undatedRow(2, 20)], '2027-03-01'), {}, 'not the deduction in its place');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-11-20', 30), q(2), ...undatedRow(2, 20)], '2027-03-01'), { q2: '2026-12-20' });
+    // (3) a year after the row above
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-11-20', 30), qp(2, 15, 11), ...undatedRow(2, 10)], '2026-12-02'), {}, 'never 2026-11-15');
+    // (4) December to January, kept
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2025-12-05', 30), qp(2, 4, 1), ...undatedRow(2, 28)], '2026-12-02'), { q2: '2026-01-04' });
+    // (5) 100 days after the row above's day is kept, 101 is not
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-01-01', 28), qp(2, 11, 4), ...undatedRow(2, 28)], '2026-12-02'), { q2: '2026-04-11' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-01-01', 28), qp(2, 12, 4), ...undatedRow(2, 28)], '2026-12-02'), {});
+    // (6) overlapping the row above (to 2026-10-30), then just after it
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-10-01', 30), qp(2, 15, 10), ...undatedRow(2, 28)], '2026-12-02'), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-10-01', 30), qp(2, 30, 10), ...undatedRow(2, 28)], '2026-12-02'), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-10-01', 30), qp(2, 31, 10), ...undatedRow(2, 28)], '2026-12-02'), { q2: '2026-10-31' });
+    // (7) no row above: the latest such date not after today, whose row runs past today: nothing, never last year
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 25, 11), ...undatedRow(1, 28)], '2026-12-02'), {}, 'never 2025-11-25');
+    // (8) no row above, its last box today: filled; one day later: nothing
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 1, 11), ...undatedRow(1, 28)], '2026-12-02'), { q1: '2026-11-01' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 1, 11), ...undatedRow(1, 28)], '2026-11-28'), { q1: '2026-11-01' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 1, 11), ...undatedRow(1, 28)], '2026-11-27'), {});
+    // (9) overlapping the row below, dated from 2026-11-10
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 1, 11), ...undatedRow(1, 28), q(2), ...undatedRow(2, 10), confirm('a2', 'q2', '2026-11-10')], '2026-12-02'), {});
+    // (10) asked at column 3, values in 1 to 30: the checks use the row's first and last boxes
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 5, 10, { column: 3 }), ...undatedRow(1, 30)], '2026-11-01'), { q1: '2026-10-05' }, 'box 30 is today');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 5, 10, { column: 3 }), ...undatedRow(1, 30)], '2026-10-31'), {}, 'box 30 after today');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-09-04', 30), qp(2, 5, 10, { column: 3 }), ...undatedRow(2, 30)], '2026-12-02'), {}, 'box 1 (2026-10-03) on the row above\'s last');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-09-04', 30), qp(2, 6, 10, { column: 3 }), ...undatedRow(2, 30)], '2026-12-02'), { q2: '2026-10-06' });
+    // (11) handed back: the not-kept day is never offered; a dropped printed day is never replaced by the deduction
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10, { created: 10, modified: 40 }), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-10-27', 30)], '2026-12-02'), {});
+    const back = (question) => [...above('2026-09-01', 28), question, ...undatedRow(2, 20), confirm('a2', 'q2', '2026-09-30', 30)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s(back(qp(2, 20, 9, { created: 10, modified: 40 })), '2026-12-02'), {}, 'overlaps the row above, and not 2026-09-29');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s(back(q(2, 1, 10, 40)), '2026-12-02'), { q2: '2026-09-29' }, 'without printedDate, the deduction');
+    // (12) answered: true obeys the same drops
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 25, 11), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-11-01')], '2026-12-02', { answered: true }), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 27, 10), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-10-25')], '2026-12-02', { answered: true }), { q1: '2026-10-27' });
+    // (13) a day that does not exist: nothing, not the deduction; a valid printed day beats the deduction (2026-01-17)
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([qp(1, 29, 2), ...undatedRow(1, 28)], '2026-12-02'), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-01-10', 7), qp(2, 31, 2), ...undatedRow(2, 25)], '2026-12-02'), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([...above('2026-01-10', 7), qp(2, 20, 1), ...undatedRow(2, 25)], '2026-12-02'), { q2: '2026-01-20' });
   });
 
   it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
@@ -57232,7 +57309,7 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q0), /only a which-row-date/);
   });
 
-  it('[CNVW7] 4.69.0: a row\'s printedDate; a handed-back day with its mismatches, shown while her voided confirm is the latest; mismatch on a not-read box only', async () => {
+  it('[CNVW9] 4.69.0: a row\'s printedDate; a handed-back day with its mismatches, shown while her voided confirm is the latest; mismatch on a not-read box only', async () => {
     const { person, rel, streams, conv } = await setup();
     const printedDate = { dayOfMonth: 27, month: 10 };
     const q1 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(1, 2), context: { ...box(2), printedDate } });
@@ -58304,7 +58381,13 @@ describe('[CDOC] cmcDocuments', function () {
         'No incluidos: documentos aún sin archivar, documentos clínicos, otros documentos administrativos.'
       ]);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(note('documents-clinical', 'de'), note('documents-clinical', 'en'), 'another locale reads English');
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(note('documents-clinical', 'it'), note('documents-clinical', 'en'), 'no reviewed it / pt-BR wording yet');
+      // 2.107.0: it and pt-BR (Mater Fecunda's pt-BR consent page read English); `pt` reads pt-BR, the model's Portuguese
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(['it', 'pt-BR', 'pt'].map(l => note('documents-admin-insurance', l)), [
+        'Non inclusi: documenti non ancora archiviati, documenti clinici, altri documenti amministrativi.',
+        'Não incluídos: documentos ainda não arquivados, documentos clínicos, outros documentos administrativos.',
+        'Não incluídos: documentos ainda não arquivados, documentos clínicos, outros documentos administrativos.'
+      ]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(note('documents-clinical', 'it'), 'Non inclusi: documenti non ancora archiviati, documenti amministrativi.');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(note('documents-clinical', 'fr-CH'), note('documents-clinical', 'fr'));
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(note(':local:documents-admin', 'en'), note('documents-admin', 'en'));
       for (const other of ['body-weight', 'document-shares', 'share-aaaaaaaaaaaa', 'documents-unknown', '*']) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(note(other, 'en'), null, other);
