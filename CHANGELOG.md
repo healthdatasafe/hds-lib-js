@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [2.101.1] - 2026-12-02
+
+### Fixed
+
+- `gridRows`: a row from a contact before 4.66.0 reads as `day-not-kept` only when two or more of its boxes became
+  `not-read` after her answer. A kept row turns one box at most (its own day in doubt) and keeps it after `done`, once
+  its dated values are written and deleted: it read as "day not kept" and lost its start date (found by the hds-forms-js
+  0.77.0 build). Test `[CNVW2]`.
+
 ## [2.101.0] - 2026-12-02
 
 ### Added: a dated grid read in one pass (data-model 4.66.0, plan 128 D84, C-5)
