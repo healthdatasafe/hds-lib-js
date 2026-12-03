@@ -28847,26 +28847,70 @@ function parseConversationItems(events, streams) {
 }
 /**
  * The items of one relationship's children (either side, through a grant or her token), of one document when
- * `about`. Every page is read: her answers stay on `sent` for the life of the relationship, and an answer left out
- * would let a written candidate be proposed again (R5).
+ * `about`, of those documents when `abouts` (both: the union). Every page is read: her answers stay on `sent` for the
+ * life of the relationship, and an answer left out would let a written candidate be proposed again (R5).
+ *
+ * 2.110.0: a document's items are asked of the platform by their `clientData.related.<about>` (R1, an `events.get`
+ * content query), one query per document, the documents together; a platform that refuses content queries is read
+ * whole, as before, and filtered here. Pages are read 1000 at a time, the pages after the first together.
  */
 async function listConversationItems(connection, streams, opts = {}) {
-    const events = [];
-    for (let skip = 0;; skip += ITEMS_PAGE) {
-        const page = await connection.apiOne('events.get', {
-            streams: [streams.received, streams.sent],
-            types: [exports.ET_CONVERSATION],
-            limit: ITEMS_PAGE,
-            skip
-        }, 'events');
-        events.push(...page);
-        if (page.length < ITEMS_PAGE)
-            break;
+    const base = { streams: [streams.received, streams.sent], types: [exports.ET_CONVERSATION] };
+    const wanted = opts.about == null && opts.abouts == null ? null : [...new Set([...(opts.about != null ? [opts.about] : []), ...(opts.abouts ?? [])])];
+    if (wanted == null)
+        return parseConversationItems(await readAllPages(connection, base), streams);
+    if (wanted.length === 0)
+        return [];
+    let events = null;
+    if (!noContentQueries.has(connection) && wanted.every(id => RELATED_PATH_ID.test(id))) {
+        try {
+            events = (await inBatches(wanted, PARALLEL_READS, about => readAllPages(connection, { ...base, clientData: [{ path: `related.${about}`, exists: true }] }))).flat();
+        }
+        catch (e) {
+            if (!CONTENT_QUERY_REFUSED.has((0, appScope_ts_1.pryvErrorCode)(e)))
+                throw e;
+            noContentQueries.add(connection);
+        }
     }
-    const items = parseConversationItems(events, streams);
-    return opts.about == null ? items : items.filter(i => i.about === opts.about);
+    events ??= await readAllPages(connection, base);
+    const keep = new Set(wanted);
+    return parseConversationItems(uniqueById(events), streams).filter(i => keep.has(i.about));
 }
-const ITEMS_PAGE = 500;
+const ITEMS_PAGE = 1000;
+/** Requests sent together (pages after the first, documents, days). */
+const PARALLEL_READS = 4;
+/** A `clientData` path segment the platform accepts (open-pryv content queries). */
+const RELATED_PATH_ID = /^[a-zA-Z0-9_:-]+$/;
+/** An older platform (unknown parameter) or a store without content queries. */
+const CONTENT_QUERY_REFUSED = new Set(['invalid-parameters-format', 'invalid-operation']);
+/** Connections whose platform refused a content query: read whole from then on. */
+const noContentQueries = new WeakSet();
+/** Each event once (a page boundary moved by a write during the read repeats one). */
+function uniqueById(events) {
+    const seen = new Set();
+    return events.filter(e => e?.id == null || (seen.has(e.id) ? false : (seen.add(e.id), true)));
+}
+/** `fn` over `list`, at most `size` at a time, results in the order of `list`. */
+async function inBatches(list, size, fn) {
+    const out = [];
+    for (let i = 0; i < list.length; i += size)
+        out.push(...await Promise.all(list.slice(i, i + size).map(fn)));
+    return out;
+}
+/** Every page of an `events.get`: the first alone, then `PARALLEL_READS` pages at a time until one is not full. */
+async function readAllPages(connection, params) {
+    const page = (skip) => connection.apiOne('events.get', { ...params, limit: ITEMS_PAGE, skip }, 'events');
+    const events = await page(0);
+    if (events.length < ITEMS_PAGE)
+        return events;
+    for (let skip = ITEMS_PAGE;; skip += ITEMS_PAGE * PARALLEL_READS) {
+        const pages = await Promise.all(Array.from({ length: PARALLEL_READS }, (_, i) => page(skip + i * ITEMS_PAGE)));
+        for (const p of pages)
+            events.push(...p);
+        if (pages.some(p => p.length < ITEMS_PAGE))
+            return uniqueById(events);
+    }
+}
 const PV_ACTIONS = new Set(['confirm', 'correct', 'skip', 'request-item', 'duplicate']);
 const PD_ACTIONS = new Set(['confirm', 'correct', 'skip']);
 const CHOOSE_CODES = new Set([exports.QUESTION_CODES.WHICH_SPECIMEN, exports.QUESTION_CODES.WHICH_UNIT, exports.QUESTION_CODES.WHICH_ANALYTE, exports.QUESTION_CODES.IS_FASTING]);
@@ -30542,18 +30586,16 @@ async function autoMarkDuplicates(connection, rel, params) {
     if (!all.some(c => !c.prior))
         return null;
     const marker = `:document:${params.about}:`;
-    const cache = new Map();
+    const cache = await herEventsByDay(connection, all.flatMap(c => {
+        const streamId = (0, HDSModelInitAndSingleton_ts_1.getModel)().itemsDefs.forKey(c.pv.item.content.proposal.itemKey, false)?.data.streamId;
+        return streamId != null ? [{ streamId, day: c.day }] : [];
+    }));
     const pairs = [];
     for (const [i, c] of all.entries()) {
         const itemDef = (0, HDSModelInitAndSingleton_ts_1.getModel)().itemsDefs.forKey(c.pv.item.content.proposal.itemKey, false);
         if (itemDef == null)
             continue;
-        const streamId = itemDef.data.streamId;
-        const key = streamId + '|' + c.day;
-        if (!cache.has(key)) {
-            const start = dayStart(c.day);
-            cache.set(key, await eventsOnStream(connection, { streams: [streamId], fromTime: start - 14 * HOUR, toTime: start + DAY + 12 * HOUR, limit: 500 }));
-        }
+        const key = itemDef.data.streamId + '|' + c.day;
         for (const e of cache.get(key)) {
             if (e.trashed === true || !itemDef.eventTypes.includes(e.type))
                 continue;
@@ -30618,16 +30660,50 @@ async function deleteWrittenValues(connection, conv) {
     });
     return ids;
 }
-/** Her events on a stream; none when she has no such stream yet (an item never used has none: nothing is there). */
+/** Her events on a stream, every page; none when she has no such stream yet (an item never used has none: nothing is there). */
 async function eventsOnStream(connection, params) {
     try {
-        return await connection.apiOne('events.get', params, 'events');
+        return await readAllPages(connection, params);
     }
     catch (e) {
         if ((0, appScope_ts_1.pryvErrorCode)(e) === 'unknown-referenced-resource')
             return [];
         throw e;
     }
+}
+/** Days of one stream at most this far apart are read in one range (2.110.0). */
+const DAYS_IN_ONE_READ = 7;
+/**
+ * Her events around each (stream, day) as `autoMarkDuplicates` compares them: by `streamId|day`, those of the stream
+ * whose time lies in [day − 14 h, day + 36 h] (the day in any zone). 2.110.0: the days of a stream at most a week apart
+ * are read in one range, every page, the ranges together; before, one read per day, the newest 500 of it.
+ */
+async function herEventsByDay(connection, lookups) {
+    const daysOf = new Map();
+    for (const { streamId, day } of lookups) {
+        if (!daysOf.has(streamId))
+            daysOf.set(streamId, new Set());
+        daysOf.get(streamId).add(day);
+    }
+    const ranges = [];
+    for (const [streamId, days] of daysOf) {
+        for (const day of [...days].sort()) {
+            const last = ranges.at(-1);
+            if (last?.streamId === streamId && dayStart(day) - dayStart(last.days.at(-1)) <= DAYS_IN_ONE_READ * DAY)
+                last.days.push(day);
+            else
+                ranges.push({ streamId, days: [day] });
+        }
+    }
+    const from = (day) => dayStart(day) - 14 * HOUR;
+    const to = (day) => dayStart(day) + DAY + 12 * HOUR;
+    const out = new Map();
+    await inBatches(ranges, PARALLEL_READS, async ({ streamId, days }) => {
+        const events = await eventsOnStream(connection, { streams: [streamId], fromTime: from(days[0]), toTime: to(days.at(-1)) });
+        for (const day of days)
+            out.set(streamId + '|' + day, events.filter(e => typeof e?.time === 'number' && e.time >= from(day) && e.time <= to(day)));
+    });
+    return out;
 }
 /** A document with this many index entries at most has them all checked at a write; a longer one, a few each time. */
 const INDEX_CHECKED = 20;
@@ -55052,10 +55128,15 @@ function account ({ streams = [], events = [], accesses = [], tokenType = 'perso
       case 'accesses.get':
         return out('accesses', accesses);
       case 'events.get': {
+        // open-pryv content queries (`clientData` conditions, `exists` / `eq`); an older platform refuses the parameter
+        if (params.clientData != null && state.contentQueries === false) throw apiError('invalid-parameters-format');
+        const at = (obj, path) => path.split('.').reduce((o, k) => (o != null && typeof o === 'object' && Object.hasOwn(o, k) ? o[k] : undefined), obj);
+        const meets = (e) => (params.clientData ?? []).every(c => 'exists' in c ? (at(e.clientData, c.path) !== undefined) === c.exists : at(e.clientData, c.path) === c.eq);
         const inTree = (id) => params.streams.includes(id) || params.streams.some(p => state.streams.find(s => s.id === id)?.parentId === p);
         return out('events', [...state.events.values()]
           .filter(e => params.state === 'all' || !e.trashed)
           .filter(e => e.streamIds.some(inTree))
+          .filter(meets)
           .filter(e => !params.types || params.types.includes(e.type))
           .filter(e => params.fromTime == null || e.time >= params.fromTime)
           .filter(e => params.toTime == null || e.time <= params.toTime)
@@ -55973,8 +56054,55 @@ describe('[CNV] cmcConversation', function () {
       const { person, streams } = await setup();
       const many = Array.from({ length: 1200 }, (_, i) => pv('c' + i));
       await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, many);
+      person.calls.length = 0;
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: DOC })).length, 1200);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(person.calls.filter(c => c.method === 'events.get' && c.params.types?.[0] === 'message/hds-conversation-v1').length >= 3);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams)).length, 1200);
+      const reads = person.calls.filter(c => c.method === 'events.get' && c.params.types?.[0] === 'message/hds-conversation-v1');
+      // 2.110.0: 1000 a page, the first alone, then 4 together
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(reads.map(c => c.params.skip), [0, 1000, 2000, 3000, 4000, 0, 1000, 2000, 3000, 4000]);
+    });
+
+    it('[CNV48b] 2.110.0: one document, or several (`abouts`), asked of the platform by clientData.related (R1): the items a whole read gives', async () => {
+      const { person, streams, rel: r } = await setup();
+      const D2 = 'ckdoc0000002';
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [pv('c1'), pv('c2')]);
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, D2, [pv('c3', { about: D2 })]);
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { kind: 'question', about: D2, code: 'which-unit', candidateId: 'c3', options: ['ug/L'] });
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ['c1'], action: 'skip', shownAt: person.clock });
+      const whole = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(new Set(whole.map(i => i.about)), new Set([DOC, D2]));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(whole.some(i => i.kind === 'answer'));
+      person.calls.length = 0;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: DOC }), whole.filter(i => i.about === DOC));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(person.calls.map(c => c.params.clientData), [[{ path: `related.${DOC}`, exists: true }]]);
+      person.calls.length = 0;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { abouts: [DOC, D2] }), whole);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(person.calls.map(c => c.params.clientData[0].path).sort(), [`related.${DOC}`, `related.${D2}`]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: DOC, abouts: [D2] }), whole);
+      person.calls.length = 0;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { abouts: [] }), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(person.calls.length, 0);
+    });
+
+    it('[CNV48c] 2.110.0: a platform without content queries is read whole and filtered here, then never asked again', async () => {
+      const { person, streams } = await setup();
+      const D2 = 'ckdoc0000002';
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [pv('c1')]);
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, D2, [pv('c3', { about: D2 })]);
+      const whole = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams);
+      person.contentQueries = false;
+      person.calls.length = 0;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: D2 }), whole.filter(i => i.about === D2));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(person.calls.filter(c => c.params.clientData != null).length, 1);
+      person.calls.length = 0;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { abouts: [DOC] }), whole.filter(i => i.about === DOC));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(person.calls.filter(c => c.params.clientData != null).length, 0);
+      // an id no clientData path can name: read whole
+      const other = account();
+      other.events = person.events;
+      other.streams = person.streams;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(other, streams, { about: 'not.an.id' }), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(other.calls.filter(c => c.params.clientData != null).length, 0);
     });
   });
 
@@ -56303,7 +56431,7 @@ function account () {
           .filter(e => !params.types || params.types.includes(e.type))
           .filter(e => params.fromTime == null || e.time >= params.fromTime)
           .filter(e => params.toTime == null || e.time <= params.toTime)
-          .filter(e => (params.clientData ?? []).every(f => atPath(e.clientData, f.path) === f.eq))
+          .filter(e => (params.clientData ?? []).every(f => 'exists' in f ? (atPath(e.clientData, f.path) !== undefined) === f.exists : atPath(e.clientData, f.path) === f.eq))
           .map(e => structuredClone(e)).slice(params.skip ?? 0, (params.skip ?? 0) + (params.limit ?? Infinity)));
       case 'accesses.get':
         return out('accesses', []);
@@ -57022,6 +57150,23 @@ describe('[CNVX] a value she already has (basis existing-value), the self-contai
       return otherOne(method, params, key);
     };
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.autoMarkDuplicates(other.person, other.rel, { about: DOC, engines: ENGINES }), (e) => e.message === 'forbidden', 'any other error is told');
+  });
+
+  it('[CNVX5d] 2.110.0: her days of one stream a week apart at most are read in one range, each day still compared alone', async () => {
+    const day = (n) => D + n * 24 * H;
+    const at = (n) => ferritin('c' + n, 48, { proposal: { ...ferritin('x').proposal, time: day(n) } });
+    const { person, rel, her } = await setup([at(0), at(1), at(8), at(20)]);
+    await her('body-blood-serum-ferritin', 'concentration/ug-l', 48, day(1));
+    await her('body-blood-serum-ferritin', 'concentration/ug-l', 48, day(20));
+    await her('body-blood-serum-ferritin', 'concentration/ug-l', 48, day(4), {}); // in the range read, on no day compared
+    const reads = [];
+    const apiOne = person.apiOne;
+    person.apiOne = async (method, params, key) => {
+      if (method === 'events.get' && params.streams?.[0] === streamOf('body-blood-serum-ferritin')) reads.push([params.fromTime, params.toTime]);
+      return apiOne(method, params, key);
+    };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.autoMarkDuplicates(person, rel, { about: DOC, engines: ENGINES }))?.candidateIds, ['c1', 'c20']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(reads, [[DAY0 - 14 * H, DAY0 + 8 * 24 * H + 36 * H], [DAY0 + 20 * 24 * H - 14 * H, DAY0 + 20 * 24 * H + 36 * H]]);
   });
 
   it('[CNVX6] basis rules: existing-value only on a duplicate of proposed values, profile-match only on a confirm of is-this-yours', () => {
