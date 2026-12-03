@@ -266,6 +266,31 @@ await checks.close(draft.session);
   shown as `shownAt`); `answer` is null on every question (her answers are the session's), `identity` `not-asked`. A
   value's anchor keeps the session's attachment id (`att-doc-…`): map it to hers in `HandOverSource.attachments`.
 
+## HDS Reader quota state (`readerQuota`)
+
+What may be asked of the HDS Reader now (data-model `AI-USAGE.md`, hds-reader-engine README § Sessions server), so that an app
+does not offer what would only wait. `state` is `available`, `limited-soon`, `limited`, `paused` or `unknown`; `what` says what is
+limited (`chart`, or `picture`, which includes charts); a PDF is never withheld (one with a text layer is never limited).
+
+```js
+const { readerQuota } = HDSLib;
+// an application with its key: poll every 30 to 60 s while the state is shown
+let got = await readerQuota.fetch({ baseUrl, key });
+got = await readerQuota.fetch({ baseUrl, key, previous: got });       // 304 while nothing changes
+// a partner's backend, before a document is chosen or copied (her consent's refusals throw)
+const quota = await readerSession.partnerClient({ baseUrl, partnerKey }).state({ apiEndpoint });
+// in a session: every answer carries it
+const now = readerQuota.fromEnvelope(envelope);
+// her own app: her month and a pause from her managed store, and the holds said in the Reader's conversation
+const state = readerQuota.merge([await readerQuota.fromManaged(connection), readerQuota.fromConversation(alerts)]);
+if (readerQuota.allows(state, 'chart')) { /* offer it */ } else { /* say why: state.reason, not before state.until */ }
+```
+
+- `unknown` (an older engine, no answer, a state past its time) offers every action: the server holds or refuses what it must.
+- `available` is only said by the engine, and trusted 60 s (`current`); nothing derived is ever `available`.
+- `gauge` is the caller's own counter. Never show another number: the whole service's is a state only.
+- `fromManaged` needs her personal token (her delegate's too); any other access gives `unknown`.
+
 ## Logger
 
 Configurable logging. Default logger outputs to console.
