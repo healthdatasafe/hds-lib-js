@@ -30452,21 +30452,21 @@ async function answerQuestion(connection, rel, params) {
 }
 /**
  * Answer proposed values without writing one: `skip`, `request-item` (a kept-aside or unmapped one) or `duplicate`.
- * One answer, `inReplyTo` the first candidate; over `ANSWER_MAX` candidates (2.115.0; the contract's limit), one answer for each
- * `ANSWER_MAX`, the items read again in between (one the contact deleted meanwhile is left out), her `note` on the first: the
- * first is returned, the others in `more`. With `shownAt`, refused when one of them changed since it was shown. A failure
- * after the first answer throws it with the answers written in `innerObject.answers`: what is still open can be answered again.
+ * One answer, `inReplyTo` the first candidate. With `shownAt`, refused when one of them changed since it was shown.
+ *
+ * Over `ANSWER_MAX` candidates (2.115.0; the contract's limit): one answer for each `ANSWER_MAX`, in order, her `note` on the first,
+ * the items read again before each (one the contact deleted meanwhile is left out); the first is returned, the others in `more`.
+ * **Never half written in silence (2.115.1):** a batch that fails stops the run and rejects, `innerObject.reason` `partly-answered`
+ * (when an earlier batch was written; the first batch's own failure is thrown as it is), with `answered` (each answer written and its
+ * `candidateIds`), `left` (the candidates not answered) and `cause`. **Calling again with the same candidates is safe:** those
+ * already answered with this action are left out, the rest is answered; nothing left: the last answer is returned. An alert that could not be
+ * posted does not stop the run: `alert-not-posted` at the end, with `answers` and `notPosted` (to post again), as `acceptProposedValues`.
  */
 async function answerProposedValues(connection, rel, params) {
     const { streams, collectorStreamId } = await personSide(connection, rel, 'answerProposedValues');
     const read = async () => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
     let conv = await read();
-    const first = conv.proposedValues.find(p => p.candidateId === params.candidateIds?.[0]);
-    if (first == null)
-        throw new errors_ts_1.HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
-    if (params.shownAt != null && conv.proposedValues.some(p => params.candidateIds.includes(p.candidateId) && p.item.modified > params.shownAt)) {
-        throw new errors_ts_1.HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
-    }
+    const changed = (ids) => params.shownAt != null && conv.proposedValues.some(p => ids.includes(p.candidateId) && p.item.modified > params.shownAt);
     const answerOne = async (candidateIds, target, note) => {
         const content = { kind: 'answer', inReplyTo: target.id, about: params.about, action: params.action, candidateIds };
         if (params.basis != null)
@@ -30475,41 +30475,75 @@ async function answerProposedValues(connection, rel, params) {
             content.note = note;
         return { ...await writeAnswer(connection, streams.sent, collectorStreamId, content, target, conv), action: params.action, written: [] };
     };
-    const one = await answerOne(params.candidateIds.slice(0, exports.ANSWER_MAX), first.item, params.note).catch((e) => {
-        // the first answer is written, its alert was not: the rest goes on, and it is told at the end
-        if (params.candidateIds.length > exports.ANSWER_MAX && e?.innerObject?.reason === 'alert-not-posted')
-            return { answerEventId: e.innerObject.answerEventId, alertEventId: '', action: params.action, written: [] };
-        throw e;
-    });
-    if (params.candidateIds.length <= exports.ANSWER_MAX)
-        return one;
-    const answers = [one];
-    for (let start = exports.ANSWER_MAX; start < params.candidateIds.length; start += exports.ANSWER_MAX) {
+    const first = conv.proposedValues.find(p => p.candidateId === params.candidateIds?.[0]);
+    const wanted = params.candidateIds ?? [];
+    if (wanted.length <= exports.ANSWER_MAX) {
+        if (first == null)
+            throw new errors_ts_1.HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
+        if (changed(wanted))
+            throw new errors_ts_1.HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
+        return await answerOne([...wanted], first.item, params.note);
+    }
+    if (changed(wanted))
+        throw new errors_ts_1.HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
+    // a run stopped before: what it answered (the latest answer that counts, with this action) is not answered again
+    const doneBy = (id) => {
+        const pv = conv.proposedValues.find(p => p.candidateId === id);
+        if (pv == null || pv.state !== ANSWERED_STATE[params.action])
+            return undefined;
+        return [...conv.answers].reverse().find(a => a.content.action === params.action && (a.content.candidateIds ?? []).includes(id));
+    };
+    const present = (id) => conv.proposedValues.some(p => p.candidateId === id);
+    const todo = wanted.filter(id => present(id) && doneBy(id) == null);
+    if (todo.length === 0) {
+        const last = wanted.map(doneBy).find(a => a != null);
+        if (last == null)
+            throw new errors_ts_1.HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
+        return { answerEventId: last.id, alertEventId: '', action: params.action, written: [] };
+    }
+    const noted = params.note != null && !conv.answers.some(a => a.content.note === params.note && wanted.some(id => (a.content.candidateIds ?? []).includes(id)));
+    const answers = [];
+    const answered = [];
+    const notPosted = [];
+    for (let start = 0; start < todo.length; start += exports.ANSWER_MAX) {
+        let ids = todo.slice(start, start + exports.ANSWER_MAX);
         try {
             // R3: what an answer covers is read again just before it is written
-            conv = await read();
-            const ids = params.candidateIds.slice(start, start + exports.ANSWER_MAX).filter(id => conv.proposedValues.some(p => p.candidateId === id));
+            if (start > 0)
+                conv = await read();
+            ids = ids.filter(present);
             if (ids.length === 0)
                 continue;
-            if (params.shownAt != null && conv.proposedValues.some(p => ids.includes(p.candidateId) && p.item.modified > params.shownAt)) {
+            if (changed(ids))
                 throw new errors_ts_1.HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
-            }
-            answers.push(await answerOne(ids, conv.proposedValues.find(p => p.candidateId === ids[0]).item, undefined));
+            const a = await answerOne(ids, conv.proposedValues.find(p => p.candidateId === ids[0]).item, start === 0 && noted ? params.note : undefined);
+            answers.push(a);
+            answered.push({ answerEventId: a.answerEventId, candidateIds: ids });
         }
         catch (e) {
             const inner = e?.innerObject;
-            if (inner?.reason !== 'alert-not-posted')
-                throw new errors_ts_1.HDSLibError(e?.message ?? 'answerProposedValues: failed', { ...(inner != null && typeof inner === 'object' ? inner : {}), answers });
-            answers.push({ answerEventId: inner.answerEventId, alertEventId: '', action: params.action, written: [] });
+            if (inner?.reason === 'alert-not-posted') {
+                // the answer is written: the rest goes on, and what was not announced is told at the end
+                notPosted.push(inner.answerEventId);
+                answers.push({ answerEventId: inner.answerEventId, alertEventId: '', action: params.action, written: [] });
+                answered.push({ answerEventId: inner.answerEventId, candidateIds: ids });
+                continue;
+            }
+            if (answered.length === 0)
+                throw e;
+            const told = new Set(answered.flatMap(x => x.candidateIds));
+            throw new errors_ts_1.HDSLibError(`answerProposedValues: ${answered.length} of ${Math.ceil(todo.length / exports.ANSWER_MAX)} answers written, then: ${e?.message ?? 'failed'}`, { reason: 'partly-answered', answered, left: todo.filter(id => !told.has(id)), notPosted, cause: inner?.reason ?? (0, appScope_ts_1.pryvErrorCode)(e) ?? 'failed', causeError: e });
         }
     }
-    const notPosted = answers.filter(a => a.alertEventId === '').map(a => a.answerEventId);
     if (notPosted.length > 0)
         throw new errors_ts_1.HDSLibError('an answer was written, its alert was not posted', { reason: 'alert-not-posted', answerEventId: notPosted[0], notPosted, answers });
-    return { ...one, more: answers.slice(1) };
+    if (answers.length === 0)
+        throw new errors_ts_1.HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
+    return { ...answers[0], ...(answers.length > 1 ? { more: answers.slice(1) } : {}) };
 }
 /** The most candidates one answer covers (`message/hds-conversation-v1`, `answer.candidateIds`). */
 exports.ANSWER_MAX = 200;
+const ANSWERED_STATE = { skip: 'skipped', duplicate: 'duplicate', 'request-item': 'requested' };
 /**
  * R3, the answer her app gives without a tap: `confirm` with `basis: profile-match` on the document's open
  * `is-this-yours` question when `profileMatch` holds, at most one automatic answer per document. Returns null when
@@ -56339,9 +56373,52 @@ describe('[CNV] cmcConversation', function () {
       after = () => person.events.delete(items.get('b201').id);
       const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt });
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(person.events.get(res.more[0].answerEventId).content.candidateIds, ['b202']);
-      after = () => { items.get('b202').modified = shownAt + 100; person.events.get(items.get('b202').id).modified = shownAt + 100; };
-      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt }),
-        (e) => e.innerObject?.reason === 'changed-since-shown' && e.innerObject.answers.length === 1);
+      const D7 = 'ckdoc0000007';
+      for (let i = 0; i < 202; i += 50) await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, D7, ids.slice(i, Math.min(i + 50, 202)).map(id => pv(id, { about: D7 })));
+      after = () => { for (const e of person.events.values()) if (e.content?.about === D7 && e.content.candidateId === 'b202') e.modified = person.clock + 100; };
+      const shown7 = person.clock;
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: D7, candidateIds: ids, action: 'skip', shownAt: shown7 }),
+        (e) => e.innerObject?.reason === 'partly-answered' && e.innerObject.cause === 'changed-since-shown' && e.innerObject.answered[0].candidateIds.length === 200 && e.innerObject.left.length === 2);
+    });
+
+    it('[CNV41m] 200 is one answer, 201 two; a failure at batch 2 says what is written and what is left, and calling again answers the rest only', async () => {
+      const { person, rel: r, streams } = await setup();
+      const ids = Array.from({ length: 237 }, (_, i) => 'b' + (i + 1));
+      for (let i = 0; i < ids.length; i += 50) await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, ids.slice(i, i + 50).map(id => pv(id)));
+      const shownAt = person.clock;
+      const answersNow = () => [...person.events.values()].filter(e => e.content?.kind === 'answer').map(e => e.content.candidateIds.length);
+      const apiOne = person.apiOne;
+      let n = 0; let failAt = 2;
+      person.apiOne = async function (method, params, key) {
+        if (method === 'events.create' && params.content?.kind === 'answer' && ++n === failAt) throw Object.assign(new Error('core down'), { innerObject: { id: 'unexpected-error' } });
+        return apiOne.call(this, method, params, key);
+      };
+      let error = null;
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt, note: 'mine' }), (e) => { error = e.innerObject; return true; });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([error.reason, error.answered.map(a => a.candidateIds.length), error.left], ['partly-answered', [200], ids.slice(200)]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(error.answered[0].answerEventId, [...person.events.values()].find(e => e.content?.kind === 'answer').id);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(answersNow(), [200]);
+      failAt = -1;
+      const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt, note: 'mine' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(answersNow(), [200, 37], 'the first 200 are not answered again');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(again.more, undefined);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([...person.events.values()].filter(e => e.content?.note != null).length, 1, 'her note once');
+      const third = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([answersNow(), third.alertEventId], [[200, 37], ''], 'nothing left: nothing written');
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: DOC }), DOC);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(conv.proposedValues.every(p => p.state === 'skipped'));
+      // the first batch's own failure: nothing written, thrown as it is
+      n = 0; failAt = 1;
+      const D5 = 'ckdoc0000005';
+      for (let i = 0; i < 201; i += 50) await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, D5, ids.slice(i, Math.min(i + 50, 201)).map(id => pv(id, { about: D5 })));
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: D5, candidateIds: ids.slice(0, 201), action: 'skip' }), /core down/);
+      failAt = -1;
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: D5, candidateIds: ids.slice(0, 201), action: 'skip' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(answersNow().slice(2), [200, 1]);
+      const D6 = 'ckdoc0000006';
+      for (let i = 0; i < 200; i += 50) await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, D6, ids.slice(i, i + 50).map(id => pv(id, { about: D6 })));
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: D6, candidateIds: ids.slice(0, 200), action: 'skip' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(answersNow().slice(4), [200]);
     });
 
     it('[CNV41j] a run over several batches confirms the skipped and duplicate candidates first', async () => {
