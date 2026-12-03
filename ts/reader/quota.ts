@@ -38,7 +38,9 @@ export interface QuotaState {
   version: number;
   /** The caller's own counter (her own month from `fromManaged`), never another's. */
   gauge?: { unit: 'calls'; period: 'day' | 'month'; used: number; cap: number };
-  /** Set here, never by the engine: reasons this source proves are over (`merge`). */
+  /** Set here, never by the engine: worked out by the app from a hold said about a document (`fromConversation`). */
+  derived?: true;
+  /** Set here, never by the engine: reasons this source proves are over, for a `derived` state (`merge`). */
   clears?: string[];
 }
 
@@ -141,13 +143,17 @@ export async function fetchState (o: FetchOptions): Promise<FetchedQuota> {
   if (typeof o?.baseUrl !== 'string' || o.baseUrl === '' || typeof o.key !== 'string' || o.key === '') throw new HDSLibError('readerQuota: baseUrl and key are required', { reason: 'bad-options' });
   const nowS = o.nowS ?? nowSeconds();
   const prev = o.previous ?? null;
-  const without = (error: string, retryAfterS?: number): FetchedQuota => ({
-    quota: current(prev?.quota, { nowS }),
-    ...(prev?.intake === undefined ? {} : { intake: prev.intake }),
-    ...(prev?.etag === undefined ? {} : { etag: prev.etag }),
-    error,
-    ...(retryAfterS === undefined ? {} : { retryAfterS })
-  });
+  const without = (error: string, retryAfterS?: number): FetchedQuota => {
+    const quota = current(prev?.quota, { nowS });
+    return {
+      quota,
+      ...(prev?.intake === undefined ? {} : { intake: prev.intake }),
+      // the ETag names a state still held: without it the next answer is whole (a 304 would keep `unknown`)
+      ...(prev?.etag === undefined || quota !== prev.quota ? {} : { etag: prev.etag }),
+      error,
+      ...(retryAfterS === undefined ? {} : { retryAfterS })
+    };
+  };
   let res: Response;
   try {
     res = await (o.fetch ?? globalThis.fetch)(o.baseUrl.replace(/\/+$/, '') + '/state', { headers: { authorization: `Bearer ${o.key}`, ...(prev?.etag === undefined ? {} : { 'if-none-match': prev.etag }) } });
@@ -215,12 +221,12 @@ export async function fromManaged (connection: ManagedConnection, opts: { nowS?:
       if (page.length < 200 || latest.size >= 2) break;
     }
     const used = [...latest.values()].reduce((a, b) => a + b, 0);
-    const cap = Number.isInteger(budget.monthlyCapCalls) && budget.monthlyCapCalls > 0 ? budget.monthlyCapCalls as number : null;
-    const gauge = cap === null ? {} : { gauge: { unit: 'calls' as const, period: 'month' as const, used, cap } };
+    const cap = Number.isInteger(budget.monthlyCapCalls) && budget.monthlyCapCalls >= 0 ? budget.monthlyCapCalls as number : null;
+    const gauge = cap === null || cap === 0 ? {} : { gauge: { unit: 'calls' as const, period: 'month' as const, used, cap } };
     if (budget.active !== true) return { ...base, state: 'paused', reason: HOLD_CODES.PAUSED, what: ['picture'], scope: 'person', ...gauge };
     if (cap !== null && cap - used < CHART_CALLS_MIN) {
       const never = used < cap && cap < CHART_CALLS_MIN;
-      return { ...base, state: 'limited', what: cap - used < 1 ? ['picture'] : ['chart'], scope: 'person', ...(never ? {} : { reason: HOLD_CODES.MONTHLY_LIMIT, until: nextReset('month', nowS) }), ...gauge };
+      return { ...base, state: 'limited', what: cap - used < 1 ? ['picture'] : ['chart'], scope: 'person', ...(never ? {} : { reason: HOLD_CODES.MONTHLY_LIMIT, ...(cap === 0 ? {} : { until: nextReset('month', nowS) }) }), ...gauge };
     }
     return { ...base, state: 'unknown', ...gauge, clears: [HOLD_CODES.MONTHLY_LIMIT] };
   } catch {
@@ -257,7 +263,8 @@ export function fromConversation (alerts: ConversationAlert[], opts: { nowS?: nu
       ...(code === HOLD_CODES.MONTHLY_LIMIT ? { scope: 'person' as const } : {}),
       ...(until == null ? {} : { until }),
       asOf: Math.floor(status.time),
-      version: Math.floor(status.time)
+      version: Math.floor(status.time),
+      derived: true
     };
     worst = worst == null ? said : worseOf(worst, said);
   }
@@ -298,11 +305,11 @@ function worseOf (a: QuotaState, b: QuotaState): QuotaState {
 export function merge (states: ReadonlyArray<QuotaState | null | undefined>, opts: { nowS?: number } = {}): QuotaState {
   const all = states.filter((s): s is QuotaState => s != null);
   const cleared = new Set(all.flatMap(s => s.clears ?? []));
-  const left = all.map(s => (s.state === 'limited' && s.reason != null && cleared.has(s.reason) ? unknown(s.asOf) : s));
+  const left = all.map(s => (s.derived === true && s.state === 'limited' && s.reason != null && cleared.has(s.reason) ? unknown(s.asOf) : s));
   if (left.length === 0) return unknown(opts.nowS);
   const worst = left.reduce(worseOf);
   const gauge = all.find(s => s.gauge != null)?.gauge;
-  const { clears: _c, gauge: _g, ...said } = worst;
+  const { clears: _c, derived: _d, gauge: _g, ...said } = worst;
   return { ...said, ...(gauge == null ? {} : { gauge }) };
 }
 
