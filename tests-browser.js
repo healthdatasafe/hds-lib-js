@@ -28277,7 +28277,7 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
+exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
 exports.progressOf = progressOf;
 exports.holdCodeOf = holdCodeOf;
 exports.vouchedEnginesFor = vouchedEnginesFor;
@@ -30452,24 +30452,64 @@ async function answerQuestion(connection, rel, params) {
 }
 /**
  * Answer proposed values without writing one: `skip`, `request-item` (a kept-aside or unmapped one) or `duplicate`.
- * One answer, `inReplyTo` the first candidate. With `shownAt`, refused when one of them changed since it was shown.
+ * One answer, `inReplyTo` the first candidate; over `ANSWER_MAX` candidates (2.115.0; the contract's limit), one answer for each
+ * `ANSWER_MAX`, the items read again in between (one the contact deleted meanwhile is left out), her `note` on the first: the
+ * first is returned, the others in `more`. With `shownAt`, refused when one of them changed since it was shown. A failure
+ * after the first answer throws it with the answers written in `innerObject.answers`: what is still open can be answered again.
  */
 async function answerProposedValues(connection, rel, params) {
     const { streams, collectorStreamId } = await personSide(connection, rel, 'answerProposedValues');
-    const conv = conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
+    const read = async () => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
+    let conv = await read();
     const first = conv.proposedValues.find(p => p.candidateId === params.candidateIds?.[0]);
     if (first == null)
         throw new errors_ts_1.HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
     if (params.shownAt != null && conv.proposedValues.some(p => params.candidateIds.includes(p.candidateId) && p.item.modified > params.shownAt)) {
         throw new errors_ts_1.HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
     }
-    const content = { kind: 'answer', inReplyTo: first.item.id, about: params.about, action: params.action, candidateIds: [...params.candidateIds] };
-    if (params.basis != null)
-        content.basis = params.basis;
-    if (params.note != null)
-        content.note = params.note;
-    return { ...await writeAnswer(connection, streams.sent, collectorStreamId, content, first.item, conv), action: params.action, written: [] };
+    const answerOne = async (candidateIds, target, note) => {
+        const content = { kind: 'answer', inReplyTo: target.id, about: params.about, action: params.action, candidateIds };
+        if (params.basis != null)
+            content.basis = params.basis;
+        if (note != null)
+            content.note = note;
+        return { ...await writeAnswer(connection, streams.sent, collectorStreamId, content, target, conv), action: params.action, written: [] };
+    };
+    const one = await answerOne(params.candidateIds.slice(0, exports.ANSWER_MAX), first.item, params.note).catch((e) => {
+        // the first answer is written, its alert was not: the rest goes on, and it is told at the end
+        if (params.candidateIds.length > exports.ANSWER_MAX && e?.innerObject?.reason === 'alert-not-posted')
+            return { answerEventId: e.innerObject.answerEventId, alertEventId: '', action: params.action, written: [] };
+        throw e;
+    });
+    if (params.candidateIds.length <= exports.ANSWER_MAX)
+        return one;
+    const answers = [one];
+    for (let start = exports.ANSWER_MAX; start < params.candidateIds.length; start += exports.ANSWER_MAX) {
+        try {
+            // R3: what an answer covers is read again just before it is written
+            conv = await read();
+            const ids = params.candidateIds.slice(start, start + exports.ANSWER_MAX).filter(id => conv.proposedValues.some(p => p.candidateId === id));
+            if (ids.length === 0)
+                continue;
+            if (params.shownAt != null && conv.proposedValues.some(p => ids.includes(p.candidateId) && p.item.modified > params.shownAt)) {
+                throw new errors_ts_1.HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
+            }
+            answers.push(await answerOne(ids, conv.proposedValues.find(p => p.candidateId === ids[0]).item, undefined));
+        }
+        catch (e) {
+            const inner = e?.innerObject;
+            if (inner?.reason !== 'alert-not-posted')
+                throw new errors_ts_1.HDSLibError(e?.message ?? 'answerProposedValues: failed', { ...(inner != null && typeof inner === 'object' ? inner : {}), answers });
+            answers.push({ answerEventId: inner.answerEventId, alertEventId: '', action: params.action, written: [] });
+        }
+    }
+    const notPosted = answers.filter(a => a.alertEventId === '').map(a => a.answerEventId);
+    if (notPosted.length > 0)
+        throw new errors_ts_1.HDSLibError('an answer was written, its alert was not posted', { reason: 'alert-not-posted', answerEventId: notPosted[0], notPosted, answers });
+    return { ...one, more: answers.slice(1) };
 }
+/** The most candidates one answer covers (`message/hds-conversation-v1`, `answer.candidateIds`). */
+exports.ANSWER_MAX = 200;
 /**
  * R3, the answer her app gives without a tap: `confirm` with `basis: profile-match` on the document's open
  * `is-this-yours` question when `profileMatch` holds, at most one automatic answer per document. Returns null when
@@ -30618,8 +30658,8 @@ function holdsProposedValue(e, pv) {
  * she could confirm (`proposalRefusal` null for `engines`), and only while no `is-this-yours` is open or `not-mine`.
  * Her events: on the item's stream, of one of its types, not written from this document by any engine, on day D,
  * holding the value; one event per candidate over the document (candidates already answered keep theirs), an event
- * fitting several going to its own UTC day first, then the nearest, then the first candidate. One answer for the run,
- * `inReplyTo` the first matched. Null when nothing matched.
+ * fitting several going to its own UTC day first, then the nearest, then the first candidate. One answer for the run
+ * (one for each `ANSWER_MAX` values, 2.115.0), `inReplyTo` the first matched. Null when nothing matched.
  */
 async function autoMarkDuplicates(connection, rel, params) {
     const { streams } = await personSide(connection, rel, 'autoMarkDuplicates');
@@ -36327,6 +36367,7 @@ exports.fetchState = fetchState;
 exports.fetch = fetchState;
 exports.nextReset = nextReset;
 exports.fromManaged = fromManaged;
+exports.fromRelationship = fromRelationship;
 exports.fromConversation = fromConversation;
 exports.merge = merge;
 exports.allows = allows;
@@ -36338,7 +36379,7 @@ exports.allows = allows;
  * - `fromEnvelope`: the `quota` every session answer carries;
  * - `fromManaged`: her month and a pause, from her own managed store (`:_managed:ai-budget`, `:_managed:ai-usage`);
  * - `fromConversation`: what the Reader last said in its conversation (the alert `service-state`, data-model 4.75.0), and the holds
- *   said about her documents since;
+ *   said about her documents since; `fromRelationship` reads all it needs (what she took back, the documents gone);
  * - `merge`, `allows`: the worst of several, and whether an action is offered.
  *
  * Rules: nothing an app derives is ever `available`, only the engine says it, and it is trusted for `TRUST_S`; `unknown` (an old
@@ -36348,6 +36389,8 @@ exports.allows = allows;
  */
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const conversation_ts_1 = __webpack_require__(/*! ../cmc/conversation.js */ "./ts/cmc/conversation.ts");
+const conversation_ts_2 = __webpack_require__(/*! ../cmc/conversation.js */ "./ts/cmc/conversation.ts");
+const documents_ts_1 = __webpack_require__(/*! ../cmc/documents.js */ "./ts/cmc/documents.ts");
 /** The fewest calls a chart is read with (hds-reader-engine `src/quota.ts`): under it, no chart is read. */
 exports.CHART_CALLS_MIN = 20;
 /** How long a state of the sessions server is trusted without being confirmed (seconds). */
@@ -36519,6 +36562,30 @@ async function fromManaged(connection, opts = {}) {
         return unknown(nowS);
     }
 }
+/** Taken back at or after that time; shared again since or not, the hold before it is over. */
+const takenBackSince = (documents, about, time) => (documents ?? []).some(d => d.kind === documents_ts_1.DOCUMENT_ALERT_KINDS.UNSHARED && d.eventId === about && d.time >= time);
+/**
+ * What the Reader's relationship tells, read whole (2.115.0): its conversation alerts, what she took back, and whether the documents
+ * that hold it still exist. `connection`: her account (or her delegate's, or a professional's own), `collectorStreamId` the
+ * relationship's (`localCollectorStreamId`). Never throws: `unknown` when it cannot be read.
+ */
+async function fromRelationship(connection, collectorStreamId, opts = {}) {
+    try {
+        const [alerts, documentAlerts] = await Promise.all([(0, conversation_ts_2.listConversationAlerts)(connection, collectorStreamId), (0, documents_ts_1.listDocumentAlerts)(connection, collectorStreamId)]);
+        const said = fromConversation(alerts, { ...opts, documentAlerts });
+        if (said.derived !== true)
+            return said;
+        const held = [...new Set(alerts.filter(a => a.direction === 'received' && a.kind === 'task-status' && typeof a.hds?.about === 'string').map(a => a.hds.about))]
+            .filter(about => (0, conversation_ts_1.holdCodeOf)((0, conversation_ts_1.taskStatusOf)(alerts, about)) != null);
+        const results = await connection.api(held.map(id => ({ method: 'events.getOne', params: { id } })));
+        // an answer that is neither the document nor its absence proves nothing: its hold stands
+        const gone = new Set(held.filter((_, i) => results?.[i]?.error?.id === 'unknown-resource' || results?.[i]?.event?.trashed === true));
+        return fromConversation(alerts, { ...opts, documentAlerts, gone: about => gone.has(about) });
+    }
+    catch {
+        return unknown(opts.nowS);
+    }
+}
 /** A `service-state` as it stands now: past its trust, or a state this version does not know, `unknown`. */
 function fromServiceState(alert, nowS) {
     const h = alert.hds;
@@ -36549,6 +36616,9 @@ function fromServiceState(alert, nowS) {
  * is over. The worst of both; nothing: `unknown`. A hold not later than the state never counts again, also once the state is no
  * longer trusted. Its own trust is in it: `current` is not needed on what it returns, call it again as time passes.
  *
+ * A hold ends with its document (2.115.0): taken back since (`documentAlerts`, hds-lib `listDocumentAlerts` of the same stream) or gone
+ * (`gone`). Without them a hold of a document she took back counts until its time: pass them, or use `fromRelationship`.
+ *
  * Pass the alerts of the Reader's relationship only. `isChart`: the documents the app knows are charts (a professional's checks):
  * a chart held proves nothing of a single page.
  */
@@ -36565,6 +36635,8 @@ function fromConversation(alerts, opts = {}) {
         if (status == null || code == null || nowS - status.time >= exports.HOLD_TRUST_S)
             continue;
         if (service != null && status.time <= service.time)
+            continue;
+        if (opts.gone?.(about) === true || takenBackSince(opts.documentAlerts, about, status.time))
             continue;
         if (code !== conversation_ts_1.HOLD_CODES.DAILY_LIMIT && code !== conversation_ts_1.HOLD_CODES.MONTHLY_LIMIT && code !== conversation_ts_1.HOLD_CODES.PAUSED)
             continue;
@@ -56236,6 +56308,42 @@ describe('[CNV] cmcConversation', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(noted.map(e => e.content.note ?? null), ['mine']);
     });
 
+    it('[CNV41k] answerProposedValues over 200 candidates (2.115.0): one answer for each 200, her note on the first, each with its alert; every box set aside', async () => {
+      const { person, rel: r, streams } = await setup();
+      const ids = Array.from({ length: 237 }, (_, i) => 'b' + (i + 1));
+      for (let i = 0; i < ids.length; i += 50) await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, ids.slice(i, i + 50).map(id => pv(id)));
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt: person.clock, note: 'mine' });
+      const answers = [...person.events.values()].filter(e => e.content?.kind === 'answer');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(answers.map(e => [e.content.candidateIds.length, e.content.note ?? null]), [[200, 'mine'], [37, null]]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([res.answerEventId, res.more.map(a => a.answerEventId)], [answers[0].id, [answers[1].id]]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(alertsOf(person).map(e => e.content.hds.eventId), answers.map(e => e.id));
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: DOC }), DOC);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(conv.proposedValues.length === 237 && conv.proposedValues.every(p => p.state === 'skipped'));
+      const one = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids.slice(0, 200), action: 'skip' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(one.more, undefined, 'up to 200: one answer, as before');
+    });
+
+    it('[CNV41l] answerProposedValues over 200: a candidate gone meanwhile is left out; a changed one, or a failure, names the answers written', async () => {
+      const { person, rel: r, streams } = await setup();
+      const ids = Array.from({ length: 202 }, (_, i) => 'b' + (i + 1));
+      for (let i = 0; i < ids.length; i += 50) await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, ids.slice(i, i + 50).map(id => pv(id)));
+      const items = new Map([...person.events.values()].filter(e => e.content?.kind === 'proposed-value').map(e => [e.content.candidateId, e]));
+      const shownAt = person.clock;
+      const apiOne = person.apiOne;
+      let after = null;
+      person.apiOne = async function (method, params, key) {
+        const out = await apiOne.call(this, method, params, key);
+        if (method === 'events.create' && params.content?.kind === 'answer' && after != null) { const f = after; after = null; f(); }
+        return out;
+      };
+      after = () => person.events.delete(items.get('b201').id);
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(person.events.get(res.more[0].answerEventId).content.candidateIds, ['b202']);
+      after = () => { items.get('b202').modified = shownAt + 100; person.events.get(items.get('b202').id).modified = shownAt + 100; };
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt }),
+        (e) => e.innerObject?.reason === 'changed-since-shown' && e.innerObject.answers.length === 1);
+    });
+
     it('[CNV41j] a run over several batches confirms the skipped and duplicate candidates first', async () => {
       const { person, rel: r, streams } = await setup();
       const ids = Array.from({ length: 22 }, (_, i) => 'c' + (i + 1));
@@ -70251,6 +70359,42 @@ describe('[RQT] the Reader\'s quota state', function () {
     for (const a of [alert('d4', 'on-hold', T, 'busy'), alert('d4', 'on-hold', T), alert('d4', 'done', T), alert('d4', 'on-hold', T, 'daily-limit', 'sent')]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([a]).state, 'unknown');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([]).state, 'unknown');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(of([daily]), { nowS: T + 3600, trustS: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.HOLD_TRUST_S }).state, 'limited');
+  });
+
+  describe('[RQG] a hold ends with its document (2.115.0)', () => {
+    const MID = MIDNIGHT;
+    const hold = (about, time) => ({ alertEventId: 'h' + about + time, kind: 'task-status', hds: { kind: 'task-status', about, status: 'on-hold', attempt: 1, holdCode: 'daily-limit' }, time, direction: 'received', from: null });
+    const doc = (kind, eventId, time) => ({ alertEventId: kind + time, kind, eventId, time, direction: 'sent', from: null, current: true });
+
+    it('[RQG1] taken back since: unknown before the day ends; a hold after it was shared again counts; another document\'s holds still', () => {
+      const of = (alerts, documentAlerts, o) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromConversation(alerts, { nowS: T, documentAlerts, ...o });
+      const shared = doc('document-shared', 'd1', T - 200);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([of([hold('d1', T - 100)], [shared]).state, of([hold('d1', T - 100)], [shared]).until], ['limited', MID]);
+      const back = doc('document-unshared', 'd1', T - 50);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 100)], [shared, back]).state, 'unknown');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 100)], [shared, doc('document-unshared', 'd1', T - 100)]).state, 'unknown', 'the same second');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 100)], [shared, back, doc('document-shared', 'd1', T - 20)]).state, 'unknown', 'shared again: that hold is over');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 10)], [shared, back, doc('document-shared', 'd1', T - 20)]).state, 'limited');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 100), hold('d2', T - 90)], [shared, back]).state, 'limited');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 100)], [shared], { gone: (a) => a === 'd1' }).state, 'unknown');
+      const svc = { alertEventId: 's', kind: 'service-state', hds: { kind: 'service-state', state: 'limited', until: MID, version: 5 }, time: T - 150, direction: 'received', from: null };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([svc, hold('d1', T - 100)], [shared, back]).state, 'limited', 'what the engine says stays the authority');
+    });
+
+    it('[RQG2] fromRelationship: the alerts, what she took back, the documents gone; a document not read proves nothing; never throws', async () => {
+      const ev = (id, time, hds, from = true) => ({ id, time, type: 'notification/alert-cmc', content: { hds, ...(from ? { from: { username: 'reader', host: 'x' } } : {}) } });
+      const account = (events, docs = {}) => ({ apiOne: async (m, p) => { _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(p.streams[0], 'coll'); return events; }, api: async (calls) => calls.map(c => docs[c.params.id] ?? { error: { id: 'unexpected' } }) });
+      const read = (conn) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromRelationship(conn, 'coll', { nowS: T });
+      const onHold = ev('a', T - 100, hold('d1').hds);
+      const there = { d1: { event: { id: 'd1' } } };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await read(account([onHold], there))).state, 'limited');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await read(account([onHold, ev('b', T - 50, { kind: 'document-unshared', eventId: 'd1' }, false)], there))).state, 'unknown');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await read(account([onHold], { d1: { error: { id: 'unknown-resource' } } }))).state, 'unknown');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await read(account([onHold], { d1: { event: { id: 'd1', trashed: true } } }))).state, 'unknown');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await read(account([onHold], {}))).state, 'limited', 'another refusal proves nothing');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await read(account([onHold, ev('c', T - 40, { kind: 'service-state', state: 'available', version: 3 })], there))).state, 'available');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await read({ apiOne: async () => { throw new Error('offline'); }, api: async () => [] })).state, 'unknown');
+    });
   });
 
   describe('[RQS] the alert service-state (data-model 4.75.0)', () => {
