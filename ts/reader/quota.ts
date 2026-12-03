@@ -6,7 +6,7 @@
  * - `fromEnvelope`: the `quota` every session answer carries;
  * - `fromManaged`: her month and a pause, from her own managed store (`:_managed:ai-budget`, `:_managed:ai-usage`);
  * - `fromConversation`: what the Reader last said in its conversation (the alert `service-state`, data-model 4.75.0), and the holds
- *   said about her documents since;
+ *   said about her documents since; `fromRelationship` reads all it needs (what she took back, the documents gone);
  * - `merge`, `allows`: the worst of several, and whether an action is offered.
  *
  * Rules: nothing an app derives is ever `available`, only the engine says it, and it is trusted for `TRUST_S`; `unknown` (an old
@@ -16,7 +16,11 @@
  */
 import { HDSLibError } from '../errors.ts';
 import { HOLD_CODE_ORDER, HOLD_CODES, SERVICE_SCOPES, SERVICE_STATES, SERVICE_WHATS, holdCodeOf, serviceStateOf, taskStatusOf } from '../cmc/conversation.ts';
+import { listConversationAlerts } from '../cmc/conversation.ts';
+import { DOCUMENT_ALERT_KINDS, listDocumentAlerts } from '../cmc/documents.ts';
 import type { ConversationAlert } from '../cmc/conversation.ts';
+import type { DocumentAlert } from '../cmc/documents.ts';
+import type { pryv } from '../patchedPryv.ts';
 
 export type QuotaStateName = 'available' | 'limited-soon' | 'limited' | 'paused' | 'unknown';
 /** `picture` includes charts. */
@@ -239,6 +243,42 @@ export async function fromManaged (connection: ManagedConnection, opts: { nowS?:
   }
 }
 
+/** What `fromConversation` takes beside the alerts. */
+export interface ConversationOptions {
+  nowS?: number;
+  isChart?: (about: string) => boolean;
+  direction?: 'sent' | 'received';
+  /** The document alerts of the same stream (`cmcDocuments.listDocumentAlerts`): a document taken back since its hold holds nothing. */
+  documentAlerts?: readonly DocumentAlert[];
+  /** Whether a document is gone (deleted, trashed): its hold holds nothing. */
+  gone?: (about: string) => boolean;
+}
+
+/** Taken back at or after that time; shared again since or not, the hold before it is over. */
+const takenBackSince = (documents: readonly DocumentAlert[] | undefined, about: string, time: number): boolean =>
+  (documents ?? []).some(d => d.kind === DOCUMENT_ALERT_KINDS.UNSHARED && d.eventId === about && d.time >= time);
+
+/**
+ * What the Reader's relationship tells, read whole (2.115.0): its conversation alerts, what she took back, and whether the documents
+ * that hold it still exist. `connection`: her account (or her delegate's, or a professional's own), `collectorStreamId` the
+ * relationship's (`localCollectorStreamId`). Never throws: `unknown` when it cannot be read.
+ */
+export async function fromRelationship (connection: pryv.Connection, collectorStreamId: string, opts: { nowS?: number; isChart?: (about: string) => boolean } = {}): Promise<QuotaState> {
+  try {
+    const [alerts, documentAlerts] = await Promise.all([listConversationAlerts(connection, collectorStreamId), listDocumentAlerts(connection, collectorStreamId)]);
+    const said = fromConversation(alerts, { ...opts, documentAlerts });
+    if (said.derived !== true) return said;
+    const held = [...new Set(alerts.filter(a => a.direction === 'received' && a.kind === 'task-status' && typeof a.hds?.about === 'string').map(a => a.hds.about as string))]
+      .filter(about => holdCodeOf(taskStatusOf(alerts, about)) != null);
+    const results = await connection.api(held.map(id => ({ method: 'events.getOne', params: { id } })) as any) as any[];
+    // an answer that is neither the document nor its absence proves nothing: its hold stands
+    const gone = new Set(held.filter((_, i) => results?.[i]?.error?.id === 'unknown-resource' || results?.[i]?.event?.trashed === true));
+    return fromConversation(alerts, { ...opts, documentAlerts, gone: about => gone.has(about) });
+  } catch {
+    return unknown(opts.nowS);
+  }
+}
+
 /** A `service-state` as it stands now: past its trust, or a state this version does not know, `unknown`. */
 function fromServiceState (alert: ConversationAlert, nowS: number): QuotaState {
   const h = alert.hds;
@@ -269,10 +309,13 @@ function fromServiceState (alert: ConversationAlert, nowS: number): QuotaState {
  * is over. The worst of both; nothing: `unknown`. A hold not later than the state never counts again, also once the state is no
  * longer trusted. Its own trust is in it: `current` is not needed on what it returns, call it again as time passes.
  *
+ * A hold ends with its document (2.115.0): taken back since (`documentAlerts`, hds-lib `listDocumentAlerts` of the same stream) or gone
+ * (`gone`). Without them a hold of a document she took back counts until its time: pass them, or use `fromRelationship`.
+ *
  * Pass the alerts of the Reader's relationship only. `isChart`: the documents the app knows are charts (a professional's checks):
  * a chart held proves nothing of a single page.
  */
-export function fromConversation (alerts: ConversationAlert[], opts: { nowS?: number; isChart?: (about: string) => boolean; direction?: 'sent' | 'received' } = {}): QuotaState {
+export function fromConversation (alerts: ConversationAlert[], opts: ConversationOptions = {}): QuotaState {
   const nowS = opts.nowS ?? nowSeconds();
   const direction = opts.direction ?? 'received';
   const service = serviceStateOf(alerts, direction);
@@ -284,6 +327,7 @@ export function fromConversation (alerts: ConversationAlert[], opts: { nowS?: nu
     const code = holdCodeOf(status);
     if (status == null || code == null || nowS - status.time >= HOLD_TRUST_S) continue;
     if (service != null && status.time <= service.time) continue;
+    if (opts.gone?.(about) === true || takenBackSince(opts.documentAlerts, about, status.time)) continue;
     if (code !== HOLD_CODES.DAILY_LIMIT && code !== HOLD_CODES.MONTHLY_LIMIT && code !== HOLD_CODES.PAUSED) continue;
     const until = code === HOLD_CODES.PAUSED ? null : nextReset(code === HOLD_CODES.MONTHLY_LIMIT ? 'month' : 'day', status.time);
     if (until != null && nowS >= until) continue;
