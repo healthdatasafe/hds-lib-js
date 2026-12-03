@@ -424,24 +424,24 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     await assert.rejects(cv.writeProposedValues(person, streams, DOC, [{ ...value(5), proposal: { ...proposal(null), clientData: { hdsTimePrecision: 'day' } } }]), /no hdsTimePrecision/);
     // dated before her confirm: refused
     await assert.rejects(cv.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02'))]), /not confirmed/);
-    await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-02'), timePrecision: 'day', shownAt: person.clock });
+    const a1 = (await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-02'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
     // her day is box 2's: box 3 is 2026-09-03
     await assert.rejects(cv.writeProposedValues(person, streams, DOC, [value(3, 1, noon('2026-09-02'))]), /by its column/);
     assert.strictEqual((await cv.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02')), value(3, 1, noon('2026-09-03'))])).created.length, 2);
     let rows = cv.gridRows(await conv());
     assert.deepStrictEqual([rows[0].state, rows[0].day], ['dated', '2026-09-02']);
     // handed back: her answer void, the question open again, state day-not-kept
-    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1), true);
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }), true);
     const c = await conv();
     assert.strictEqual(c.questions[0].state, 'open');
     assert.deepStrictEqual(c.questions[0].item.content, { ...rowDate(1, 2) });
     // nothing to hand back any more
-    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1), false);
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }), false);
     rows = cv.gridRows(c);
     assert.deepStrictEqual([rows[0].state, rows[0].notKeptDay], ['day-not-kept', '2026-09-02'], 'handed back, whatever values are still there');
     // only a which-row-date
     const q0 = await cv.writeQuestion(person, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
-    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q0), /only a which-row-date/);
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q0, { answerId: a1 }), /only a which-row-date/);
   });
 
   it('[CNVW9] 4.69.0: a row\'s printedDate; a handed-back day with its mismatches, shown while her voided confirm is the latest; mismatch on a not-read box only', async () => {
@@ -449,9 +449,9 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     const printedDate = { dayOfMonth: 27, month: 10 };
     const q1 = await cv.writeQuestion(person, streams, { ...rowDate(1, 2), context: { ...box(2), printedDate } });
     await assert.rejects(cv.writeQuestion(person, streams, { ...rowDate(2, 1), context: { ...box(1, 2), printedDate: { ...printedDate, year: 2026 } } }), 'never a year');
-    await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-29'), timePrecision: 'day', shownAt: person.clock });
+    const a1 = (await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-29'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
     const mismatches = [{ column: 2, printedDate, day: '2026-09-29' }];
-    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1, mismatches), true);
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }, mismatches), true);
     let c = await conv();
     assert.deepStrictEqual(c.questions[0].item.content.context, { ...box(2), printedDate, mismatches }, 'the content unchanged but for mismatches');
     assert.strictEqual(c.questions[0].state, 'open');
@@ -482,6 +482,38 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     assert.ok(await cv.writeQuestion(person, streams, ask));
     // a which-row-date is not concerned
     assert.ok(await cv.writeQuestion(person, streams, rowDate(1)));
+  });
+
+  it('[CNVW16] 2.109.0 (4.73.2): rewriteQuestion hands back only her latest answer, the one the contact read', async () => {
+    const { person, rel, streams, conv } = await setup();
+    const refused = (re) => (e) => e.innerObject?.reason === 'invalid-item' && re.test(e.message);
+    const q1 = await cv.writeQuestion(person, streams, { ...rowDate(1, 2) });
+    const confirm = async (day) => (await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon(day), timePrecision: 'day', shownAt: person.clock })).answerEventId;
+    // no answer on the question: nothing the contact could have judged
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q1, { answerId: 'ev-none' }), refused(/not an answer on the question/));
+    // the judged answer is required
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q1), refused(/judged.answerId is required/));
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q1, [{ column: 2, printedDate: { dayOfMonth: 1, month: 9 }, day: '2026-09-02' }]), refused(/judged.answerId is required/), 'mismatches in the place of judged');
+    // her only answer, judged: written
+    const a1 = await confirm('2026-09-02');
+    const q2 = await cv.writeQuestion(person, streams, { ...rowDate(2, 2) });
+    const b1 = (await cv.answerQuestion(person, rel, { questionId: q2, action: 'confirm', time: noon('2026-09-03'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q2, { answerId: b1 }), true);
+    // an answer on another question is not one on this one
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q1, { answerId: b1 }), refused(/not an answer on the question/));
+    // she changes the day: the older answer judged while a newer exists, refused, the question untouched
+    const a2 = await confirm('2026-09-05');
+    const before = (await conv()).questions.find((q) => q.item.id === q1).item;
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }), refused(/answered again since the judged answer/));
+    const after = (await conv()).questions.find((q) => q.item.id === q1);
+    assert.strictEqual(after.item.modified, before.modified, 'nothing written');
+    assert.notStrictEqual(after.state, 'open', 'her newer answer still counts');
+    // her latest answer, judged: written, the question waits again
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q1, { answerId: a2 }), true);
+    assert.strictEqual((await conv()).questions.find((q) => q.item.id === q1).state, 'open');
+    // a skip after it: the voided confirm is no longer her latest answer
+    await cv.answerQuestion(person, rel, { questionId: q1, action: 'skip', shownAt: person.clock });
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q1, { answerId: a2 }), refused(/answered again/));
   });
 });
 

@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.109.0] - 2026-12-03
+
+### Changed (data-model 4.73.2, CONVERSATION.md § A dated grid, "A day handed back"; plan 128) — signature change
+
+- `cmcConversation.rewriteQuestion(connection, streams, about, questionId, judged, mismatches?)`: a new required
+  `judged: { answerId }`, her answer on the question the contact read and could not keep (exported type
+  `RewriteJudged`), before `mismatches`. The conversation is read again before writing, and the rewrite is refused
+  (`invalid-item`) when `judged` is missing, when the answer is not hers on this question, or when a later answer of
+  hers on it exists (`newer`: their ids): the contact rewrites only after reading her latest answer on the question.
+  Before, it voided whichever `confirm` counted, so a contact that judged an older answer could void her newer one.
+  Returns false (nothing written) when the judged answer is not a `confirm` that counts. The only caller,
+  hds-reader-engine (`DraftConv.rewriteQuestion`, `withRewrite`, `session/draft.ts`), passes the answer its row state
+  was built from when it moves to this version. Test `[CNVW16]`; `[CNVW6]` and `[CNVW9]` pass the judged answer.
+
 ## [2.108.1] - 2026-12-02
 
 ### Fixed (data-model 4.73.0, CONVERSATION.md § A dated grid, "A row's pre-filled day", "The printed day and month"; plan 128 C-8)

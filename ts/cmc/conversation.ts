@@ -1606,8 +1606,13 @@ export function isUndatedGridValue (content: Record<string, any> | null | undefi
 
 /** Her `confirm` answers to a `which-row-date` that count (not void, R3: given after the question's last change), their `time`s. */
 function confirmedRowDays (conv: DocumentConversation, q: QuestionView): number[] {
-  return conv.answers.filter(a => a.content.inReplyTo === q.item.id && a.content.action === 'confirm' && !(q.item.modified > a.created) &&
-    typeof a.content.time === 'number' && a.content.timePrecision === 'day').map(a => a.content.time as number);
+  return conv.answers.filter(a => isCountingRowConfirm(q, a)).map(a => a.content.time as number);
+}
+
+/** Whether an answer is her `confirm` on a `which-row-date` that counts (not void, R3), with its day. */
+function isCountingRowConfirm (q: QuestionView, a: ConversationItem): boolean {
+  return a.content.inReplyTo === q.item.id && a.content.action === 'confirm' && !(q.item.modified > a.created) &&
+    typeof a.content.time === 'number' && a.content.timePrecision === 'day';
 }
 
 const isoDay = (t: number): string => new Date(t * 1000).toISOString().slice(0, 10);
@@ -2752,17 +2757,28 @@ export async function writeQuestion (personConnection: pryv.Connection, streams:
 /**
  * 4.66.0, § A dated grid, a day handed back: the contact rewrites a `which-row-date` in place, its content unchanged, so
  * her `confirm` on it is void (R3: the question was modified after the answer) and the question waits again. Only a
- * `which-row-date` of the document on the `received` child, and only while a `confirm` of hers on it counts. Returns
- * false (nothing written) when there is no such answer to hand back.
+ * `which-row-date` of the document on the `received` child. `judged.answerId` is her answer on it the contact read and
+ * could not keep (2.109.0, required): the contact rewrites only after reading her latest answer on the question
+ * (data-model 4.73.2), so the conversation is read again here and the rewrite is refused (`invalid-item`) when that
+ * answer is not hers on this question or a later answer of hers on it exists (she answered again since the contact
+ * read: the contact reads the row again instead of voiding an answer it never judged). Returns false (nothing written)
+ * when the judged answer is not a `confirm` that counts (void already, or another action): nothing to hand back.
  */
-export async function rewriteQuestion (personConnection: pryv.Connection, streams: ConversationStreams, about: string, questionId: string, mismatches?: RowMismatch[] | null): Promise<boolean> {
+export async function rewriteQuestion (personConnection: pryv.Connection, streams: ConversationStreams, about: string, questionId: string, judged: RewriteJudged, mismatches?: RowMismatch[] | null): Promise<boolean> {
+  const answerId = judged?.answerId;
+  if (typeof answerId !== 'string' || answerId === '') throw new HDSLibError('rewriteQuestion: judged.answerId is required (her answer the contact read)', { reason: 'invalid-item', questionId });
   const items = await listConversationItems(personConnection, streams, { about });
   const conv = conversationOf(items, about);
   if (conv.identity === 'not-mine') notMine('rewriteQuestion');
   const q = conv.questions.find(x => x.item.id === questionId);
   if (q == null || q.item.direction !== 'received') throw new HDSLibError('rewriteQuestion: not a question of the document on the received child', { reason: 'invalid-item', questionId });
   if (q.code !== QUESTION_CODES.WHICH_ROW_DATE) throw new HDSLibError('rewriteQuestion: only a which-row-date is handed back', { reason: 'invalid-item', questionId });
-  if (confirmedRowDays(conv, q).length === 0) return false;
+  const onIt = conv.answers.filter(a => a.content.inReplyTo === q.item.id);
+  const answer = onIt.find(a => a.id === answerId);
+  if (answer == null) throw new HDSLibError('rewriteQuestion: the judged answer is not an answer on the question', { reason: 'invalid-item', questionId, answerId });
+  const newer = onIt.filter(a => a.id !== answerId && a.created >= answer.created).map(a => a.id);
+  if (newer.length > 0) throw new HDSLibError('rewriteQuestion: she answered again since the judged answer; read her latest answer first', { reason: 'invalid-item', questionId, answerId, newer });
+  if (!isCountingRowConfirm(q, answer)) return false;
   // 4.69.0: the content unchanged but for `context.mismatches`, set to the boxes whose written date disagrees, or left out
   const { mismatches: _old, ...context } = (q.item.content.context ?? {}) as Record<string, any>;
   const content = { ...q.item.content, context: { ...context, ...(mismatches != null && mismatches.length > 0 ? { mismatches } : {}) } };
@@ -2771,6 +2787,9 @@ export async function rewriteQuestion (personConnection: pryv.Connection, stream
   await personConnection.apiOne('events.update', { id: q.item.id, update: { content } } as any, 'event');
   return true;
 }
+
+/** The answer the contact read before handing a row's day back (`rewriteQuestion`, 2.109.0): her answer's event id. */
+export interface RewriteJudged { answerId: string }
 
 /** A box of a dated row whose written date is not the day an answer gives it (data-model 4.69.0, `context.mismatches`, `mismatch`). */
 export interface RowMismatch { column: number; printedDate: { dayOfMonth: number; month: number }; day: string }
