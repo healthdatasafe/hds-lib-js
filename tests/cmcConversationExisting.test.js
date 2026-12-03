@@ -220,6 +220,23 @@ describe('[CNVX] a value she already has (basis existing-value), the self-contai
     await assert.rejects(cv.autoMarkDuplicates(other.person, other.rel, { about: DOC, engines: ENGINES }), (e) => e.message === 'forbidden', 'any other error is told');
   });
 
+  it('[CNVX5d] 2.110.0: her days of one stream a week apart at most are read in one range, each day still compared alone', async () => {
+    const day = (n) => D + n * 24 * H;
+    const at = (n) => ferritin('c' + n, 48, { proposal: { ...ferritin('x').proposal, time: day(n) } });
+    const { person, rel, her } = await setup([at(0), at(1), at(8), at(20)]);
+    await her('body-blood-serum-ferritin', 'concentration/ug-l', 48, day(1));
+    await her('body-blood-serum-ferritin', 'concentration/ug-l', 48, day(20));
+    await her('body-blood-serum-ferritin', 'concentration/ug-l', 48, day(4), {}); // in the range read, on no day compared
+    const reads = [];
+    const apiOne = person.apiOne;
+    person.apiOne = async (method, params, key) => {
+      if (method === 'events.get' && params.streams?.[0] === streamOf('body-blood-serum-ferritin')) reads.push([params.fromTime, params.toTime]);
+      return apiOne(method, params, key);
+    };
+    assert.deepStrictEqual((await cv.autoMarkDuplicates(person, rel, { about: DOC, engines: ENGINES }))?.candidateIds, ['c1', 'c20']);
+    assert.deepStrictEqual(reads, [[DAY0 - 14 * H, DAY0 + 8 * 24 * H + 36 * H], [DAY0 + 20 * 24 * H - 14 * H, DAY0 + 20 * 24 * H + 36 * H]]);
+  });
+
   it('[CNVX6] basis rules: existing-value only on a duplicate of proposed values, profile-match only on a confirm of is-this-yours', () => {
     const answer = { kind: 'answer', inReplyTo: 'ev-1', about: DOC, candidateIds: ['c1'] };
     assert.deepStrictEqual(cv.checkConversationItem({ ...answer, action: 'duplicate', basis: 'existing-value' }), []);

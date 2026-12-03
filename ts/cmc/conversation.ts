@@ -581,30 +581,70 @@ export function parseConversationItems (events: any[], streams: ConversationStre
 
 /**
  * The items of one relationship's children (either side, through a grant or her token), of one document when
- * `about`. Every page is read: her answers stay on `sent` for the life of the relationship, and an answer left out
- * would let a written candidate be proposed again (R5).
+ * `about`, of those documents when `abouts` (both: the union). Every page is read: her answers stay on `sent` for the
+ * life of the relationship, and an answer left out would let a written candidate be proposed again (R5).
+ *
+ * 2.110.0: a document's items are asked of the platform by their `clientData.related.<about>` (R1, an `events.get`
+ * content query), one query per document, the documents together; a platform that refuses content queries is read
+ * whole, as before, and filtered here. Pages are read 1000 at a time, the pages after the first together.
  */
 export async function listConversationItems (
   connection: pryv.Connection,
   streams: ConversationStreams,
-  opts: { about?: string } = {}
+  opts: { about?: string; abouts?: readonly string[] } = {}
 ): Promise<ConversationItem[]> {
-  const events: any[] = [];
-  for (let skip = 0; ; skip += ITEMS_PAGE) {
-    const page = await connection.apiOne('events.get', {
-      streams: [streams.received, streams.sent],
-      types: [ET_CONVERSATION],
-      limit: ITEMS_PAGE,
-      skip
-    } as any, 'events') as any[];
-    events.push(...page);
-    if (page.length < ITEMS_PAGE) break;
+  const base = { streams: [streams.received, streams.sent], types: [ET_CONVERSATION] };
+  const wanted = opts.about == null && opts.abouts == null ? null : [...new Set([...(opts.about != null ? [opts.about] : []), ...(opts.abouts ?? [])])];
+  if (wanted == null) return parseConversationItems(await readAllPages(connection, base), streams);
+  if (wanted.length === 0) return [];
+  let events: any[] | null = null;
+  if (!noContentQueries.has(connection) && wanted.every(id => RELATED_PATH_ID.test(id))) {
+    try {
+      events = (await inBatches(wanted, PARALLEL_READS, about => readAllPages(connection, { ...base, clientData: [{ path: `related.${about}`, exists: true }] }))).flat();
+    } catch (e) {
+      if (!CONTENT_QUERY_REFUSED.has(pryvErrorCode(e) as string)) throw e;
+      noContentQueries.add(connection);
+    }
   }
-  const items = parseConversationItems(events, streams);
-  return opts.about == null ? items : items.filter(i => i.about === opts.about);
+  events ??= await readAllPages(connection, base);
+  const keep = new Set(wanted);
+  return parseConversationItems(uniqueById(events), streams).filter(i => keep.has(i.about));
 }
 
-const ITEMS_PAGE = 500;
+const ITEMS_PAGE = 1000;
+/** Requests sent together (pages after the first, documents, days). */
+const PARALLEL_READS = 4;
+/** A `clientData` path segment the platform accepts (open-pryv content queries). */
+const RELATED_PATH_ID = /^[a-zA-Z0-9_:-]+$/;
+/** An older platform (unknown parameter) or a store without content queries. */
+const CONTENT_QUERY_REFUSED = new Set(['invalid-parameters-format', 'invalid-operation']);
+/** Connections whose platform refused a content query: read whole from then on. */
+const noContentQueries = new WeakSet<object>();
+
+/** Each event once (a page boundary moved by a write during the read repeats one). */
+function uniqueById (events: any[]): any[] {
+  const seen = new Set<string>();
+  return events.filter(e => e?.id == null || (seen.has(e.id) ? false : (seen.add(e.id), true)));
+}
+
+/** `fn` over `list`, at most `size` at a time, results in the order of `list`. */
+async function inBatches<T, R> (list: readonly T[], size: number, fn: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < list.length; i += size) out.push(...await Promise.all(list.slice(i, i + size).map(fn)));
+  return out;
+}
+
+/** Every page of an `events.get`: the first alone, then `PARALLEL_READS` pages at a time until one is not full. */
+async function readAllPages (connection: pryv.Connection, params: Record<string, unknown>): Promise<any[]> {
+  const page = (skip: number): Promise<any[]> => connection.apiOne('events.get', { ...params, limit: ITEMS_PAGE, skip } as any, 'events') as Promise<any[]>;
+  const events = await page(0);
+  if (events.length < ITEMS_PAGE) return events;
+  for (let skip = ITEMS_PAGE; ; skip += ITEMS_PAGE * PARALLEL_READS) {
+    const pages = await Promise.all(Array.from({ length: PARALLEL_READS }, (_, i) => page(skip + i * ITEMS_PAGE)));
+    for (const p of pages) events.push(...p);
+    if (pages.some(p => p.length < ITEMS_PAGE)) return uniqueById(events);
+  }
+}
 
 export type ProposedValueState = 'open' | 'confirmed' | 'corrected' | 'skipped' | 'requested' | 'duplicate' | 'replaced';
 
@@ -2245,17 +2285,15 @@ export async function autoMarkDuplicates (
     .filter((c): c is { pv: ProposedValueView; prior: boolean; day: string } => c.day != null);
   if (!all.some(c => !c.prior)) return null;
   const marker = `:document:${params.about}:`;
-  const cache = new Map<string, any[]>();
+  const cache = await herEventsByDay(connection, all.flatMap(c => {
+    const streamId = getModel().itemsDefs.forKey(c.pv.item.content.proposal.itemKey, false)?.data.streamId;
+    return streamId != null ? [{ streamId, day: c.day }] : [];
+  }));
   const pairs: Array<{ c: number; event: string; own: number; distance: number }> = [];
   for (const [i, c] of all.entries()) {
     const itemDef = getModel().itemsDefs.forKey(c.pv.item.content.proposal.itemKey, false);
     if (itemDef == null) continue;
-    const streamId = itemDef.data.streamId;
-    const key = streamId + '|' + c.day;
-    if (!cache.has(key)) {
-      const start = dayStart(c.day);
-      cache.set(key, await eventsOnStream(connection, { streams: [streamId], fromTime: start - 14 * HOUR, toTime: start + DAY + 12 * HOUR, limit: 500 }));
-    }
+    const key = itemDef.data.streamId + '|' + c.day;
     for (const e of cache.get(key)!) {
       if (e.trashed === true || !itemDef.eventTypes.includes(e.type)) continue;
       if (typeof e.clientData?.sourceKey === 'string' && e.clientData.sourceKey.includes(marker)) continue;
@@ -2317,14 +2355,46 @@ async function deleteWrittenValues (connection: pryv.Connection, conv: DocumentC
   return ids;
 }
 
-/** Her events on a stream; none when she has no such stream yet (an item never used has none: nothing is there). */
+/** Her events on a stream, every page; none when she has no such stream yet (an item never used has none: nothing is there). */
 async function eventsOnStream (connection: pryv.Connection, params: Record<string, unknown>): Promise<any[]> {
   try {
-    return await connection.apiOne('events.get', params as any, 'events') as any[];
+    return await readAllPages(connection, params);
   } catch (e) {
     if (pryvErrorCode(e) === 'unknown-referenced-resource') return [];
     throw e;
   }
+}
+
+/** Days of one stream at most this far apart are read in one range (2.110.0). */
+const DAYS_IN_ONE_READ = 7;
+
+/**
+ * Her events around each (stream, day) as `autoMarkDuplicates` compares them: by `streamId|day`, those of the stream
+ * whose time lies in [day − 14 h, day + 36 h] (the day in any zone). 2.110.0: the days of a stream at most a week apart
+ * are read in one range, every page, the ranges together; before, one read per day, the newest 500 of it.
+ */
+async function herEventsByDay (connection: pryv.Connection, lookups: Array<{ streamId: string; day: string }>): Promise<Map<string, any[]>> {
+  const daysOf = new Map<string, Set<string>>();
+  for (const { streamId, day } of lookups) {
+    if (!daysOf.has(streamId)) daysOf.set(streamId, new Set());
+    daysOf.get(streamId)!.add(day);
+  }
+  const ranges: Array<{ streamId: string; days: string[] }> = [];
+  for (const [streamId, days] of daysOf) {
+    for (const day of [...days].sort()) {
+      const last = ranges.at(-1);
+      if (last?.streamId === streamId && dayStart(day) - dayStart(last.days.at(-1)!) <= DAYS_IN_ONE_READ * DAY) last.days.push(day);
+      else ranges.push({ streamId, days: [day] });
+    }
+  }
+  const from = (day: string): number => dayStart(day) - 14 * HOUR;
+  const to = (day: string): number => dayStart(day) + DAY + 12 * HOUR;
+  const out = new Map<string, any[]>();
+  await inBatches(ranges, PARALLEL_READS, async ({ streamId, days }) => {
+    const events = await eventsOnStream(connection, { streams: [streamId], fromTime: from(days[0]), toTime: to(days.at(-1)!) });
+    for (const day of days) out.set(streamId + '|' + day, events.filter(e => typeof e?.time === 'number' && e.time >= from(day) && e.time <= to(day)));
+  });
+  return out;
 }
 
 /** A document with this many index entries at most has them all checked at a write; a longer one, a few each time. */
