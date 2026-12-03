@@ -801,9 +801,52 @@ describe('[CNV] cmcConversation', function () {
       after = () => person.events.delete(items.get('b201').id);
       const res = await cv.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt });
       assert.deepStrictEqual(person.events.get(res.more[0].answerEventId).content.candidateIds, ['b202']);
-      after = () => { items.get('b202').modified = shownAt + 100; person.events.get(items.get('b202').id).modified = shownAt + 100; };
-      await assert.rejects(cv.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt }),
-        (e) => e.innerObject?.reason === 'changed-since-shown' && e.innerObject.answers.length === 1);
+      const D7 = 'ckdoc0000007';
+      for (let i = 0; i < 202; i += 50) await cv.writeProposedValues(person, streams, D7, ids.slice(i, Math.min(i + 50, 202)).map(id => pv(id, { about: D7 })));
+      after = () => { for (const e of person.events.values()) if (e.content?.about === D7 && e.content.candidateId === 'b202') e.modified = person.clock + 100; };
+      const shown7 = person.clock;
+      await assert.rejects(cv.answerProposedValues(person, r, { about: D7, candidateIds: ids, action: 'skip', shownAt: shown7 }),
+        (e) => e.innerObject?.reason === 'partly-answered' && e.innerObject.cause === 'changed-since-shown' && e.innerObject.answered[0].candidateIds.length === 200 && e.innerObject.left.length === 2);
+    });
+
+    it('[CNV41m] 200 is one answer, 201 two; a failure at batch 2 says what is written and what is left, and calling again answers the rest only', async () => {
+      const { person, rel: r, streams } = await setup();
+      const ids = Array.from({ length: 237 }, (_, i) => 'b' + (i + 1));
+      for (let i = 0; i < ids.length; i += 50) await cv.writeProposedValues(person, streams, DOC, ids.slice(i, i + 50).map(id => pv(id)));
+      const shownAt = person.clock;
+      const answersNow = () => [...person.events.values()].filter(e => e.content?.kind === 'answer').map(e => e.content.candidateIds.length);
+      const apiOne = person.apiOne;
+      let n = 0; let failAt = 2;
+      person.apiOne = async function (method, params, key) {
+        if (method === 'events.create' && params.content?.kind === 'answer' && ++n === failAt) throw Object.assign(new Error('core down'), { innerObject: { id: 'unexpected-error' } });
+        return apiOne.call(this, method, params, key);
+      };
+      let error = null;
+      await assert.rejects(cv.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt, note: 'mine' }), (e) => { error = e.innerObject; return true; });
+      assert.deepStrictEqual([error.reason, error.answered.map(a => a.candidateIds.length), error.left], ['partly-answered', [200], ids.slice(200)]);
+      assert.strictEqual(error.answered[0].answerEventId, [...person.events.values()].find(e => e.content?.kind === 'answer').id);
+      assert.deepStrictEqual(answersNow(), [200]);
+      failAt = -1;
+      const again = await cv.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt, note: 'mine' });
+      assert.deepStrictEqual(answersNow(), [200, 37], 'the first 200 are not answered again');
+      assert.strictEqual(again.more, undefined);
+      assert.deepStrictEqual([...person.events.values()].filter(e => e.content?.note != null).length, 1, 'her note once');
+      const third = await cv.answerProposedValues(person, r, { about: DOC, candidateIds: ids, action: 'skip', shownAt });
+      assert.deepStrictEqual([answersNow(), third.alertEventId], [[200, 37], ''], 'nothing left: nothing written');
+      const conv = cv.conversationOf(await cv.listConversationItems(person, streams, { about: DOC }), DOC);
+      assert.ok(conv.proposedValues.every(p => p.state === 'skipped'));
+      // the first batch's own failure: nothing written, thrown as it is
+      n = 0; failAt = 1;
+      const D5 = 'ckdoc0000005';
+      for (let i = 0; i < 201; i += 50) await cv.writeProposedValues(person, streams, D5, ids.slice(i, Math.min(i + 50, 201)).map(id => pv(id, { about: D5 })));
+      await assert.rejects(cv.answerProposedValues(person, r, { about: D5, candidateIds: ids.slice(0, 201), action: 'skip' }), /core down/);
+      failAt = -1;
+      await cv.answerProposedValues(person, r, { about: D5, candidateIds: ids.slice(0, 201), action: 'skip' });
+      assert.deepStrictEqual(answersNow().slice(2), [200, 1]);
+      const D6 = 'ckdoc0000006';
+      for (let i = 0; i < 200; i += 50) await cv.writeProposedValues(person, streams, D6, ids.slice(i, i + 50).map(id => pv(id, { about: D6 })));
+      await cv.answerProposedValues(person, r, { about: D6, candidateIds: ids.slice(0, 200), action: 'skip' });
+      assert.deepStrictEqual(answersNow().slice(4), [200]);
     });
 
     it('[CNV41j] a run over several batches confirms the skipped and duplicate candidates first', async () => {

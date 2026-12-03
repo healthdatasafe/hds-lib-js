@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [2.115.1] - 2026-12-03
+
+### Fixed (plan 128: 2.115.0's batches never half written in silence)
+
+- **`cmcConversation.answerProposedValues` over 200 candidates**: the batches go in order, and one that fails stops the run and
+  **rejects** with `innerObject.reason` `partly-answered`: `answered` (each answer written, with its `candidateIds`), `left` (the
+  candidates not answered), `cause`. The first batch's own failure is thrown as it is (nothing written). **Calling again with the same
+  candidates is safe**: those already answered with this action are left out, her note is written once, nothing left writes nothing.
+- **For a host** that sets aside every open value of a document, then deletes its copy (a "Done"): **do not swallow the rejection**. On
+  any error, call again with the same candidates (or read the document again) before deleting the copy; delete it only once the call
+  resolved. Up to 200 candidates, nothing changes.
+- Tests `[CNV41k]` (237), `[CNV41l]`, `[CNV41m]` (200 and 201, a failure at batch 2, the retry).
+
 ## [2.115.0] - 2026-12-03
 
 ### Fixed (plan 128: two findings of the engine v0.62.0 gate)

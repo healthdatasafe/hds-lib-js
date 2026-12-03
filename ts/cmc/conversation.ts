@@ -2148,10 +2148,15 @@ export async function answerQuestion (
 
 /**
  * Answer proposed values without writing one: `skip`, `request-item` (a kept-aside or unmapped one) or `duplicate`.
- * One answer, `inReplyTo` the first candidate; over `ANSWER_MAX` candidates (2.115.0; the contract's limit), one answer for each
- * `ANSWER_MAX`, the items read again in between (one the contact deleted meanwhile is left out), her `note` on the first: the
- * first is returned, the others in `more`. With `shownAt`, refused when one of them changed since it was shown. A failure
- * after the first answer throws it with the answers written in `innerObject.answers`: what is still open can be answered again.
+ * One answer, `inReplyTo` the first candidate. With `shownAt`, refused when one of them changed since it was shown.
+ *
+ * Over `ANSWER_MAX` candidates (2.115.0; the contract's limit): one answer for each `ANSWER_MAX`, in order, her `note` on the first,
+ * the items read again before each (one the contact deleted meanwhile is left out); the first is returned, the others in `more`.
+ * **Never half written in silence (2.115.1):** a batch that fails stops the run and rejects, `innerObject.reason` `partly-answered`
+ * (when an earlier batch was written; the first batch's own failure is thrown as it is), with `answered` (each answer written and its
+ * `candidateIds`), `left` (the candidates not answered) and `cause`. **Calling again with the same candidates is safe:** those
+ * already answered with this action are left out, the rest is answered; nothing left: the last answer is returned. An alert that could not be
+ * posted does not stop the run: `alert-not-posted` at the end, with `answers` and `notPosted` (to post again), as `acceptProposedValues`.
  */
 export async function answerProposedValues (
   connection: pryv.Connection,
@@ -2161,47 +2166,73 @@ export async function answerProposedValues (
   const { streams, collectorStreamId } = await personSide(connection, rel, 'answerProposedValues');
   const read = async (): Promise<DocumentConversation> => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
   let conv = await read();
-  const first = conv.proposedValues.find(p => p.candidateId === params.candidateIds?.[0]);
-  if (first == null) throw new HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
-  if (params.shownAt != null && conv.proposedValues.some(p => params.candidateIds.includes(p.candidateId) && p.item.modified > params.shownAt!)) {
-    throw new HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
-  }
+  const changed = (ids: readonly string[]): boolean => params.shownAt != null && conv.proposedValues.some(p => ids.includes(p.candidateId) && p.item.modified > params.shownAt!);
   const answerOne = async (candidateIds: string[], target: ConversationItem, note: string | undefined): Promise<AnswerWritten> => {
     const content: Record<string, any> = { kind: 'answer', inReplyTo: target.id, about: params.about, action: params.action, candidateIds };
     if (params.basis != null) content.basis = params.basis;
     if (note != null) content.note = note;
     return { ...await writeAnswer(connection, streams.sent, collectorStreamId, content, target, conv), action: params.action, written: [] };
   };
-  const one = await answerOne(params.candidateIds.slice(0, ANSWER_MAX), first.item, params.note).catch((e: unknown) => {
-    // the first answer is written, its alert was not: the rest goes on, and it is told at the end
-    if (params.candidateIds.length > ANSWER_MAX && (e as any)?.innerObject?.reason === 'alert-not-posted') return { answerEventId: (e as any).innerObject.answerEventId as string, alertEventId: '', action: params.action, written: [] } satisfies AnswerWritten;
-    throw e;
-  });
-  if (params.candidateIds.length <= ANSWER_MAX) return one;
-  const answers: AnswerWritten[] = [one];
-  for (let start = ANSWER_MAX; start < params.candidateIds.length; start += ANSWER_MAX) {
+  const first = conv.proposedValues.find(p => p.candidateId === params.candidateIds?.[0]);
+  const wanted = params.candidateIds ?? [];
+  if (wanted.length <= ANSWER_MAX) {
+    if (first == null) throw new HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
+    if (changed(wanted)) throw new HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
+    return await answerOne([...wanted], first.item, params.note);
+  }
+
+  if (changed(wanted)) throw new HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
+  // a run stopped before: what it answered (the latest answer that counts, with this action) is not answered again
+  const doneBy = (id: string): ConversationItem | undefined => {
+    const pv = conv.proposedValues.find(p => p.candidateId === id);
+    if (pv == null || pv.state !== ANSWERED_STATE[params.action]) return undefined;
+    return [...conv.answers].reverse().find(a => a.content.action === params.action && (a.content.candidateIds ?? []).includes(id));
+  };
+  const present = (id: string): boolean => conv.proposedValues.some(p => p.candidateId === id);
+  const todo = wanted.filter(id => present(id) && doneBy(id) == null);
+  if (todo.length === 0) {
+    const last = wanted.map(doneBy).find(a => a != null);
+    if (last == null) throw new HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
+    return { answerEventId: last.id, alertEventId: '', action: params.action, written: [] };
+  }
+  const noted = params.note != null && !conv.answers.some(a => a.content.note === params.note && wanted.some(id => (a.content.candidateIds ?? []).includes(id)));
+  const answers: AnswerWritten[] = [];
+  const answered: Array<{ answerEventId: string; candidateIds: string[] }> = [];
+  const notPosted: string[] = [];
+  for (let start = 0; start < todo.length; start += ANSWER_MAX) {
+    let ids = todo.slice(start, start + ANSWER_MAX);
     try {
       // R3: what an answer covers is read again just before it is written
-      conv = await read();
-      const ids = params.candidateIds.slice(start, start + ANSWER_MAX).filter(id => conv.proposedValues.some(p => p.candidateId === id));
+      if (start > 0) conv = await read();
+      ids = ids.filter(present);
       if (ids.length === 0) continue;
-      if (params.shownAt != null && conv.proposedValues.some(p => ids.includes(p.candidateId) && p.item.modified > params.shownAt!)) {
-        throw new HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
-      }
-      answers.push(await answerOne(ids, conv.proposedValues.find(p => p.candidateId === ids[0])!.item, undefined));
+      if (changed(ids)) throw new HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
+      const a = await answerOne(ids, conv.proposedValues.find(p => p.candidateId === ids[0])!.item, start === 0 && noted ? params.note : undefined);
+      answers.push(a);
+      answered.push({ answerEventId: a.answerEventId, candidateIds: ids });
     } catch (e) {
       const inner = (e as any)?.innerObject;
-      if (inner?.reason !== 'alert-not-posted') throw new HDSLibError((e as Error)?.message ?? 'answerProposedValues: failed', { ...(inner != null && typeof inner === 'object' ? inner : {}), answers });
-      answers.push({ answerEventId: inner.answerEventId, alertEventId: '', action: params.action, written: [] });
+      if (inner?.reason === 'alert-not-posted') {
+        // the answer is written: the rest goes on, and what was not announced is told at the end
+        notPosted.push(inner.answerEventId);
+        answers.push({ answerEventId: inner.answerEventId, alertEventId: '', action: params.action, written: [] });
+        answered.push({ answerEventId: inner.answerEventId, candidateIds: ids });
+        continue;
+      }
+      if (answered.length === 0) throw e;
+      const told = new Set(answered.flatMap(x => x.candidateIds));
+      throw new HDSLibError(`answerProposedValues: ${answered.length} of ${Math.ceil(todo.length / ANSWER_MAX)} answers written, then: ${(e as Error)?.message ?? 'failed'}`,
+        { reason: 'partly-answered', answered, left: todo.filter(id => !told.has(id)), notPosted, cause: inner?.reason ?? pryvErrorCode(e) ?? 'failed', causeError: e });
     }
   }
-  const notPosted = answers.filter(a => a.alertEventId === '').map(a => a.answerEventId);
   if (notPosted.length > 0) throw new HDSLibError('an answer was written, its alert was not posted', { reason: 'alert-not-posted', answerEventId: notPosted[0], notPosted, answers });
-  return { ...one, more: answers.slice(1) };
+  if (answers.length === 0) throw new HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
+  return { ...answers[0], ...(answers.length > 1 ? { more: answers.slice(1) } : {}) };
 }
 
 /** The most candidates one answer covers (`message/hds-conversation-v1`, `answer.candidateIds`). */
 export const ANSWER_MAX = 200;
+const ANSWERED_STATE = { skip: 'skipped', duplicate: 'duplicate', 'request-item': 'requested' } as const;
 
 /**
  * R3, the answer her app gives without a tap: `confirm` with `basis: profile-match` on the document's open
