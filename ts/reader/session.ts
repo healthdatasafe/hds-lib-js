@@ -73,8 +73,6 @@ export interface DraftView {
   questions: DraftQuestion[];
   /** The proposed document's `proposal` (its date and kind), when the engine proposes them. */
   document?: Record<string, any>;
-  /** 2.115.0: that proposal's own candidate id (engine after 0.62.0; present exactly with `document`). */
-  documentCandidateId?: string;
   notices: string[];
   /** After `answer`: the candidates and questions the step added. */
   changes?: { values: string[]; questions: string[] };
@@ -335,7 +333,7 @@ const DOCUMENT_CODES = new Set(['which-document-kind', 'which-document-date']);
  * (map it with `HandOverSource.attachments`). Every item is `received`, timed `at` (seconds, default now):
  * - values → `proposedValues` (the view's `state`, `writtenEventId: null`, `replacedBy` from a value whose `replaces` names it);
  * - questions → `questions` (`answer: null`: her answers go back through the session's `answer`, never as items);
- * - `document` → one open proposed document (its candidate: `documentCandidateId`, else a document question's `candidateId`);
+ * - `document` → one open proposed document (its candidate from a document question's `candidateId`);
  * - `identity`: `not-asked` (a session's identity is the application's, through `identify` / `settleIdentity`), `not-mine`
  *   when the session says so; no answers, no written candidates, no answered dates.
  */
@@ -377,7 +375,7 @@ export function toDocumentConversation (view: DraftView, about: string, opts: { 
 
   const proposedDocuments: ProposedDocumentView[] = [];
   if (view.document != null) {
-    const candidateId = view.documentCandidateId ?? view.questions.find(q => DOCUMENT_CODES.has(q.code) && typeof q.candidateId === 'string')?.candidateId ?? `${view.documentId}-document`;
+    const candidateId = view.questions.find(q => DOCUMENT_CODES.has(q.code) && typeof q.candidateId === 'string')?.candidateId ?? `${view.documentId}-document`;
     proposedDocuments.push({ item: item(candidateId, 'proposed-document', { kind: 'proposed-document', about, candidateId, proposal: view.document }), candidateId, state: 'open', answer: null, applied: null, replacedBy: null });
   }
 

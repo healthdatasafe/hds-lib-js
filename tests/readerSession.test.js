@@ -80,7 +80,6 @@ describe('[RSN] a Reader session\'s draft as a conversation', function () {
     assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.replacedBy]), [['a', 'b'], ['b', null]]);
     assert.deepStrictEqual(conv.proposedDocuments.map(p => [p.candidateId, p.state, p.item.content.kind, p.item.content.proposal]), [['pd-1', 'open', 'proposed-document', view.document]]);
     assert.deepStrictEqual(conv.notices, ['dated-by-document']);
-    assert.strictEqual(rs.toDocumentConversation({ ...view, documentCandidateId: 'd-own' }, HER).proposedDocuments[0].candidateId, 'd-own');
     const { questions: _q, ...noQuestion } = view;
     assert.strictEqual(rs.toDocumentConversation({ ...noQuestion, questions: [] }, HER).proposedDocuments[0].candidateId, 'doc-x-document');
     assert.strictEqual(rs.toDocumentConversation({ ...view, values: [], identity: 'not-mine' }, HER).identity, 'not-mine');
