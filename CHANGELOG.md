@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [2.112.0] - 2026-12-03
+
+### Fixed (B-2026-12-03-6: a written row's day is never handed back)
+
+- **`cmcConversation.rewriteQuestion` refuses a row with a written value** (`invalid-item`, `written`: the row's
+  candidateIds her app wrote), as CONVERSATION.md § "A day handed back" says: once a value of the row is in an answer's
+  `written`, its question is not rewritten and her day stays. Before, only the engine guarded it (a written row is
+  frozen there), so another contact, or an engine bug, could void her answer on a row whose values she had saved.
+- Test `[CNVW17]`: a row with a written value refused, nothing written, her answer still counts; the row below, with
+  none, handed back.
+- Not covered: a new answer of hers between the re-read and `events.update` can still be voided (the platform has no
+  conditional update).
+
 ## [2.111.0] - 2026-12-03
 
 ### Fixed (plan 128: alerts beyond 500)

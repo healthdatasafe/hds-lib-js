@@ -2845,6 +2845,8 @@ export async function writeQuestion (personConnection: pryv.Connection, streams:
  * answer is not hers on this question or a later answer of hers on it exists (she answered again since the contact
  * read: the contact reads the row again instead of voiding an answer it never judged). Returns false (nothing written)
  * when the judged answer is not a `confirm` that counts (void already, or another action): nothing to hand back.
+ * 2.112.0: refused (`invalid-item`, `written`: the row's written candidateIds) when a value of the row is written (in an
+ * answer's `written`): her day is kept for good once a value of the row was saved.
  */
 export async function rewriteQuestion (personConnection: pryv.Connection, streams: ConversationStreams, about: string, questionId: string, judged: RewriteJudged, mismatches?: RowMismatch[] | null): Promise<boolean> {
   const answerId = judged?.answerId;
@@ -2861,6 +2863,11 @@ export async function rewriteQuestion (personConnection: pryv.Connection, stream
   const newer = onIt.filter(a => a.id !== answerId && a.created >= answer.created).map(a => a.id);
   if (newer.length > 0) throw new HDSLibError('rewriteQuestion: she answered again since the judged answer; read her latest answer first', { reason: 'invalid-item', questionId, answerId, newer });
   if (!isCountingRowConfirm(q, answer)) return false;
+  // 2.112.0 (CONVERSATION.md § A day handed back): never on a row with a written value, its question is not rewritten
+  const rowKey = gridRowKeyOf(q.item.content.context?.anchor, q.item.content.context?.grid);
+  const written = conv.proposedValues.filter(pv => rowKey != null && gridRowKeyOf(pv.item.content.anchor, pv.item.content.grid) === rowKey &&
+    (pv.writtenEventId != null || conv.writtenCandidates[pv.candidateId] != null)).map(pv => pv.candidateId);
+  if (written.length > 0) throw new HDSLibError('rewriteQuestion: a value of the row is written; its question is not rewritten', { reason: 'invalid-item', questionId, written });
   // 4.69.0: the content unchanged but for `context.mismatches`, set to the boxes whose written date disagrees, or left out
   const { mismatches: _old, ...context } = (q.item.content.context ?? {}) as Record<string, any>;
   const content = { ...q.item.content, context: { ...context, ...(mismatches != null && mismatches.length > 0 ? { mismatches } : {}) } };
