@@ -915,8 +915,7 @@ async function holdsEvents (connection: pryv.Connection, streamId: string): Prom
 
 /**
  * Delete a share child with `mergeEventsWithParent: false`: its documents lose its id and keep `documents`. The first
- * call trashes the stream, the second deletes it; the API takes the boolean `mergeEventsWithParent` (pryv's typings
- * say `mergeEventsWithParents`, a string).
+ * call trashes the stream, the second deletes it.
  */
 async function deleteShareStream (connection: pryv.Connection, streamId: string): Promise<void> {
   for (let i = 0; i < 2; i++) {
