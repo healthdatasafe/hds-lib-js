@@ -28253,7 +28253,7 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * The standard conversation of a CMC relationship: questions, proposed values and answers between the person and a
  * contact (a doctor, the HDS Reader, a third party's service). data-model 4.22.0, `documentation/CONVERSATION.md`
  * (the wire contract, the source of truth for every rule named R1..R12 below) and `CUSTOM-FIELDS-AND-SYSTEM.md` (the
- * five alert kinds).
+ * six alert kinds).
  *
  * The items live on the person's account, in two children of the `explicitGrantOnly` root `conversation-items`, one
  * pair per relationship, created by her app:
@@ -28277,7 +28277,7 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
+exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
 exports.progressOf = progressOf;
 exports.holdCodeOf = holdCodeOf;
 exports.vouchedEnginesFor = vouchedEnginesFor;
@@ -28286,6 +28286,7 @@ exports.checkConversationAlertHds = checkConversationAlertHds;
 exports.buildConversationAlertContent = buildConversationAlertContent;
 exports.parseConversationAlerts = parseConversationAlerts;
 exports.taskStatusOf = taskStatusOf;
+exports.serviceStateOf = serviceStateOf;
 exports.latestDoneOf = latestDoneOf;
 exports.newConversationStreamId = newConversationStreamId;
 exports.isConversationStreamId = isConversationStreamId;
@@ -28373,7 +28374,9 @@ exports.CONVERSATION_ALERT_KINDS = {
     NOTICE: 'notice',
     QUESTION: 'question',
     PROPOSED_VALUES: 'proposed-values',
-    ANSWER: 'answer'
+    ANSWER: 'answer',
+    /** 4.75.0: what the contact can be asked in the relationship now, about no document (`serviceStateOf`, `readerQuota`). */
+    SERVICE_STATE: 'service-state'
 };
 exports.ITEM_KINDS = { QUESTION: 'question', PROPOSED_VALUE: 'proposed-value', PROPOSED_DOCUMENT: 'proposed-document', ANSWER: 'answer' };
 exports.QUESTION_CODES = {
@@ -28484,6 +28487,10 @@ function holdCodeOf(alert) {
         return null;
     return h.holdCode;
 }
+/** `service-state` (data-model 4.75.0, CONVERSATION.md § What the contact can be asked now): its states, what waits, whose limit. */
+exports.SERVICE_STATES = ['available', 'limited', 'paused'];
+exports.SERVICE_WHATS = ['chart', 'picture'];
+exports.SERVICE_SCOPES = ['person', 'relationship', 'system'];
 /** `proposed-value.status` values her app may offer to confirm; any other (or unknown, R8) is shown, not confirmable. */
 exports.CONFIRMABLE_STATUSES = ['clear', 'check'];
 /**
@@ -28533,15 +28540,41 @@ exports.CONVERSATION_ALERT_HDS_SCHEMA = {
         alertBranch('notice', ['code'], { code: CODE, about: ID }),
         alertBranch('question', ['eventId', 'about'], { eventId: ID, about: ID }),
         alertBranch('proposed-values', ['about', 'count'], { about: ID, count: { type: 'integer', minimum: 1 } }),
-        alertBranch('answer', ['eventId', 'inReplyTo', 'about'], { eventId: ID, inReplyTo: ID, about: ID })
+        alertBranch('answer', ['eventId', 'inReplyTo', 'about'], { eventId: ID, inReplyTo: ID, about: ID }),
+        alertBranch('service-state', ['state', 'version'], {
+            state: { type: 'string', enum: [...exports.SERVICE_STATES] },
+            reason: CODE,
+            what: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: [...exports.SERVICE_WHATS] } },
+            scope: { type: 'string', enum: [...exports.SERVICE_SCOPES] },
+            until: { type: 'integer', minimum: 0 },
+            version: { type: 'integer', minimum: 1, maximum: 9007199254740991 }
+        })
     ]
 };
-/** The issues of an alert's `hds` block: the published schema, plus `errorCode` MUST with `status: error`. */
+/**
+ * The issues of an alert's `hds` block: the published schema, plus the MUSTs it cannot say (§ What a writer MUST include):
+ * `errorCode` with `status: error`, `holdCode` and `progress` with their status, the fields of a `service-state` with its state.
+ */
 function checkConversationAlertHds(hds) {
     const issues = (0, schemaCheck_ts_1.schemaIssues)(exports.CONVERSATION_ALERT_HDS_SCHEMA, hds, 'hds');
     const h = hds;
     if (h?.kind === 'task-status' && h.status === 'error' && h.errorCode == null)
         issues.push('hds: errorCode is required with status error');
+    // 4.75.0: what goes with which state; an outage (`busy`) is no limit
+    if (h?.kind === 'service-state') {
+        for (const k of ['what', 'until'])
+            if (h[k] != null && h.state !== 'limited')
+                issues.push(`hds: ${k} only with state limited`);
+        for (const k of ['reason', 'scope'])
+            if (h[k] != null && h.state === 'available')
+                issues.push(`hds: ${k} never with state available`);
+        if (h.reason === exports.HOLD_CODES.BUSY)
+            issues.push('hds: reason is never busy');
+        if (h.reason === exports.HOLD_CODES.PAUSED && h.state !== 'paused')
+            issues.push('hds: reason paused only with state paused');
+        if ((h.reason === exports.HOLD_CODES.DAILY_LIMIT || h.reason === exports.HOLD_CODES.MONTHLY_LIMIT) && h.state !== 'limited')
+            issues.push(`hds: reason ${h.reason} only with state limited`);
+    }
     if (h?.kind === 'task-status' && h.holdCode != null && h.status !== 'on-hold')
         issues.push('hds: holdCode only with status on-hold');
     // 4.69.0: progress with reading only; grid-found carries total, rows-read done and total, done below total
@@ -28573,7 +28606,7 @@ function buildConversationAlertContent(hds) {
  * Pure part of `listConversationAlerts`: the conversation alerts, oldest first, a duplicate (two devices) kept once
  * per direction, keyed as CUSTOM-FIELDS-AND-SYSTEM.md says: `task-status` by (about, attempt, status, progress.step,
  * progress.done) (the last two from data-model 4.69.0), `notice` by (code, about), `question` and `answer` by eventId,
- * `proposed-values` by about (a wake-up). Of two alerts with one key, the latest by time is kept (4.69.0).
+ * `proposed-values` by about (a wake-up), `service-state` by version (4.75.0). Of two alerts with one key, the latest by time is kept (4.69.0).
  */
 function parseConversationAlerts(events) {
     const kinds = new Set(Object.values(exports.CONVERSATION_ALERT_KINDS));
@@ -28626,6 +28659,7 @@ function alertKey(hds) {
         case 'task-status': return ['task-status', hds.about, hds.attempt, hds.status, hds.progress?.step ?? '', hds.progress?.done ?? ''].join('|');
         case 'notice': return ['notice', hds.code, hds.about ?? ''].join('|');
         case 'proposed-values': return ['proposed-values', hds.about].join('|');
+        case 'service-state': return ['service-state', hds.version].join('|');
         default: return [hds.kind, hds.eventId].join('|');
     }
 }
@@ -28640,6 +28674,21 @@ function taskStatusOf(alerts, about, direction = 'received') {
         if (a.kind !== 'task-status' || a.direction !== direction || a.hds.about !== about)
             continue;
         if (best == null || a.time > best.time || (a.time === best.time && (a.hds.attempt ?? 0) > (best.hds.attempt ?? 0)))
+            best = a;
+    }
+    return best;
+}
+/**
+ * What the contact last said it can be asked (4.75.0): the `service-state` of `direction` (default `received`) with the highest
+ * `version`, whatever the alerts' order and time. Null when none. Pass one relationship's alerts. Not a state by itself: how long
+ * it is trusted, and what a later hold says, is `readerQuota.fromConversation`.
+ */
+function serviceStateOf(alerts, direction = 'received') {
+    let best = null;
+    for (const a of alerts ?? []) {
+        if (a.kind !== 'service-state' || a.direction !== direction || !Number.isSafeInteger(a.hds.version))
+            continue;
+        if (best == null || a.hds.version > best.hds.version || (a.hds.version === best.hds.version && a.time > best.time))
             best = a;
     }
     return best;
@@ -31411,6 +31460,10 @@ const ALERT_TEXT = {
     answer: {
         title: { en: 'Answer', fr: 'Réponse', es: 'Respuesta', it: 'Risposta', 'pt-BR': 'Resposta' },
         body: { en: 'The person answered.', fr: 'La personne a répondu.', es: 'La persona ha respondido.', it: 'La persona ha risposto.', 'pt-BR': 'A pessoa respondeu.' }
+    },
+    'service-state': {
+        title: { en: 'Service update', fr: 'État du service', es: 'Estado del servicio', it: 'Stato del servizio', 'pt-BR': 'Estado do serviço' },
+        body: { en: 'Your contact updated what it can do now.', fr: 'Votre contact a mis à jour ce qu\'il peut faire en ce moment.', es: 'Su contacto ha actualizado lo que puede hacer ahora.', it: 'Il suo contatto ha aggiornato ciò che può fare ora.', 'pt-BR': 'Seu contato atualizou o que pode fazer agora.' }
     }
 };
 const STREAM_LABELS = {
@@ -36264,7 +36317,7 @@ exports.delegation = _delegation;
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.HOLD_TRUST_S = exports.TRUST_S = exports.CHART_CALLS_MIN = void 0;
+exports.AVAILABLE_TRUST_S = exports.HOLD_TRUST_S = exports.TRUST_S = exports.CHART_CALLS_MIN = void 0;
 exports.unknown = unknown;
 exports.parse = parse;
 exports.current = current;
@@ -36284,7 +36337,8 @@ exports.allows = allows;
  * - `fetch`: the sessions server's `GET /state` (an application key), with its `ETag`; `partnerClient.state` for a partner;
  * - `fromEnvelope`: the `quota` every session answer carries;
  * - `fromManaged`: her month and a pause, from her own managed store (`:_managed:ai-budget`, `:_managed:ai-usage`);
- * - `fromConversation`: derived from the holds said about her documents in the Reader's conversation;
+ * - `fromConversation`: what the Reader last said in its conversation (the alert `service-state`, data-model 4.75.0), and the holds
+ *   said about her documents since;
  * - `merge`, `allows`: the worst of several, and whether an action is offered.
  *
  * Rules: nothing an app derives is ever `available`, only the engine says it, and it is trusted for `TRUST_S`; `unknown` (an old
@@ -36298,8 +36352,10 @@ const conversation_ts_1 = __webpack_require__(/*! ../cmc/conversation.js */ "./t
 exports.CHART_CALLS_MIN = 20;
 /** How long a state of the sessions server is trusted without being confirmed (seconds). */
 exports.TRUST_S = 60;
-/** How long a hold said in the conversation is, at most, while nothing else is said (seconds). */
+/** How long a hold, or a limit, said in the conversation is, at most, while nothing else is said (seconds). */
 exports.HOLD_TRUST_S = 25 * 3600;
+/** How long `available` said in the conversation (a `service-state`) is trusted (seconds). */
+exports.AVAILABLE_TRUST_S = 600;
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 /** Nothing known: the actions are offered, nothing is claimed. */
 function unknown(nowS = nowSeconds()) {
@@ -36463,10 +36519,35 @@ async function fromManaged(connection, opts = {}) {
         return unknown(nowS);
     }
 }
+/** A `service-state` as it stands now: past its trust, or a state this version does not know, `unknown`. */
+function fromServiceState(alert, nowS) {
+    const h = alert.hds;
+    const state = conversation_ts_1.SERVICE_STATES.includes(h.state) ? h.state : null;
+    if (state == null)
+        return unknown(nowS);
+    const limiting = state !== 'available';
+    const what = state === 'limited' && Array.isArray(h.what) ? h.what.filter((w) => conversation_ts_1.SERVICE_WHATS.includes(w)) : [];
+    return current({
+        v: 1,
+        state,
+        ...(limiting && typeof h.reason === 'string' ? { reason: h.reason } : {}),
+        ...(limiting ? { what: what.length > 0 ? what : ['picture'] } : {}),
+        ...(limiting && conversation_ts_1.SERVICE_SCOPES.includes(h.scope) ? { scope: h.scope } : {}),
+        ...(state === 'limited' && count(h.until) ? { until: h.until } : {}),
+        // a device whose clock is behind: a state from the future is as fresh as now (`current`)
+        asOf: Math.floor(alert.time),
+        version: h.version,
+        whole: true
+        // a limit with its end is trusted until then (a month's), one without 25 h
+    }, { nowS, trustS: state === 'available' ? exports.AVAILABLE_TRUST_S : state === 'limited' && count(h.until) ? Infinity : exports.HOLD_TRUST_S });
+}
 /**
- * What the holds said in a Reader's conversation tell: her documents' latest statuses (received ones, or `direction`), an `on-hold`
- * with a limit's code under 25 h old. It can only say `limited` or `paused`, or nothing (`unknown`): a hold that ended (read, done,
- * another status) tells nothing, and a `daily-limit` past the day's end, or a `monthly-limit` past the month's, is over.
+ * What a Reader's conversation tells. Its `service-state` with the highest `version` (4.75.0), as long as it is trusted: the only
+ * one that can say `available`. And the holds said since: her documents' latest statuses (received ones, or `direction`), an
+ * `on-hold` with a limit's code, later than that state and under 25 h old, which can only say `limited` or `paused`: a hold that
+ * ended (read, done, another status) tells nothing, and a `daily-limit` past the day's end, or a `monthly-limit` past the month's,
+ * is over. The worst of both; nothing: `unknown`. A hold not later than the state never counts again, also once the state is no
+ * longer trusted. Its own trust is in it: `current` is not needed on what it returns, call it again as time passes.
  *
  * Pass the alerts of the Reader's relationship only. `isChart`: the documents the app knows are charts (a professional's checks):
  * a chart held proves nothing of a single page.
@@ -36474,12 +36555,16 @@ async function fromManaged(connection, opts = {}) {
 function fromConversation(alerts, opts = {}) {
     const nowS = opts.nowS ?? nowSeconds();
     const direction = opts.direction ?? 'received';
-    let worst = null;
+    const service = (0, conversation_ts_1.serviceStateOf)(alerts, direction);
+    const said0 = service == null ? null : fromServiceState(service, nowS);
+    let worst = said0 == null || said0.state === 'unknown' ? null : said0;
     const abouts = new Set((alerts ?? []).filter(a => a.kind === 'task-status' && a.direction === direction && typeof a.hds?.about === 'string').map(a => a.hds.about));
     for (const about of abouts) {
         const status = (0, conversation_ts_1.taskStatusOf)(alerts, about, direction);
         const code = (0, conversation_ts_1.holdCodeOf)(status);
         if (status == null || code == null || nowS - status.time >= exports.HOLD_TRUST_S)
+            continue;
+        if (service != null && status.time <= service.time)
             continue;
         if (code !== conversation_ts_1.HOLD_CODES.DAILY_LIMIT && code !== conversation_ts_1.HOLD_CODES.MONTHLY_LIMIT && code !== conversation_ts_1.HOLD_CODES.PAUSED)
             continue;
@@ -36527,7 +36612,7 @@ function worseOf(a, b) {
 }
 /**
  * The worst of several sources: `paused`, then `limited`, then `limited-soon`, then `unknown`, then `available` (said only when every
- * source says it). A source that proves a reason over (`clears`: her month read and not spent) drops another's derived state for it.
+ * source says it, or by one that speaks for every limit while the others know nothing, `whole`). A source that proves a reason over (`clears`: her month read and not spent) drops another's derived state for it.
  * Each state is taken as it stands (`current`, its own trust): pass them through it first when they may be old. The gauge is the
  * first one found, whatever state wins.
  */
@@ -36537,9 +36622,11 @@ function merge(states, opts = {}) {
     const left = all.map(s => (s.derived === true && s.state === 'limited' && s.reason != null && cleared.has(s.reason) ? unknown(s.asOf) : s));
     if (left.length === 0)
         return unknown(opts.nowS);
-    const worst = left.reduce(worseOf);
+    let worst = left.reduce(worseOf);
+    if (worst.state === 'unknown')
+        worst = left.find(s => s.state === 'available' && s.whole === true) ?? worst;
     const gauge = all.find(s => s.gauge != null)?.gauge;
-    const { clears: _c, derived: _d, gauge: _g, ...said } = worst;
+    const { clears: _c, derived: _d, gauge: _g, whole: _w, ...said } = worst;
     return { ...said, ...(gauge == null ? {} : { gauge }) };
 }
 /**
@@ -70164,6 +70251,86 @@ describe('[RQT] the Reader\'s quota state', function () {
     for (const a of [alert('d4', 'on-hold', T, 'busy'), alert('d4', 'on-hold', T), alert('d4', 'done', T), alert('d4', 'on-hold', T, 'daily-limit', 'sent')]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([a]).state, 'unknown');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([]).state, 'unknown');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(of([daily]), { nowS: T + 3600, trustS: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.HOLD_TRUST_S }).state, 'limited');
+  });
+
+  describe('[RQS] the alert service-state (data-model 4.75.0)', () => {
+    const svc = (time, hds, direction = 'received') => ({ alertEventId: `s${time}${hds.version}`, kind: 'service-state', hds: { kind: 'service-state', ...hds }, time, direction, from: null });
+    const hold = (about, time, holdCode = 'daily-limit') => ({ alertEventId: about + time, kind: 'task-status', hds: { kind: 'task-status', about, status: 'on-hold', attempt: 1, holdCode }, time, direction: 'received', from: null });
+    const of = (alerts, o) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromConversation(alerts, { nowS: T, ...o });
+    const limited = svc(T - 100, { state: 'limited', reason: 'daily-limit', what: ['picture'], scope: 'system', until: MIDNIGHT, version: 5 });
+
+    it('[RQS1] the highest version wins, whatever the order and the time; sent ones are not read', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(of([limited]), { v: 1, state: 'limited', reason: 'daily-limit', what: ['picture'], scope: 'system', until: MIDNIGHT, asOf: T - 100, version: 5, whole: true });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([svc(T - 50, { state: 'available', version: 4 }), limited]).state, 'limited', 'an older version is ignored, also when it comes later');
+      for (const list of [[limited, svc(T - 50, { state: 'available', version: 6 })], [svc(T - 50, { state: 'available', version: 6 }), limited], [svc(T - 150, { state: 'available', version: 6 }), limited]]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of(list).state, 'available');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([svc(T - 10, { state: 'limited', version: 9 }, 'sent')]).state, 'unknown');
+      for (const version of [undefined, 'a', 1.5, 2 ** 53]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([svc(T - 10, { state: 'limited', version })]).state, 'unknown');
+    });
+
+    it('[RQS2] how long it is trusted: available 10 min, limited until its end else 25 h, paused 25 h; past it unknown, never available', () => {
+      const at = (hds, age) => of([svc(T - age, { version: 5, ...hds })]).state;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([at({ state: 'available' }, 600), at({ state: 'available' }, 601)], ['available', 'unknown']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([at({ state: 'limited' }, 25 * 3600), at({ state: 'limited' }, 25 * 3600 + 1)], ['limited', 'unknown']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([at({ state: 'paused' }, 25 * 3600), at({ state: 'paused' }, 25 * 3600 + 1)], ['paused', 'unknown']);
+      const month = svc(T, { state: 'limited', reason: 'monthly-limit', until: JANUARY, version: 5 });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([of([month], { nowS: JANUARY - 1 }).state, of([month], { nowS: JANUARY }).state], ['limited', 'unknown']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([of([limited], { nowS: MIDNIGHT - 1 }).state, of([limited], { nowS: MIDNIGHT }).state], ['limited', 'unknown'], 'offered again at its end with no other alert');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([svc(T + 120, { state: 'available', version: 5 })]).state, 'available', 'a device clock behind');
+    });
+
+    it('[RQS3] a hold later than the state counts; one not later never again, also once the state is no longer trusted', () => {
+      const lift = svc(T - 60, { state: 'available', version: 6 });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 100), limited, lift]).state, 'available');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 100), lift], { nowS: T + 3600 }).state, 'unknown', 'not limited again when available expires');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([hold('d1', T - 60), lift]).state, 'available', 'the same time: the state');
+      const since = of([hold('d1', T - 59), lift]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([since.state, since.derived, since.whole], ['limited', true, undefined]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([svc(T - 60, { state: 'limited', what: ['chart'], version: 6 }), hold('d1', T - 10)]).what[0], 'picture', 'the worst of both');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([svc(T - 60, { state: 'paused', reason: 'paused', version: 6 }), hold('d1', T - 10)]).state, 'paused');
+    });
+
+    it('[RQS4] read tolerantly: an unknown state claims nothing (and still supersedes), unknown what, scope and reason', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([limited, svc(T - 10, { state: 'sleepy', version: 9 })]).state, 'unknown');
+      const odd = of([svc(T - 10, { state: 'limited', what: ['video'], scope: 'galaxy', reason: 'x-acme-queue', version: 9 })]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([odd.what, odd.scope, odd.reason], [['picture'], undefined, 'x-acme-queue']);
+      const chart = of([svc(T - 10, { state: 'limited', what: ['chart', 'video'], version: 9 })]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.allows(chart, 'chart'), _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.allows(chart, 'picture'), _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.allows(chart, 'pdf')], [false, true, true]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(of([svc(T - 10, { state: 'available', reason: 'paused', what: ['picture'], until: T + 5, version: 9 })]), { v: 1, state: 'available', asOf: T - 10, version: 9, whole: true });
+      const paused = of([svc(T - 10, { state: 'paused', until: T - 5, what: ['chart'], version: 9 })]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([paused.state, paused.until, paused.what], ['paused', undefined, ['picture']]);
+    });
+
+    it('[RQS5] merged: it stands beside a store that knows nothing; never over a worse one; a store read never clears it', () => {
+      const available = of([svc(T - 10, { state: 'available', version: 9 })]);
+      const room = { ..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.unknown(T), clears: ['monthly-limit'], gauge: { unit: 'calls', period: 'month', used: 3, cap: 1500 } };
+      const m = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([available, room]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([m.state, m.whole, m.gauge.used], ['available', undefined, 3]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([available, _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.unknown(T)]).state, 'available');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([available, q({ state: 'paused' })]).state, 'paused');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([q({ state: 'available' }), _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.unknown(T)]).state, 'unknown', 'one that speaks for some limits does not');
+      const month = of([svc(T - 10, { state: 'limited', reason: 'monthly-limit', scope: 'person', until: JANUARY, version: 9 })]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([month, room]).state, 'limited');
+    });
+
+    it('[RQS6] parsed from the alerts as delivered, a repeat kept apart by its version; never a notice', () => {
+      const e = (id, time, hds) => ({ id, time, type: 'notification/alert-cmc', content: { hds, from: { username: 'reader', host: 'x' } } });
+      const parsed = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.parseConversationAlerts([e('a', T - 90, limited.hds), e('b', T - 80, { ...limited.hds, version: 6 }), e('b2', T - 79, { ...limited.hds, version: 6 }), e('z', T - 70, { kind: 'service-nonsense', version: 9 })]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(parsed.map(a => [a.kind, a.hds.version, a.alertEventId]), [['service-state', 5, 'a'], ['service-state', 6, 'b2']]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.serviceStateOf(parsed).alertEventId, 'b2');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.taskStatusOf(parsed, 'd1'), null);
+    });
+
+    it('[RQS7] written checked: the MUSTs the schema cannot say', () => {
+      const ok = [limited.hds, { kind: 'service-state', state: 'available', version: 1 }, { kind: 'service-state', state: 'paused', reason: 'paused', scope: 'system', version: 1 }, { kind: 'service-state', state: 'limited', what: ['chart'], version: 1 }];
+      for (const h of ok) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationAlertHds(h), [], JSON.stringify(h));
+      const content = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.buildConversationAlertContent(limited.hds);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([content.code, content.title.fr, content.ackRequired], ['hds-service-state', 'État du service', undefined]);
+      for (const bad of [
+        { ...limited.hds, reason: 'busy' }, { ...limited.hds, reason: 'paused' }, { ...limited.hds, state: 'paused' }, { ...limited.hds, state: 'available' }, { ...limited.hds, state: 'limited-soon' },
+        { kind: 'service-state', state: 'paused', reason: 'daily-limit', version: 1 }, { kind: 'service-state', state: 'available', scope: 'system', version: 1 }, { kind: 'service-state', state: 'paused', until: MIDNIGHT, version: 1 },
+        { ...limited.hds, about: 'd1' }, { ...limited.hds, gauge: { used: 1 } }, { ...limited.hds, what: [] }, { ...limited.hds, what: ['all'] }, { ...limited.hds, version: 0 }, { kind: 'service-state', state: 'available' }
+      ]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.buildConversationAlertContent(bad), (e) => e.innerObject?.reason === 'invalid-alert', JSON.stringify(bad));
+    });
   });
 
   it('[RQT9] partnerClient.state: the state; her refusals thrown; an older engine, too many requests or no answer: unknown', async () => {
