@@ -45,7 +45,7 @@ describe('[RQT] the Reader\'s quota state', function () {
   it('[RQT4] merge: the worst wins; available only when every source says it; her month read clears a derived monthly hold only', () => {
     const picture = q({ state: 'limited', reason: 'daily-limit', what: ['picture'], until: MIDNIGHT });
     const chart = q({ state: 'limited', reason: 'daily-limit', what: ['chart'], until: MIDNIGHT });
-    const month = q({ state: 'limited', reason: 'monthly-limit', what: ['picture'], until: JANUARY });
+    const month = q({ state: 'limited', reason: 'monthly-limit', what: ['picture'], until: JANUARY, derived: true });
     const paused = q({ state: 'paused', reason: 'paused', what: ['picture'] });
     assert.strictEqual(rq.merge([picture, paused, month]).state, 'paused');
     assert.deepStrictEqual(rq.merge([chart, picture]).what, ['picture']);
@@ -55,6 +55,7 @@ describe('[RQT] the Reader\'s quota state', function () {
     assert.strictEqual(rq.merge([], { nowS: T }).state, 'unknown');
     const read = { ...rq.unknown(T), clears: ['monthly-limit'], gauge: { unit: 'calls', period: 'month', used: 3, cap: 1500 } };
     assert.deepStrictEqual([rq.merge([month, read]).state, rq.merge([month, read]).gauge.used, rq.merge([month, read]).clears], ['unknown', 3, undefined]);
+    assert.strictEqual(rq.merge([{ ...month, derived: undefined }, read]).state, 'limited', 'what the engine says is not cleared');
     assert.strictEqual(rq.merge([paused, read]).state, 'paused', 'paused may be everyone\'s');
     assert.strictEqual(rq.merge([picture, read]).state, 'limited');
   });
@@ -72,7 +73,11 @@ describe('[RQT] the Reader\'s quota state', function () {
     answer = new Error('offline');
     const kept = await rq.fetch({ ...o, previous: same, nowS: T + 100 });
     assert.deepStrictEqual([kept.quota.state, kept.error], ['available', 'unreachable']);
-    assert.strictEqual((await rq.fetch({ ...o, previous: same, nowS: T + 111 })).quota.state, 'unknown');
+    const gone = await rq.fetch({ ...o, previous: same, nowS: T + 111 });
+    assert.deepStrictEqual([gone.quota.state, gone.etag], ['unknown', undefined], 'the next answer is asked whole: a 304 would keep unknown');
+    answer = res(200, { quota: q({ state: 'limited', reason: 'daily-limit', what: ['picture'] }) }, { etag: '"sessions-7"' });
+    assert.strictEqual((await rq.fetch({ ...o, previous: gone, nowS: T + 140 })).quota.state, 'limited');
+    assert.strictEqual(calls.at(-1)[1]['if-none-match'], undefined);
     answer = res(429, { error: { id: 'rate-limited' } }, { 'retry-after': '12' });
     const slow = await rq.fetch({ ...o, previous: same, nowS: T + 200 });
     assert.deepStrictEqual([slow.quota.state, slow.error, slow.retryAfterS], ['unknown', 'rate-limited', 12]);
@@ -98,6 +103,8 @@ describe('[RQT] the Reader\'s quota state', function () {
       assert.deepStrictEqual([small.state, small.what, small.reason, small.until], ['limited', ['chart'], undefined, undefined]);
       const room = await read([budget()], [used('hds-reader-chat', 80), used('hds-reader-partner', 90, '2026-11')]);
       assert.deepStrictEqual([room.state, room.gauge.used, room.clears], ['unknown', 80, ['monthly-limit']]);
+      const none = await read([budget({ monthlyCapCalls: 0 })], []);
+      assert.deepStrictEqual([none.state, none.reason, none.what, none.until, none.gauge, none.clears], ['limited', 'monthly-limit', ['picture'], undefined, undefined, undefined]);
       assert.deepStrictEqual([(await read([budget({ monthlyCapCalls: undefined })], [])).state, (await read([budget({ monthlyCapCalls: undefined })], [])).gauge], ['unknown', undefined]);
     });
 
@@ -112,7 +119,7 @@ describe('[RQT] the Reader\'s quota state', function () {
     const alert = (about, status, time, holdCode, direction = 'received') => ({ alertEventId: `${about}${status}${time}`, kind: 'task-status', hds: { kind: 'task-status', about, status, attempt: 1, ...(holdCode ? { holdCode } : {}) }, time, direction, from: null });
     const of = (alerts, o) => rq.fromConversation(alerts, { nowS: T, ...o });
     const daily = alert('d1', 'on-hold', T - 100, 'daily-limit');
-    assert.deepStrictEqual(of([daily]), { v: 1, state: 'limited', reason: 'daily-limit', what: ['picture'], until: MIDNIGHT, asOf: T - 100, version: T - 100 });
+    assert.deepStrictEqual(of([daily]), { v: 1, state: 'limited', reason: 'daily-limit', what: ['picture'], until: MIDNIGHT, asOf: T - 100, version: T - 100, derived: true });
     assert.deepStrictEqual(of([daily], { isChart: (a) => a === 'd1' }).what, ['chart']);
     assert.strictEqual(of([daily, alert('d1', 'reading', T - 50)]).state, 'unknown');
     assert.strictEqual(of([daily], { nowS: MIDNIGHT }).state, 'unknown');
