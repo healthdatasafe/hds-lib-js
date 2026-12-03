@@ -2,7 +2,7 @@
  * The standard conversation of a CMC relationship: questions, proposed values and answers between the person and a
  * contact (a doctor, the HDS Reader, a third party's service). data-model 4.22.0, `documentation/CONVERSATION.md`
  * (the wire contract, the source of truth for every rule named R1..R12 below) and `CUSTOM-FIELDS-AND-SYSTEM.md` (the
- * five alert kinds).
+ * six alert kinds).
  *
  * The items live on the person's account, in two children of the `explicitGrantOnly` root `conversation-items`, one
  * pair per relationship, created by her app:
@@ -50,7 +50,9 @@ export const CONVERSATION_ALERT_KINDS = {
   NOTICE: 'notice',
   QUESTION: 'question',
   PROPOSED_VALUES: 'proposed-values',
-  ANSWER: 'answer'
+  ANSWER: 'answer',
+  /** 4.75.0: what the contact can be asked in the relationship now, about no document (`serviceStateOf`, `readerQuota`). */
+  SERVICE_STATE: 'service-state'
 } as const;
 export type ConversationAlertKind = typeof CONVERSATION_ALERT_KINDS[keyof typeof CONVERSATION_ALERT_KINDS];
 
@@ -175,6 +177,12 @@ export function holdCodeOf (alert: { hds?: Record<string, any> } | null | undefi
   return h.holdCode;
 }
 
+/** `service-state` (data-model 4.75.0, CONVERSATION.md § What the contact can be asked now): its states, what waits, whose limit. */
+export const SERVICE_STATES = ['available', 'limited', 'paused'] as const;
+export type ServiceState = typeof SERVICE_STATES[number];
+export const SERVICE_WHATS = ['chart', 'picture'] as const;
+export const SERVICE_SCOPES = ['person', 'relationship', 'system'] as const;
+
 /** `proposed-value.status` values her app may offer to confirm; any other (or unknown, R8) is shown, not confirmable. */
 export const CONFIRMABLE_STATUSES: readonly string[] = ['clear', 'check'];
 
@@ -278,15 +286,34 @@ export const CONVERSATION_ALERT_HDS_SCHEMA = {
     alertBranch('notice', ['code'], { code: CODE, about: ID }),
     alertBranch('question', ['eventId', 'about'], { eventId: ID, about: ID }),
     alertBranch('proposed-values', ['about', 'count'], { about: ID, count: { type: 'integer', minimum: 1 } }),
-    alertBranch('answer', ['eventId', 'inReplyTo', 'about'], { eventId: ID, inReplyTo: ID, about: ID })
+    alertBranch('answer', ['eventId', 'inReplyTo', 'about'], { eventId: ID, inReplyTo: ID, about: ID }),
+    alertBranch('service-state', ['state', 'version'], {
+      state: { type: 'string', enum: [...SERVICE_STATES] },
+      reason: CODE,
+      what: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: [...SERVICE_WHATS] } },
+      scope: { type: 'string', enum: [...SERVICE_SCOPES] },
+      until: { type: 'integer', minimum: 0 },
+      version: { type: 'integer', minimum: 1, maximum: 9007199254740991 }
+    })
   ]
 };
 
-/** The issues of an alert's `hds` block: the published schema, plus `errorCode` MUST with `status: error`. */
+/**
+ * The issues of an alert's `hds` block: the published schema, plus the MUSTs it cannot say (§ What a writer MUST include):
+ * `errorCode` with `status: error`, `holdCode` and `progress` with their status, the fields of a `service-state` with its state.
+ */
 export function checkConversationAlertHds (hds: unknown): string[] {
   const issues = schemaIssues(CONVERSATION_ALERT_HDS_SCHEMA, hds, 'hds');
   const h = hds as Record<string, any> | null;
   if (h?.kind === 'task-status' && h.status === 'error' && h.errorCode == null) issues.push('hds: errorCode is required with status error');
+  // 4.75.0: what goes with which state; an outage (`busy`) is no limit
+  if (h?.kind === 'service-state') {
+    for (const k of ['what', 'until']) if (h[k] != null && h.state !== 'limited') issues.push(`hds: ${k} only with state limited`);
+    for (const k of ['reason', 'scope']) if (h[k] != null && h.state === 'available') issues.push(`hds: ${k} never with state available`);
+    if (h.reason === HOLD_CODES.BUSY) issues.push('hds: reason is never busy');
+    if (h.reason === HOLD_CODES.PAUSED && h.state !== 'paused') issues.push('hds: reason paused only with state paused');
+    if ((h.reason === HOLD_CODES.DAILY_LIMIT || h.reason === HOLD_CODES.MONTHLY_LIMIT) && h.state !== 'limited') issues.push(`hds: reason ${h.reason} only with state limited`);
+  }
   if (h?.kind === 'task-status' && h.holdCode != null && h.status !== 'on-hold') issues.push('hds: holdCode only with status on-hold');
   // 4.69.0: progress with reading only; grid-found carries total, rows-read done and total, done below total
   const p = h?.kind === 'task-status' ? h.progress : null;
@@ -314,7 +341,7 @@ export function buildConversationAlertContent (hds: Record<string, unknown>): Re
  * Pure part of `listConversationAlerts`: the conversation alerts, oldest first, a duplicate (two devices) kept once
  * per direction, keyed as CUSTOM-FIELDS-AND-SYSTEM.md says: `task-status` by (about, attempt, status, progress.step,
  * progress.done) (the last two from data-model 4.69.0), `notice` by (code, about), `question` and `answer` by eventId,
- * `proposed-values` by about (a wake-up). Of two alerts with one key, the latest by time is kept (4.69.0).
+ * `proposed-values` by about (a wake-up), `service-state` by version (4.75.0). Of two alerts with one key, the latest by time is kept (4.69.0).
  */
 export function parseConversationAlerts (events: Array<{ id: string; type: string; time?: number; content?: Record<string, any> | null }>): ConversationAlert[] {
   const kinds = new Set<string>(Object.values(CONVERSATION_ALERT_KINDS));
@@ -362,6 +389,7 @@ function alertKey (hds: Record<string, any>): string {
     case 'task-status': return ['task-status', hds.about, hds.attempt, hds.status, hds.progress?.step ?? '', hds.progress?.done ?? ''].join('|');
     case 'notice': return ['notice', hds.code, hds.about ?? ''].join('|');
     case 'proposed-values': return ['proposed-values', hds.about].join('|');
+    case 'service-state': return ['service-state', hds.version].join('|');
     default: return [hds.kind, hds.eventId].join('|');
   }
 }
@@ -376,6 +404,20 @@ export function taskStatusOf (alerts: ConversationAlert[], about: string, direct
   for (const a of alerts ?? []) {
     if (a.kind !== 'task-status' || a.direction !== direction || a.hds.about !== about) continue;
     if (best == null || a.time > best.time || (a.time === best.time && (a.hds.attempt ?? 0) > (best.hds.attempt ?? 0))) best = a;
+  }
+  return best;
+}
+
+/**
+ * What the contact last said it can be asked (4.75.0): the `service-state` of `direction` (default `received`) with the highest
+ * `version`, whatever the alerts' order and time. Null when none. Pass one relationship's alerts. Not a state by itself: how long
+ * it is trusted, and what a later hold says, is `readerQuota.fromConversation`.
+ */
+export function serviceStateOf (alerts: ReadonlyArray<ConversationAlert>, direction: 'sent' | 'received' = 'received'): ConversationAlert | null {
+  let best: ConversationAlert | null = null;
+  for (const a of alerts ?? []) {
+    if (a.kind !== 'service-state' || a.direction !== direction || !Number.isSafeInteger(a.hds.version)) continue;
+    if (best == null || a.hds.version > best.hds.version || (a.hds.version === best.hds.version && a.time > best.time)) best = a;
   }
   return best;
 }
@@ -3085,6 +3127,10 @@ const ALERT_TEXT: Record<ConversationAlertKind, { title: Record<string, string>;
   answer: {
     title: { en: 'Answer', fr: 'Réponse', es: 'Respuesta', it: 'Risposta', 'pt-BR': 'Resposta' },
     body: { en: 'The person answered.', fr: 'La personne a répondu.', es: 'La persona ha respondido.', it: 'La persona ha risposto.', 'pt-BR': 'A pessoa respondeu.' }
+  },
+  'service-state': {
+    title: { en: 'Service update', fr: 'État du service', es: 'Estado del servicio', it: 'Stato del servizio', 'pt-BR': 'Estado do serviço' },
+    body: { en: 'Your contact updated what it can do now.', fr: 'Votre contact a mis à jour ce qu\'il peut faire en ce moment.', es: 'Su contacto ha actualizado lo que puede hacer ahora.', it: 'Il suo contatto ha aggiornato ciò che può fare ora.', 'pt-BR': 'Seu contato atualizou o que pode fazer agora.' }
   }
 };
 

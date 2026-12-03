@@ -5,7 +5,8 @@
  * - `fetch`: the sessions server's `GET /state` (an application key), with its `ETag`; `partnerClient.state` for a partner;
  * - `fromEnvelope`: the `quota` every session answer carries;
  * - `fromManaged`: her month and a pause, from her own managed store (`:_managed:ai-budget`, `:_managed:ai-usage`);
- * - `fromConversation`: derived from the holds said about her documents in the Reader's conversation;
+ * - `fromConversation`: what the Reader last said in its conversation (the alert `service-state`, data-model 4.75.0), and the holds
+ *   said about her documents since;
  * - `merge`, `allows`: the worst of several, and whether an action is offered.
  *
  * Rules: nothing an app derives is ever `available`, only the engine says it, and it is trusted for `TRUST_S`; `unknown` (an old
@@ -14,7 +15,7 @@
  * a state it cannot have: it answers `unknown`.
  */
 import { HDSLibError } from '../errors.ts';
-import { HOLD_CODE_ORDER, HOLD_CODES, holdCodeOf, taskStatusOf } from '../cmc/conversation.ts';
+import { HOLD_CODE_ORDER, HOLD_CODES, SERVICE_SCOPES, SERVICE_STATES, SERVICE_WHATS, holdCodeOf, serviceStateOf, taskStatusOf } from '../cmc/conversation.ts';
 import type { ConversationAlert } from '../cmc/conversation.ts';
 
 export type QuotaStateName = 'available' | 'limited-soon' | 'limited' | 'paused' | 'unknown';
@@ -40,6 +41,8 @@ export interface QuotaState {
   gauge?: { unit: 'calls'; period: 'day' | 'month'; used: number; cap: number };
   /** Set here, never by the engine: worked out by the app from a hold said about a document (`fromConversation`). */
   derived?: true;
+  /** Set here, never by the engine: this source speaks for every limit (a `service-state`), `merge`. */
+  whole?: true;
   /** Set here, never by the engine: reasons this source proves are over, for a `derived` state (`merge`). */
   clears?: string[];
 }
@@ -51,8 +54,10 @@ export interface ReaderIntake { maxFileMB: number; maxImagePages: number; pictur
 export const CHART_CALLS_MIN = 20;
 /** How long a state of the sessions server is trusted without being confirmed (seconds). */
 export const TRUST_S = 60;
-/** How long a hold said in the conversation is, at most, while nothing else is said (seconds). */
+/** How long a hold, or a limit, said in the conversation is, at most, while nothing else is said (seconds). */
 export const HOLD_TRUST_S = 25 * 3600;
+/** How long `available` said in the conversation (a `service-state`) is trusted (seconds). */
+export const AVAILABLE_TRUST_S = 600;
 
 const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 
@@ -234,10 +239,35 @@ export async function fromManaged (connection: ManagedConnection, opts: { nowS?:
   }
 }
 
+/** A `service-state` as it stands now: past its trust, or a state this version does not know, `unknown`. */
+function fromServiceState (alert: ConversationAlert, nowS: number): QuotaState {
+  const h = alert.hds;
+  const state = (SERVICE_STATES as readonly unknown[]).includes(h.state) ? h.state as typeof SERVICE_STATES[number] : null;
+  if (state == null) return unknown(nowS);
+  const limiting = state !== 'available';
+  const what = state === 'limited' && Array.isArray(h.what) ? h.what.filter((w: unknown): w is QuotaWhat => (SERVICE_WHATS as readonly unknown[]).includes(w)) : [];
+  return current({
+    v: 1,
+    state,
+    ...(limiting && typeof h.reason === 'string' ? { reason: h.reason } : {}),
+    ...(limiting ? { what: what.length > 0 ? what : ['picture' as const] } : {}),
+    ...(limiting && (SERVICE_SCOPES as readonly unknown[]).includes(h.scope) ? { scope: h.scope as QuotaScope } : {}),
+    ...(state === 'limited' && count(h.until) ? { until: h.until } : {}),
+    // a device whose clock is behind: a state from the future is as fresh as now (`current`)
+    asOf: Math.floor(alert.time),
+    version: h.version,
+    whole: true
+    // a limit with its end is trusted until then (a month's), one without 25 h
+  }, { nowS, trustS: state === 'available' ? AVAILABLE_TRUST_S : state === 'limited' && count(h.until) ? Infinity : HOLD_TRUST_S });
+}
+
 /**
- * What the holds said in a Reader's conversation tell: her documents' latest statuses (received ones, or `direction`), an `on-hold`
- * with a limit's code under 25 h old. It can only say `limited` or `paused`, or nothing (`unknown`): a hold that ended (read, done,
- * another status) tells nothing, and a `daily-limit` past the day's end, or a `monthly-limit` past the month's, is over.
+ * What a Reader's conversation tells. Its `service-state` with the highest `version` (4.75.0), as long as it is trusted: the only
+ * one that can say `available`. And the holds said since: her documents' latest statuses (received ones, or `direction`), an
+ * `on-hold` with a limit's code, later than that state and under 25 h old, which can only say `limited` or `paused`: a hold that
+ * ended (read, done, another status) tells nothing, and a `daily-limit` past the day's end, or a `monthly-limit` past the month's,
+ * is over. The worst of both; nothing: `unknown`. A hold not later than the state never counts again, also once the state is no
+ * longer trusted. Its own trust is in it: `current` is not needed on what it returns, call it again as time passes.
  *
  * Pass the alerts of the Reader's relationship only. `isChart`: the documents the app knows are charts (a professional's checks):
  * a chart held proves nothing of a single page.
@@ -245,12 +275,15 @@ export async function fromManaged (connection: ManagedConnection, opts: { nowS?:
 export function fromConversation (alerts: ConversationAlert[], opts: { nowS?: number; isChart?: (about: string) => boolean; direction?: 'sent' | 'received' } = {}): QuotaState {
   const nowS = opts.nowS ?? nowSeconds();
   const direction = opts.direction ?? 'received';
-  let worst: QuotaState | null = null;
+  const service = serviceStateOf(alerts, direction);
+  const said0 = service == null ? null : fromServiceState(service, nowS);
+  let worst: QuotaState | null = said0 == null || said0.state === 'unknown' ? null : said0;
   const abouts = new Set((alerts ?? []).filter(a => a.kind === 'task-status' && a.direction === direction && typeof a.hds?.about === 'string').map(a => a.hds.about as string));
   for (const about of abouts) {
     const status = taskStatusOf(alerts, about, direction);
     const code = holdCodeOf(status);
     if (status == null || code == null || nowS - status.time >= HOLD_TRUST_S) continue;
+    if (service != null && status.time <= service.time) continue;
     if (code !== HOLD_CODES.DAILY_LIMIT && code !== HOLD_CODES.MONTHLY_LIMIT && code !== HOLD_CODES.PAUSED) continue;
     const until = code === HOLD_CODES.PAUSED ? null : nextReset(code === HOLD_CODES.MONTHLY_LIMIT ? 'month' : 'day', status.time);
     if (until != null && nowS >= until) continue;
@@ -298,7 +331,7 @@ function worseOf (a: QuotaState, b: QuotaState): QuotaState {
 
 /**
  * The worst of several sources: `paused`, then `limited`, then `limited-soon`, then `unknown`, then `available` (said only when every
- * source says it). A source that proves a reason over (`clears`: her month read and not spent) drops another's derived state for it.
+ * source says it, or by one that speaks for every limit while the others know nothing, `whole`). A source that proves a reason over (`clears`: her month read and not spent) drops another's derived state for it.
  * Each state is taken as it stands (`current`, its own trust): pass them through it first when they may be old. The gauge is the
  * first one found, whatever state wins.
  */
@@ -307,9 +340,10 @@ export function merge (states: ReadonlyArray<QuotaState | null | undefined>, opt
   const cleared = new Set(all.flatMap(s => s.clears ?? []));
   const left = all.map(s => (s.derived === true && s.state === 'limited' && s.reason != null && cleared.has(s.reason) ? unknown(s.asOf) : s));
   if (left.length === 0) return unknown(opts.nowS);
-  const worst = left.reduce(worseOf);
+  let worst = left.reduce(worseOf);
+  if (worst.state === 'unknown') worst = left.find(s => s.state === 'available' && s.whole === true) ?? worst;
   const gauge = all.find(s => s.gauge != null)?.gauge;
-  const { clears: _c, derived: _d, gauge: _g, ...said } = worst;
+  const { clears: _c, derived: _d, gauge: _g, whole: _w, ...said } = worst;
   return { ...said, ...(gauge == null ? {} : { gauge }) };
 }
 
