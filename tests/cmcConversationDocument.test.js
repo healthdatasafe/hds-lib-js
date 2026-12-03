@@ -73,7 +73,7 @@ function account () {
           .filter(e => !params.types || params.types.includes(e.type))
           .filter(e => params.fromTime == null || e.time >= params.fromTime)
           .filter(e => params.toTime == null || e.time <= params.toTime)
-          .filter(e => (params.clientData ?? []).every(f => atPath(e.clientData, f.path) === f.eq))
+          .filter(e => (params.clientData ?? []).every(f => 'exists' in f ? (atPath(e.clientData, f.path) !== undefined) === f.exists : atPath(e.clientData, f.path) === f.eq))
           .map(e => structuredClone(e)).slice(params.skip ?? 0, (params.skip ?? 0) + (params.limit ?? Infinity)));
       case 'accesses.get':
         return out('accesses', []);

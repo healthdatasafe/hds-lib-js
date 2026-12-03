@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [2.110.0] - 2026-12-03
+
+### Changed (plan 128: a page about one document loaded in a few requests, not every page of the relationship)
+
+- **`cmcConversation.listConversationItems` asks the platform for a document's items** when given `about`: an
+  `events.get` content query on `clientData.related.<about>` (`exists`, R1: every conversation item carries it), so a
+  document is one request instead of every page of the relationship's two children (open-pryv content queries; a
+  platform that refuses them, `invalid-parameters-format` or `invalid-operation`, is read whole and filtered here as
+  before, and not asked again on that connection). Every per-document function that reads the conversation
+  (`acceptProposedValues`, `answerQuestion`, `answerProposedValues`, `autoConfirmIdentity`, `autoMarkDuplicates`,
+  `acceptProposedDocument`, `skipProposedDocument`, `autoSettleProposedDocuments`, `removeNotes`, …) reads this way. The
+  items are those a whole read gives for the document, provided its items follow R1: one written without
+  `clientData.related.<about>` (an R1 breach, no hds-lib writer does it) is no longer read on a platform with content
+  queries.
+- **New option `abouts`** (`listConversationItems(connection, streams, { abouts: [id, …] })`): those documents' items,
+  one query per document, the queries together (`about` and `abouts` together: the union; `abouts: []`: none, no
+  request).
+- **Pages of 1000** (was 500); after the first page, the next four are asked together, and an event repeated across
+  pages (a write moving a boundary) is kept once.
+- **`autoMarkDuplicates` reads her events by range:** the days of one stream at most a week apart are read in one
+  `events.get` (every page), the ranges together; each day is still compared on its own window (the day − 14 h to the
+  day + 36 h). Before: one request per stream and day, one after the other, each its newest 500 events only (a day with
+  more of her events on one stream now has them all compared). Test `[CNVX5d]`.
+- Tests `[CNV48]` (pages), `[CNV48b]` (`about`, `abouts`: the items of a whole read), `[CNV48c]` (a platform without
+  content queries). The conversation test accounts filter `clientData` conditions (`exists`, `eq`) as the platform does,
+  so every conversation test now reads through the content query.
+- Synthetic check page (3,040 items over 8 documents, 400 alerts, 800 ms a request, hds-forms-js
+  `useDocumentConversations` with `abouts: [one document]`, 0.82.0): 62 requests / 49.8 s before, 7 / 4.1 s after;
+  every document (no `abouts`): 17 / 10.5 s. The shown document's conversation is the same.
+
 ## [2.109.0] - 2026-12-03
 
 ### Changed (data-model 4.73.2, CONVERSATION.md § A dated grid, "A day handed back"; plan 128) — signature change

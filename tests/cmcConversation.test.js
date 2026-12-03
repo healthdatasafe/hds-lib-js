@@ -83,10 +83,15 @@ function account ({ streams = [], events = [], accesses = [], tokenType = 'perso
       case 'accesses.get':
         return out('accesses', accesses);
       case 'events.get': {
+        // open-pryv content queries (`clientData` conditions, `exists` / `eq`); an older platform refuses the parameter
+        if (params.clientData != null && state.contentQueries === false) throw apiError('invalid-parameters-format');
+        const at = (obj, path) => path.split('.').reduce((o, k) => (o != null && typeof o === 'object' && Object.hasOwn(o, k) ? o[k] : undefined), obj);
+        const meets = (e) => (params.clientData ?? []).every(c => 'exists' in c ? (at(e.clientData, c.path) !== undefined) === c.exists : at(e.clientData, c.path) === c.eq);
         const inTree = (id) => params.streams.includes(id) || params.streams.some(p => state.streams.find(s => s.id === id)?.parentId === p);
         return out('events', [...state.events.values()]
           .filter(e => params.state === 'all' || !e.trashed)
           .filter(e => e.streamIds.some(inTree))
+          .filter(meets)
           .filter(e => !params.types || params.types.includes(e.type))
           .filter(e => params.fromTime == null || e.time >= params.fromTime)
           .filter(e => params.toTime == null || e.time <= params.toTime)
@@ -1004,8 +1009,55 @@ describe('[CNV] cmcConversation', function () {
       const { person, streams } = await setup();
       const many = Array.from({ length: 1200 }, (_, i) => pv('c' + i));
       await cv.writeProposedValues(person, streams, DOC, many);
+      person.calls.length = 0;
       assert.strictEqual((await cv.listConversationItems(person, streams, { about: DOC })).length, 1200);
-      assert.ok(person.calls.filter(c => c.method === 'events.get' && c.params.types?.[0] === 'message/hds-conversation-v1').length >= 3);
+      assert.strictEqual((await cv.listConversationItems(person, streams)).length, 1200);
+      const reads = person.calls.filter(c => c.method === 'events.get' && c.params.types?.[0] === 'message/hds-conversation-v1');
+      // 2.110.0: 1000 a page, the first alone, then 4 together
+      assert.deepStrictEqual(reads.map(c => c.params.skip), [0, 1000, 2000, 3000, 4000, 0, 1000, 2000, 3000, 4000]);
+    });
+
+    it('[CNV48b] 2.110.0: one document, or several (`abouts`), asked of the platform by clientData.related (R1): the items a whole read gives', async () => {
+      const { person, streams, rel: r } = await setup();
+      const D2 = 'ckdoc0000002';
+      await cv.writeProposedValues(person, streams, DOC, [pv('c1'), pv('c2')]);
+      await cv.writeProposedValues(person, streams, D2, [pv('c3', { about: D2 })]);
+      await cv.writeQuestion(person, streams, { kind: 'question', about: D2, code: 'which-unit', candidateId: 'c3', options: ['ug/L'] });
+      await cv.answerProposedValues(person, r, { about: DOC, candidateIds: ['c1'], action: 'skip', shownAt: person.clock });
+      const whole = await cv.listConversationItems(person, streams);
+      assert.deepStrictEqual(new Set(whole.map(i => i.about)), new Set([DOC, D2]));
+      assert.ok(whole.some(i => i.kind === 'answer'));
+      person.calls.length = 0;
+      assert.deepStrictEqual(await cv.listConversationItems(person, streams, { about: DOC }), whole.filter(i => i.about === DOC));
+      assert.deepStrictEqual(person.calls.map(c => c.params.clientData), [[{ path: `related.${DOC}`, exists: true }]]);
+      person.calls.length = 0;
+      assert.deepStrictEqual(await cv.listConversationItems(person, streams, { abouts: [DOC, D2] }), whole);
+      assert.deepStrictEqual(person.calls.map(c => c.params.clientData[0].path).sort(), [`related.${DOC}`, `related.${D2}`]);
+      assert.deepStrictEqual(await cv.listConversationItems(person, streams, { about: DOC, abouts: [D2] }), whole);
+      person.calls.length = 0;
+      assert.deepStrictEqual(await cv.listConversationItems(person, streams, { abouts: [] }), []);
+      assert.strictEqual(person.calls.length, 0);
+    });
+
+    it('[CNV48c] 2.110.0: a platform without content queries is read whole and filtered here, then never asked again', async () => {
+      const { person, streams } = await setup();
+      const D2 = 'ckdoc0000002';
+      await cv.writeProposedValues(person, streams, DOC, [pv('c1')]);
+      await cv.writeProposedValues(person, streams, D2, [pv('c3', { about: D2 })]);
+      const whole = await cv.listConversationItems(person, streams);
+      person.contentQueries = false;
+      person.calls.length = 0;
+      assert.deepStrictEqual(await cv.listConversationItems(person, streams, { about: D2 }), whole.filter(i => i.about === D2));
+      assert.strictEqual(person.calls.filter(c => c.params.clientData != null).length, 1);
+      person.calls.length = 0;
+      assert.deepStrictEqual(await cv.listConversationItems(person, streams, { abouts: [DOC] }), whole.filter(i => i.about === DOC));
+      assert.strictEqual(person.calls.filter(c => c.params.clientData != null).length, 0);
+      // an id no clientData path can name: read whole
+      const other = account();
+      other.events = person.events;
+      other.streams = person.streams;
+      assert.deepStrictEqual(await cv.listConversationItems(other, streams, { about: 'not.an.id' }), []);
+      assert.strictEqual(other.calls.filter(c => c.params.clientData != null).length, 0);
     });
   });
 
