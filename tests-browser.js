@@ -29906,8 +29906,12 @@ function isUndatedGridValue(content) {
 }
 /** Her `confirm` answers to a `which-row-date` that count (not void, R3: given after the question's last change), their `time`s. */
 function confirmedRowDays(conv, q) {
-    return conv.answers.filter(a => a.content.inReplyTo === q.item.id && a.content.action === 'confirm' && !(q.item.modified > a.created) &&
-        typeof a.content.time === 'number' && a.content.timePrecision === 'day').map(a => a.content.time);
+    return conv.answers.filter(a => isCountingRowConfirm(q, a)).map(a => a.content.time);
+}
+/** Whether an answer is her `confirm` on a `which-row-date` that counts (not void, R3), with its day. */
+function isCountingRowConfirm(q, a) {
+    return a.content.inReplyTo === q.item.id && a.content.action === 'confirm' && !(q.item.modified > a.created) &&
+        typeof a.content.time === 'number' && a.content.timePrecision === 'day';
 }
 const isoDay = (t) => new Date(t * 1000).toISOString().slice(0, 10);
 const dayOffset = (day, n) => new Date(Date.parse(day + 'T12:00:00Z') + n * DAY * 1000).toISOString().slice(0, 10);
@@ -31067,10 +31071,17 @@ async function writeQuestion(personConnection, streams, content) {
 /**
  * 4.66.0, § A dated grid, a day handed back: the contact rewrites a `which-row-date` in place, its content unchanged, so
  * her `confirm` on it is void (R3: the question was modified after the answer) and the question waits again. Only a
- * `which-row-date` of the document on the `received` child, and only while a `confirm` of hers on it counts. Returns
- * false (nothing written) when there is no such answer to hand back.
+ * `which-row-date` of the document on the `received` child. `judged.answerId` is her answer on it the contact read and
+ * could not keep (2.109.0, required): the contact rewrites only after reading her latest answer on the question
+ * (data-model 4.73.2), so the conversation is read again here and the rewrite is refused (`invalid-item`) when that
+ * answer is not hers on this question or a later answer of hers on it exists (she answered again since the contact
+ * read: the contact reads the row again instead of voiding an answer it never judged). Returns false (nothing written)
+ * when the judged answer is not a `confirm` that counts (void already, or another action): nothing to hand back.
  */
-async function rewriteQuestion(personConnection, streams, about, questionId, mismatches) {
+async function rewriteQuestion(personConnection, streams, about, questionId, judged, mismatches) {
+    const answerId = judged?.answerId;
+    if (typeof answerId !== 'string' || answerId === '')
+        throw new errors_ts_1.HDSLibError('rewriteQuestion: judged.answerId is required (her answer the contact read)', { reason: 'invalid-item', questionId });
     const items = await listConversationItems(personConnection, streams, { about });
     const conv = conversationOf(items, about);
     if (conv.identity === 'not-mine')
@@ -31080,7 +31091,14 @@ async function rewriteQuestion(personConnection, streams, about, questionId, mis
         throw new errors_ts_1.HDSLibError('rewriteQuestion: not a question of the document on the received child', { reason: 'invalid-item', questionId });
     if (q.code !== exports.QUESTION_CODES.WHICH_ROW_DATE)
         throw new errors_ts_1.HDSLibError('rewriteQuestion: only a which-row-date is handed back', { reason: 'invalid-item', questionId });
-    if (confirmedRowDays(conv, q).length === 0)
+    const onIt = conv.answers.filter(a => a.content.inReplyTo === q.item.id);
+    const answer = onIt.find(a => a.id === answerId);
+    if (answer == null)
+        throw new errors_ts_1.HDSLibError('rewriteQuestion: the judged answer is not an answer on the question', { reason: 'invalid-item', questionId, answerId });
+    const newer = onIt.filter(a => a.id !== answerId && a.created >= answer.created).map(a => a.id);
+    if (newer.length > 0)
+        throw new errors_ts_1.HDSLibError('rewriteQuestion: she answered again since the judged answer; read her latest answer first', { reason: 'invalid-item', questionId, answerId, newer });
+    if (!isCountingRowConfirm(q, answer))
         return false;
     // 4.69.0: the content unchanged but for `context.mismatches`, set to the boxes whose written date disagrees, or left out
     const { mismatches: _old, ...context } = (q.item.content.context ?? {});
@@ -33091,8 +33109,7 @@ async function holdsEvents(connection, streamId) {
 }
 /**
  * Delete a share child with `mergeEventsWithParent: false`: its documents lose its id and keep `documents`. The first
- * call trashes the stream, the second deletes it; the API takes the boolean `mergeEventsWithParent` (pryv's typings
- * say `mergeEventsWithParents`, a string).
+ * call trashes the stream, the second deletes it.
  */
 async function deleteShareStream(connection, streamId) {
     for (let i = 0; i < 2; i++) {
@@ -57473,24 +57490,24 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [{ ...value(5), proposal: { ...proposal(null), clientData: { hdsTimePrecision: 'day' } } }]), /no hdsTimePrecision/);
     // dated before her confirm: refused
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02'))]), /not confirmed/);
-    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-02'), timePrecision: 'day', shownAt: person.clock });
+    const a1 = (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-02'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
     // her day is box 2's: box 3 is 2026-09-03
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(3, 1, noon('2026-09-02'))]), /by its column/);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02')), value(3, 1, noon('2026-09-03'))])).created.length, 2);
     let rows = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(await conv());
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([rows[0].state, rows[0].day], ['dated', '2026-09-02']);
     // handed back: her answer void, the question open again, state day-not-kept
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }), true);
     const c = await conv();
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.questions[0].state, 'open');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.questions[0].item.content, { ...rowDate(1, 2) });
     // nothing to hand back any more
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }), false);
     rows = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(c);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([rows[0].state, rows[0].notKeptDay], ['day-not-kept', '2026-09-02'], 'handed back, whatever values are still there');
     // only a which-row-date
     const q0 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { kind: 'question', about: DOC, code: 'is-this-yours' });
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q0), /only a which-row-date/);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q0, { answerId: a1 }), /only a which-row-date/);
   });
 
   it('[CNVW9] 4.69.0: a row\'s printedDate; a handed-back day with its mismatches, shown while her voided confirm is the latest; mismatch on a not-read box only', async () => {
@@ -57498,9 +57515,9 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     const printedDate = { dayOfMonth: 27, month: 10 };
     const q1 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(1, 2), context: { ...box(2), printedDate } });
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(2, 1), context: { ...box(1, 2), printedDate: { ...printedDate, year: 2026 } } }), 'never a year');
-    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-29'), timePrecision: 'day', shownAt: person.clock });
+    const a1 = (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-29'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
     const mismatches = [{ column: 2, printedDate, day: '2026-09-29' }];
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, mismatches), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }, mismatches), true);
     let c = await conv();
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.questions[0].item.content.context, { ...box(2), printedDate, mismatches }, 'the content unchanged but for mismatches');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.questions[0].state, 'open');
@@ -57531,6 +57548,38 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, ask));
     // a which-row-date is not concerned
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, rowDate(1)));
+  });
+
+  it('[CNVW16] 2.109.0 (4.73.2): rewriteQuestion hands back only her latest answer, the one the contact read', async () => {
+    const { person, rel, streams, conv } = await setup();
+    const refused = (re) => (e) => e.innerObject?.reason === 'invalid-item' && re.test(e.message);
+    const q1 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(1, 2) });
+    const confirm = async (day) => (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon(day), timePrecision: 'day', shownAt: person.clock })).answerEventId;
+    // no answer on the question: nothing the contact could have judged
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: 'ev-none' }), refused(/not an answer on the question/));
+    // the judged answer is required
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1), refused(/judged.answerId is required/));
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, [{ column: 2, printedDate: { dayOfMonth: 1, month: 9 }, day: '2026-09-02' }]), refused(/judged.answerId is required/), 'mismatches in the place of judged');
+    // her only answer, judged: written
+    const a1 = await confirm('2026-09-02');
+    const q2 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(2, 2) });
+    const b1 = (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q2, action: 'confirm', time: noon('2026-09-03'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q2, { answerId: b1 }), true);
+    // an answer on another question is not one on this one
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: b1 }), refused(/not an answer on the question/));
+    // she changes the day: the older answer judged while a newer exists, refused, the question untouched
+    const a2 = await confirm('2026-09-05');
+    const before = (await conv()).questions.find((q) => q.item.id === q1).item;
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }), refused(/answered again since the judged answer/));
+    const after = (await conv()).questions.find((q) => q.item.id === q1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(after.item.modified, before.modified, 'nothing written');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notStrictEqual(after.state, 'open', 'her newer answer still counts');
+    // her latest answer, judged: written, the question waits again
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: a2 }), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await conv()).questions.find((q) => q.item.id === q1).state, 'open');
+    // a skip after it: the voided confirm is no longer her latest answer
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'skip', shownAt: person.clock });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: a2 }), refused(/answered again/));
   });
 });
 
