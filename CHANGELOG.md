@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.111.0] - 2026-12-03
+
+### Fixed (plan 128: alerts beyond 500)
+
+- **`cmcConversation.listConversationAlerts` reads every alert**, page after page as `listConversationItems` does (1000
+  a page, the first alone, then four together, each alert once, the platform's order kept). Before, one request of the
+  newest 500: past 500 alerts on a collectors stream, an older `task-status` or notice was silently left out (a
+  document's state read from an earlier status, a notice about no document lost). Every caller that passes no `limit`
+  gets them all (`useDocumentConversations`, `removeNotes`, the engines).
+- `limit` keeps its meaning: one request of that many, the newest. New option `modifiedSince` (seconds), beside
+  `fromTime`, for a caller that only needs the recent alerts; neither is set by default.
+- Test `[CNV10p]`: 1,200 alerts, a `task-status` and a notice returned after the first 1,197 still parsed; `limit` one
+  request; `fromTime` / `modifiedSince` passed on.
+
 ## [2.110.0] - 2026-12-03
 
 ### Changed (plan 128: a page about one document loaded in a few requests, not every page of the relationship)
