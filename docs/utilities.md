@@ -254,6 +254,12 @@ await cmcHandOver.handOverProposedValues(null, null, {
 await checks.close(draft.session);
 ```
 
+- A file with several documents (two reports in one PDF): `openCheck` reads the first, `draft.severalDocuments.documents` lists them
+  all (`status`, `wouldHold` when a picture would wait). `await checks.read(session, documentId, source)` reads another,
+  `checks.check(session, documentId)` is its draft, `answer` names it; each has its own `att-<documentId>` and its own hand-over.
+  Always the `source` the check was opened with (`bad-request` else); `document-changed`: open a new check.
+- `answer` ending `needs-document` goes on by itself, once, through `source`; still `needs-document`, her answers are kept and
+  `checks.read` goes on later (`busy`, `rate-limited`: not now).
 - `sessionClient({ baseUrl, key })`: the session API with an application key: `open(profile)`, `submit(session, { bytes,
   mediaType })`, `read`, `draft`, `answer`, `identify`, `settleIdentity`, `status`, `close`.
 - A verb that starts a step (`openCheck`, `answer`, `read`, `submit` again, `settleIdentity`) polls the draft every
