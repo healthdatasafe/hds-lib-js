@@ -35732,7 +35732,8 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
-exports.readerSession = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
+exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
+exports.readerSession = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -35874,6 +35875,8 @@ const correctionIds = __importStar(__webpack_require__(/*! ./cmc/correctionIds.j
 const correctionStreams = __importStar(__webpack_require__(/*! ./cmc/correctionStreams.js */ "./ts/cmc/correctionStreams.ts"));
 const appDescription = __importStar(__webpack_require__(/*! ./appDescription.js */ "./ts/appDescription.ts"));
 exports.appDescription = appDescription;
+const readerQuota = __importStar(__webpack_require__(/*! ./reader/quota.js */ "./ts/reader/quota.ts"));
+exports.readerQuota = readerQuota;
 const readerSession = __importStar(__webpack_require__(/*! ./reader/session.js */ "./ts/reader/session.ts"));
 exports.readerSession = readerSession;
 const researchEligibility = __importStar(__webpack_require__(/*! ./research/eligibility.js */ "./ts/research/eligibility.ts"));
@@ -35986,6 +35989,7 @@ const HDSLib = {
     appDescription,
     researchEligibility,
     researchRelationship,
+    readerQuota,
     readerSession
 };
 exports["default"] = HDSLib;
@@ -36251,6 +36255,306 @@ exports.delegation = _delegation;
 
 /***/ },
 
+/***/ "./ts/reader/quota.ts"
+/*!****************************!*\
+  !*** ./ts/reader/quota.ts ***!
+  \****************************/
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.HOLD_TRUST_S = exports.TRUST_S = exports.CHART_CALLS_MIN = void 0;
+exports.unknown = unknown;
+exports.parse = parse;
+exports.current = current;
+exports.newer = newer;
+exports.fromEnvelope = fromEnvelope;
+exports.fetchState = fetchState;
+exports.fetch = fetchState;
+exports.nextReset = nextReset;
+exports.fromManaged = fromManaged;
+exports.fromConversation = fromConversation;
+exports.merge = merge;
+exports.allows = allows;
+/**
+ * The Reader's quota state for an app (plan 128 phase Q, hds-reader-engine README § Sessions server): what may be asked of the
+ * Reader now, so that an app does not offer what would only wait. One vocabulary whatever it comes from:
+ *
+ * - `fetch`: the sessions server's `GET /state` (an application key), with its `ETag`; `partnerClient.state` for a partner;
+ * - `fromEnvelope`: the `quota` every session answer carries;
+ * - `fromManaged`: her month and a pause, from her own managed store (`:_managed:ai-budget`, `:_managed:ai-usage`);
+ * - `fromConversation`: derived from the holds said about her documents in the Reader's conversation;
+ * - `merge`, `allows`: the worst of several, and whether an action is offered.
+ *
+ * Rules: nothing an app derives is ever `available`, only the engine says it, and it is trusted for `TRUST_S`; `unknown` (an old
+ * engine, no answer, an expired state) offers the actions and claims nothing: the server stays the authority and holds or refuses
+ * as before. A PDF is always allowed: one with a text layer is never limited, and only its bytes tell. No function here throws for
+ * a state it cannot have: it answers `unknown`.
+ */
+const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
+const conversation_ts_1 = __webpack_require__(/*! ../cmc/conversation.js */ "./ts/cmc/conversation.ts");
+/** The fewest calls a chart is read with (hds-reader-engine `src/quota.ts`): under it, no chart is read. */
+exports.CHART_CALLS_MIN = 20;
+/** How long a state of the sessions server is trusted without being confirmed (seconds). */
+exports.TRUST_S = 60;
+/** How long a hold said in the conversation is, at most, while nothing else is said (seconds). */
+exports.HOLD_TRUST_S = 25 * 3600;
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+/** Nothing known: the actions are offered, nothing is claimed. */
+function unknown(nowS = nowSeconds()) {
+    return { v: 1, state: 'unknown', asOf: nowS, version: 0 };
+}
+const STATES = ['available', 'limited-soon', 'limited', 'paused', 'unknown'];
+const WHATS = ['chart', 'picture', 'all'];
+const SCOPES = ['person', 'relationship', 'application', 'system'];
+const count = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+/** A state as the engine says it, read tolerantly: one this version does not know is `unknown`. */
+function parse(x, nowS = nowSeconds()) {
+    const q = x;
+    if (q == null || typeof q !== 'object' || q.v !== 1 || !STATES.includes(q.state))
+        return unknown(nowS);
+    const what = Array.isArray(q.what) ? q.what.filter((w) => typeof w === 'string' && WHATS.includes(w)) : [];
+    const g = q.gauge;
+    return {
+        v: 1,
+        state: q.state,
+        ...(typeof q.reason === 'string' ? { reason: q.reason } : {}),
+        ...(what.length > 0 ? { what } : {}),
+        ...(SCOPES.includes(q.scope) ? { scope: q.scope } : {}),
+        ...(count(q.until) ? { until: q.until } : {}),
+        asOf: count(q.asOf) ? q.asOf : nowS,
+        version: count(q.version) ? q.version : 0,
+        ...(g != null && g.unit === 'calls' && (g.period === 'day' || g.period === 'month') && count(g.used) && count(g.cap) && g.cap > 0
+            ? { gauge: { unit: 'calls', period: g.period, used: g.used, cap: g.cap } }
+            : {})
+    };
+}
+/**
+ * The state as it stands now: past its `until`, or not confirmed for `trustS` (default `TRUST_S`; a state of `fromConversation`
+ * takes `HOLD_TRUST_S`), it is `unknown`, never `available`.
+ */
+function current(state, opts = {}) {
+    const nowS = opts.nowS ?? nowSeconds();
+    if (state == null || state.state === 'unknown')
+        return state ?? unknown(nowS);
+    if (state.until != null && nowS >= state.until)
+        return unknown(nowS);
+    // a device whose clock is behind the server's: a state from the future is as fresh as now
+    if (nowS - state.asOf > (opts.trustS ?? exports.TRUST_S))
+        return unknown(nowS);
+    return state;
+}
+/** Of two states of one source, the newer (a lower version is dropped; the same one is the later confirmation). */
+function newer(before, next) {
+    return before != null && next.state !== 'unknown' && before.version > next.version ? before : next;
+}
+/** The `quota` of a session's answer (`Envelope.quota`); none (an older engine, `close`): `unknown`. */
+function fromEnvelope(envelope, opts = {}) {
+    const nowS = opts.nowS ?? nowSeconds();
+    // said now: the server's clock does not age it
+    const q = parse(envelope?.quota, nowS);
+    return { ...q, asOf: nowS };
+}
+/**
+ * `GET /state` of the sessions server. Poll it every 30 to 60 s while its state is shown (304 while nothing changes). Never throws
+ * for an answer it cannot have: the previous state while trusted, else `unknown`, with `error`.
+ */
+async function fetchState(o) {
+    if (typeof o?.baseUrl !== 'string' || o.baseUrl === '' || typeof o.key !== 'string' || o.key === '')
+        throw new errors_ts_1.HDSLibError('readerQuota: baseUrl and key are required', { reason: 'bad-options' });
+    const nowS = o.nowS ?? nowSeconds();
+    const prev = o.previous ?? null;
+    const without = (error, retryAfterS) => {
+        const quota = current(prev?.quota, { nowS });
+        return {
+            quota,
+            ...(prev?.intake === undefined ? {} : { intake: prev.intake }),
+            // the ETag names a state still held: without it the next answer is whole (a 304 would keep `unknown`)
+            ...(prev?.etag === undefined || quota !== prev.quota ? {} : { etag: prev.etag }),
+            error,
+            ...(retryAfterS === undefined ? {} : { retryAfterS })
+        };
+    };
+    let res;
+    try {
+        res = await (o.fetch ?? globalThis.fetch)(o.baseUrl.replace(/\/+$/, '') + '/state', { headers: { authorization: `Bearer ${o.key}`, ...(prev?.etag === undefined ? {} : { 'if-none-match': prev.etag }) } });
+    }
+    catch {
+        return without('unreachable');
+    }
+    if (res.status === 304 && prev != null) {
+        const { error: _e, retryAfterS: _r, ...kept } = prev;
+        return { ...kept, quota: { ...prev.quota, asOf: nowS } };
+    }
+    let json = null;
+    try {
+        json = await res.json();
+    }
+    catch {
+        json = null;
+    }
+    if (!res.ok || json?.quota == null) {
+        const wait = Number(res.headers?.get?.('retry-after'));
+        return without(typeof json?.error?.id === 'string' ? json.error.id : 'unexpected-response', res.status === 429 && wait > 0 ? wait : undefined);
+    }
+    const etag = res.headers?.get?.('etag');
+    const i = json.intake;
+    const intake = i != null && [i.maxFileMB, i.maxImagePages, i.pictureMinLongPx, i.pictureMinShortPx].every(count) ? i : undefined;
+    return { quota: { ...parse(json.quota, nowS), asOf: nowS }, ...(intake === undefined ? {} : { intake }), ...(etag == null ? {} : { etag }) };
+}
+// ---- derived: her managed store, her conversation ---- //
+/** The next 00:00 UTC, or the next 1st of the month, in seconds. */
+function nextReset(period, nowS) {
+    const d = new Date(nowS * 1000);
+    return (period === 'day' ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) : Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)) / 1000;
+}
+const SERVICE = 'hds-reader';
+const BUDGET = { stream: ':_managed:ai-budget', type: 'budget/ai-v1' };
+const USAGE = { stream: ':_managed:ai-usage', type: 'usage/ai-v1' };
+/**
+ * Her month and a pause, from her own account's managed store (data-model AI-USAGE.md: the latest `budget/ai-v1` of `hds-reader`,
+ * and each writer's latest `monthToDate` of the UTC month, summed). With her personal token (a delegate's too, as the platform
+ * rules it); another access, an account with no managed store, or a store that does not answer: `unknown`.
+ *
+ * `paused`, or `limited` / `monthly-limit` with `until` the 1st; else `unknown` (a day cap or the kill switch may still hold), with
+ * `clears: ['monthly-limit']`. Her month is the `gauge` when she has a cap.
+ */
+async function fromManaged(connection, opts = {}) {
+    const nowS = opts.nowS ?? nowSeconds();
+    const period = new Date(nowS * 1000).toISOString().slice(0, 7);
+    const monthStart = Date.parse(period + '-01T00:00:00Z') / 1000;
+    const events = async (params) => {
+        const res = await connection.api([{ method: 'events.get', params }]);
+        const r = res?.[0];
+        if (r == null || r.error != null || !Array.isArray(r.events))
+            throw new Error('managed store');
+        return r.events;
+    };
+    try {
+        const budget = (await events({ streams: [BUDGET.stream], types: [BUDGET.type], limit: 50 })).find(e => e?.content?.service === SERVICE)?.content;
+        if (budget == null)
+            return unknown(nowS);
+        const base = { v: 1, asOf: nowS, version: nowS };
+        const latest = new Map();
+        for (let skip = 0; skip < 2000; skip += 200) {
+            const page = await events({ streams: [USAGE.stream], types: [USAGE.type], fromTime: monthStart, limit: 200, skip });
+            for (const e of page) {
+                const c = e?.content;
+                if (c?.service === SERVICE && c.period === period && typeof c.writer === 'string' && !latest.has(c.writer))
+                    latest.set(c.writer, count(c.monthToDate?.calls) ? c.monthToDate.calls : 0);
+            }
+            // the two writers of hds-reader (AI-USAGE.md § Registered codes): no need to go on once both are found
+            if (page.length < 200 || latest.size >= 2)
+                break;
+        }
+        const used = [...latest.values()].reduce((a, b) => a + b, 0);
+        const cap = Number.isInteger(budget.monthlyCapCalls) && budget.monthlyCapCalls >= 0 ? budget.monthlyCapCalls : null;
+        const gauge = cap === null || cap === 0 ? {} : { gauge: { unit: 'calls', period: 'month', used, cap } };
+        if (budget.active !== true)
+            return { ...base, state: 'paused', reason: conversation_ts_1.HOLD_CODES.PAUSED, what: ['picture'], scope: 'person', ...gauge };
+        if (cap !== null && cap - used < exports.CHART_CALLS_MIN) {
+            const never = used < cap && cap < exports.CHART_CALLS_MIN;
+            return { ...base, state: 'limited', what: cap - used < 1 ? ['picture'] : ['chart'], scope: 'person', ...(never ? {} : { reason: conversation_ts_1.HOLD_CODES.MONTHLY_LIMIT, ...(cap === 0 ? {} : { until: nextReset('month', nowS) }) }), ...gauge };
+        }
+        return { ...base, state: 'unknown', ...gauge, clears: [conversation_ts_1.HOLD_CODES.MONTHLY_LIMIT] };
+    }
+    catch {
+        return unknown(nowS);
+    }
+}
+/**
+ * What the holds said in a Reader's conversation tell: her documents' latest statuses (received ones, or `direction`), an `on-hold`
+ * with a limit's code under 25 h old. It can only say `limited` or `paused`, or nothing (`unknown`): a hold that ended (read, done,
+ * another status) tells nothing, and a `daily-limit` past the day's end, or a `monthly-limit` past the month's, is over.
+ *
+ * Pass the alerts of the Reader's relationship only. `isChart`: the documents the app knows are charts (a professional's checks):
+ * a chart held proves nothing of a single page.
+ */
+function fromConversation(alerts, opts = {}) {
+    const nowS = opts.nowS ?? nowSeconds();
+    const direction = opts.direction ?? 'received';
+    let worst = null;
+    const abouts = new Set((alerts ?? []).filter(a => a.kind === 'task-status' && a.direction === direction && typeof a.hds?.about === 'string').map(a => a.hds.about));
+    for (const about of abouts) {
+        const status = (0, conversation_ts_1.taskStatusOf)(alerts, about, direction);
+        const code = (0, conversation_ts_1.holdCodeOf)(status);
+        if (status == null || code == null || nowS - status.time >= exports.HOLD_TRUST_S)
+            continue;
+        if (code !== conversation_ts_1.HOLD_CODES.DAILY_LIMIT && code !== conversation_ts_1.HOLD_CODES.MONTHLY_LIMIT && code !== conversation_ts_1.HOLD_CODES.PAUSED)
+            continue;
+        const until = code === conversation_ts_1.HOLD_CODES.PAUSED ? null : nextReset(code === conversation_ts_1.HOLD_CODES.MONTHLY_LIMIT ? 'month' : 'day', status.time);
+        if (until != null && nowS >= until)
+            continue;
+        const chart = code !== conversation_ts_1.HOLD_CODES.PAUSED && opts.isChart?.(about) === true;
+        const said = {
+            v: 1,
+            state: code === conversation_ts_1.HOLD_CODES.PAUSED ? 'paused' : 'limited',
+            reason: code,
+            what: [chart ? 'chart' : 'picture'],
+            ...(code === conversation_ts_1.HOLD_CODES.MONTHLY_LIMIT ? { scope: 'person' } : {}),
+            ...(until == null ? {} : { until }),
+            asOf: Math.floor(status.time),
+            version: Math.floor(status.time),
+            derived: true
+        };
+        worst = worst == null ? said : worseOf(worst, said);
+    }
+    return worst ?? unknown(nowS);
+}
+// ---- several, and what to offer ---- //
+const covers = (s, what) => {
+    // a limit that does not say what it covers covers pictures
+    const w = s.what == null || s.what.length === 0 ? ['picture'] : s.what;
+    return w.includes('all') || w.includes('picture') || (what === 'chart' && w.includes('chart'));
+};
+const rankOf = (s) => {
+    switch (s.state) {
+        case 'paused': return 5;
+        case 'limited': return covers(s, 'picture') ? 4 : 3;
+        case 'limited-soon': return 2;
+        case 'unknown': return 1;
+        default: return 0;
+    }
+};
+function worseOf(a, b) {
+    if (rankOf(a) !== rankOf(b))
+        return rankOf(a) > rankOf(b) ? a : b;
+    const order = (s) => { const i = s.reason == null ? -1 : conversation_ts_1.HOLD_CODE_ORDER.indexOf(s.reason); return i < 0 ? conversation_ts_1.HOLD_CODE_ORDER.length : i; };
+    if (order(a) !== order(b))
+        return order(a) < order(b) ? a : b;
+    return (b.until ?? Infinity) > (a.until ?? Infinity) ? b : a;
+}
+/**
+ * The worst of several sources: `paused`, then `limited`, then `limited-soon`, then `unknown`, then `available` (said only when every
+ * source says it). A source that proves a reason over (`clears`: her month read and not spent) drops another's derived state for it.
+ * Each state is taken as it stands (`current`, its own trust): pass them through it first when they may be old. The gauge is the
+ * first one found, whatever state wins.
+ */
+function merge(states, opts = {}) {
+    const all = states.filter((s) => s != null);
+    const cleared = new Set(all.flatMap(s => s.clears ?? []));
+    const left = all.map(s => (s.derived === true && s.state === 'limited' && s.reason != null && cleared.has(s.reason) ? unknown(s.asOf) : s));
+    if (left.length === 0)
+        return unknown(opts.nowS);
+    const worst = left.reduce(worseOf);
+    const gauge = all.find(s => s.gauge != null)?.gauge;
+    const { clears: _c, derived: _d, gauge: _g, ...said } = worst;
+    return { ...said, ...(gauge == null ? {} : { gauge }) };
+}
+/**
+ * Whether an app offers the action now. A PDF always (one with a text layer is never limited; a scanned one waits, as before).
+ * Anything but `limited` and `paused` offers everything: the server stays the authority.
+ */
+function allows(state, what) {
+    if (what === 'pdf' || state == null || (state.state !== 'limited' && state.state !== 'paused'))
+        return true;
+    return !covers(state, what);
+}
+
+
+/***/ },
+
 /***/ "./ts/reader/session.ts"
 /*!******************************!*\
   !*** ./ts/reader/session.ts ***!
@@ -36269,7 +36573,7 @@ exports.toDocumentConversation = toDocumentConversation;
  * draft with the conversation components it already has.
  *
  * - `partnerClient`: the partner service, with a partner key and, per request, the partner's own CMC grant on her account
- *   (`source.apiEndpoint`, never kept here): `openCheck` (`POST /partner/v1/checks`, then its GET polled while `reading`),
+ *   (`source.apiEndpoint`, never kept here): `state` (what may be asked for her now), `openCheck` (`POST /partner/v1/checks`, then its GET polled while `reading`),
  *   `check`, `answer`, `close`.
  * - `sessionClient`: the session API with an application key: `open`, `submit`, `read`, `draft`, `answer`, `identify`,
  *   `settleIdentity`, `status`, `close`.
@@ -36283,6 +36587,7 @@ exports.toDocumentConversation = toDocumentConversation;
  * header only, never in a URL or an error; keep them on a backend.
  */
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
+const quota_ts_1 = __webpack_require__(/*! ./quota.js */ "./ts/reader/quota.ts");
 function caller(o, key) {
     if (typeof o?.baseUrl !== 'string' || o.baseUrl === '')
         throw new errors_ts_1.HDSLibError('readerSession: baseUrl is required', { reason: 'bad-options' });
@@ -36360,6 +36665,8 @@ const seg = (s) => {
         throw new errors_ts_1.HDSLibError('readerSession: a session or document id is required', { reason: 'bad-request' });
     return encodeURIComponent(s);
 };
+/** The refusals `state` throws: the caller's to fix, or hers to give. The rest is a state not known. */
+const STATE_REFUSALS = new Set(['partner-key-refused', 'endpoint-refused', 'person-consent-required', 'no-correction-child', 'bad-request']);
 function partnerClient(o) {
     const call = caller(o, o?.partnerKey);
     const check = async (session) => await call('GET', `/partner/v1/checks/${seg(session)}`);
@@ -36374,7 +36681,17 @@ function partnerClient(o) {
             const first = await call('POST', `/partner/v1/checks/${seg(session)}/answers`, { source, documentId, answers });
             return await settled(first, async () => await check(session), o, wait);
         },
-        close: async (session) => await call('DELETE', `/partner/v1/checks/${seg(session)}`)
+        close: async (session) => await call('DELETE', `/partner/v1/checks/${seg(session)}`),
+        state: async (source) => {
+            try {
+                return (0, quota_ts_1.fromEnvelope)(await call('POST', '/partner/v1/state', { source: { apiEndpoint: source?.apiEndpoint } }));
+            }
+            catch (e) {
+                if (STATE_REFUSALS.has(e.innerObject?.reason))
+                    throw e;
+                return (0, quota_ts_1.unknown)();
+            }
+        }
     };
 }
 function sessionClient(o) {
@@ -69705,6 +70022,170 @@ describe('[QSTX] Questionnaire (Plan 71)', function () {
 
 /***/ },
 
+/***/ "./tests/readerQuota.test.js"
+/*!***********************************!*\
+  !*** ./tests/readerQuota.test.js ***!
+  \***********************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/**
+ * Plan 128 phase Q (Q1): the Reader's quota state for an app. Never `available` unless the engine said it, `unknown` offers every
+ * action, a PDF is always allowed, a derived state comes from a fresh hold or her managed store only.
+ */
+
+
+
+const T = Date.parse('2026-12-03T16:30:00Z') / 1000;
+const MIDNIGHT = Date.parse('2026-12-04T00:00:00Z') / 1000;
+const JANUARY = Date.parse('2027-01-01T00:00:00Z') / 1000;
+const q = (o) => ({ v: 1, asOf: T, version: 7, ...o });
+const res = (status, json, headers = {}) => ({ status, ok: status >= 200 && status < 300, json: async () => { if (json === undefined) throw new Error('no body'); return json; }, headers: { get: (h) => headers[h] ?? null } });
+
+describe('[RQT] the Reader\'s quota state', function () {
+  it('[RQT1] read tolerantly: a state this version does not know, or none, is unknown; unknown fields are left out', () => {
+    for (const x of [null, undefined, 'x', {}, { v: 2, state: 'available' }, { v: 1, state: 'sleepy' }]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.parse(x, T).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.parse({ v: 1, state: 'limited', reason: 'new-code', what: ['picture', 'song'], scope: 'galaxy', until: MIDNIGHT, asOf: T, version: 3, gauge: { unit: 'calls', period: 'day', used: 1, cap: 0 }, other: 1 }, T),
+      { v: 1, state: 'limited', reason: 'new-code', what: ['picture'], until: MIDNIGHT, asOf: T, version: 3 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromEnvelope({}, { nowS: T }).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromEnvelope(null, { nowS: T }).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromEnvelope({ quota: q({ state: 'available', asOf: T - 900 }) }, { nowS: T }), q({ state: 'available' }));
+  });
+
+  it('[RQT2] a state past its time is unknown, never available', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(q({ state: 'available' }), { nowS: T + 60 }).state, 'available');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(q({ state: 'available' }), { nowS: T + 61 }).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(q({ state: 'limited', until: T + 10 }), { nowS: T + 9 }).state, 'limited');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(q({ state: 'limited', until: T + 10 }), { nowS: T + 10 }).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(q({ state: 'available' }), { nowS: T - 300 }).state, 'available', 'a device clock behind the server\'s');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(null, { nowS: T }).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.newer(q({ state: 'available', version: 9 }), q({ state: 'limited', version: 8 })).version, 9);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.newer(q({ state: 'limited', version: 8 }), q({ state: 'available', version: 9 })).state, 'available');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.newer(q({ state: 'available', version: 9 }), _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.unknown(T)).state, 'unknown');
+  });
+
+  it('[RQT3] allows: pictures and charts by what is limited; a PDF always; everything when unknown', () => {
+    const offered = (s) => ['chart', 'picture', 'pdf'].map(w => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.allows(s, w));
+    for (const s of [null, undefined, q({ state: 'unknown' }), q({ state: 'available' }), q({ state: 'limited-soon' })]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(offered(s), [true, true, true]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(offered(q({ state: 'limited', what: ['picture'] })), [false, false, true]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(offered(q({ state: 'limited', what: ['chart'] })), [false, true, true]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(offered(q({ state: 'paused' })), [false, false, true]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(offered(q({ state: 'limited', what: ['all'] })), [false, false, true]);
+  });
+
+  it('[RQT4] merge: the worst wins; available only when every source says it; her month read clears a derived monthly hold only', () => {
+    const picture = q({ state: 'limited', reason: 'daily-limit', what: ['picture'], until: MIDNIGHT });
+    const chart = q({ state: 'limited', reason: 'daily-limit', what: ['chart'], until: MIDNIGHT });
+    const month = q({ state: 'limited', reason: 'monthly-limit', what: ['picture'], until: JANUARY, derived: true });
+    const paused = q({ state: 'paused', reason: 'paused', what: ['picture'] });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([picture, paused, month]).state, 'paused');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([chart, picture]).what, ['picture']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([picture, month]).until, JANUARY);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([q({ state: 'available' }), q({ state: 'unknown' })]).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([q({ state: 'available' }), q({ state: 'available' })]).state, 'available');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([], { nowS: T }).state, 'unknown');
+    const read = { ..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.unknown(T), clears: ['monthly-limit'], gauge: { unit: 'calls', period: 'month', used: 3, cap: 1500 } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([month, read]).state, _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([month, read]).gauge.used, _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([month, read]).clears], ['unknown', 3, undefined]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([{ ...month, derived: undefined }, read]).state, 'limited', 'what the engine says is not cleared');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([paused, read]).state, 'paused', 'paused may be everyone\'s');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.merge([picture, read]).state, 'limited');
+  });
+
+  it('[RQT5] fetch: the state, its ETag, 304 keeps it fresh; no answer keeps it while trusted, then unknown; it never throws for one', async () => {
+    const calls = [];
+    let answer = res(200, { quota: q({ state: 'available', asOf: T - 500, gauge: { unit: 'calls', period: 'day', used: 1, cap: 70 } }), intake: { maxFileMB: 20, maxImagePages: 12, pictureMinLongPx: 1000, pictureMinShortPx: 700 } }, { etag: '"sessions-7"' });
+    const o = { baseUrl: 'https://reader.example/', key: 'secret-key', fetch: async (url, init) => { calls.push([url, init.headers]); if (answer instanceof Error) throw answer; return answer; } };
+    const first = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fetch({ ...o, nowS: T });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([first.quota.state, first.quota.asOf, first.etag, first.intake.maxImagePages, first.error], ['available', T, '"sessions-7"', 12, undefined]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(calls[0], ['https://reader.example/state', { authorization: 'Bearer secret-key' }]);
+    answer = res(304);
+    const same = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fetch({ ...o, previous: first, nowS: T + 50 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([calls[1][1]['if-none-match'], same.quota.asOf, same.quota.state, same.intake.maxFileMB], ['"sessions-7"', T + 50, 'available', 20]);
+    answer = new Error('offline');
+    const kept = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fetch({ ...o, previous: same, nowS: T + 100 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([kept.quota.state, kept.error], ['available', 'unreachable']);
+    const gone = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fetch({ ...o, previous: same, nowS: T + 111 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([gone.quota.state, gone.etag], ['unknown', undefined], 'the next answer is asked whole: a 304 would keep unknown');
+    answer = res(200, { quota: q({ state: 'limited', reason: 'daily-limit', what: ['picture'] }) }, { etag: '"sessions-7"' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fetch({ ...o, previous: gone, nowS: T + 140 })).quota.state, 'limited');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(calls.at(-1)[1]['if-none-match'], undefined);
+    answer = res(429, { error: { id: 'rate-limited' } }, { 'retry-after': '12' });
+    const slow = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fetch({ ...o, previous: same, nowS: T + 200 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([slow.quota.state, slow.error, slow.retryAfterS], ['unknown', 'rate-limited', 12]);
+    for (const [r, error] of [[res(404, { error: { id: 'not-found' } }), 'not-found'], [res(500, undefined), 'unexpected-response'], [res(401, { error: { id: 'key-refused' } }), 'key-refused'], [res(200, {}), 'unexpected-response']]) {
+      answer = r;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((({ quota, error: e }) => [quota.state, e])(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fetch({ ...o, nowS: T })), ['unknown', error]);
+    }
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fetch({ baseUrl: '', key: 'k' }), (e) => e instanceof _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSLibError && e.innerObject.reason === 'bad-options');
+  });
+
+  describe('her managed store', () => {
+    const store = (budgets, usage, fail) => ({ api: async ([c]) => [fail != null ? { error: { id: fail } } : { events: (c.params.streams[0] === ':_managed:ai-budget' ? budgets : usage).slice(c.params.skip ?? 0, (c.params.skip ?? 0) + c.params.limit) }] });
+    const budget = (o) => ({ content: { service: 'hds-reader', active: true, monthlyCapCalls: 100, ...o } });
+    const used = (writer, calls, period = '2026-12') => ({ content: { service: 'hds-reader', writer, period, monthToDate: { steps: 1, calls } } });
+    const read = async (...a) => await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromManaged(store(...a), { nowS: T });
+
+    it('[RQT6] paused, the month spent, the month under one chart, or nothing to say; the sum of each writer\'s latest', async () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await read([budget({ active: false })], []), { v: 1, asOf: T, version: T, state: 'paused', reason: 'paused', what: ['picture'], scope: 'person', gauge: { unit: 'calls', period: 'month', used: 0, cap: 100 } });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await read([budget(), budget({ active: false })], [used('hds-reader-chat', 60), used('hds-reader-chat', 10), used('hds-reader-partner', 40)]),
+        { v: 1, asOf: T, version: T, state: 'limited', what: ['picture'], scope: 'person', reason: 'monthly-limit', until: JANUARY, gauge: { unit: 'calls', period: 'month', used: 100, cap: 100 } });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((await read([budget()], [used('hds-reader-chat', 81)])).what, ['chart']);
+      const small = await read([budget({ monthlyCapCalls: 10 })], []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([small.state, small.what, small.reason, small.until], ['limited', ['chart'], undefined, undefined]);
+      const room = await read([budget()], [used('hds-reader-chat', 80), used('hds-reader-partner', 90, '2026-11')]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([room.state, room.gauge.used, room.clears], ['unknown', 80, ['monthly-limit']]);
+      const none = await read([budget({ monthlyCapCalls: 0 })], []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([none.state, none.reason, none.what, none.until, none.gauge, none.clears], ['limited', 'monthly-limit', ['picture'], undefined, undefined, undefined]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([(await read([budget({ monthlyCapCalls: undefined })], [])).state, (await read([budget({ monthlyCapCalls: undefined })], [])).gauge], ['unknown', undefined]);
+    });
+
+    it('[RQT7] no managed store, another service\'s budget, or no answer: unknown, nothing cleared, never thrown', async () => {
+      for (const s of [store([], []), store([{ content: { service: 'other', active: false } }], []), store([], [], 'unknown-referenced-resource'), { api: async () => { throw new Error('offline'); } }]) {
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromManaged(s, { nowS: T }), _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.unknown(T));
+      }
+    });
+  });
+
+  it('[RQT8] derived from the holds of a conversation: fresh, ended by the next status, over at the day\'s or the month\'s end', () => {
+    const alert = (about, status, time, holdCode, direction = 'received') => ({ alertEventId: `${about}${status}${time}`, kind: 'task-status', hds: { kind: 'task-status', about, status, attempt: 1, ...(holdCode ? { holdCode } : {}) }, time, direction, from: null });
+    const of = (alerts, o) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromConversation(alerts, { nowS: T, ...o });
+    const daily = alert('d1', 'on-hold', T - 100, 'daily-limit');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(of([daily]), { v: 1, state: 'limited', reason: 'daily-limit', what: ['picture'], until: MIDNIGHT, asOf: T - 100, version: T - 100, derived: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(of([daily], { isChart: (a) => a === 'd1' }).what, ['chart']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([daily, alert('d1', 'reading', T - 50)]).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([daily], { nowS: MIDNIGHT }).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((({ state, until, scope }) => [state, until, scope])(of([daily, alert('d2', 'on-hold', T - 90, 'monthly-limit')])), ['limited', JANUARY, 'person']);
+    const paused = of([daily, alert('d3', 'on-hold', T - 80, 'paused')]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([paused.state, paused.until, paused.scope], ['paused', undefined, undefined]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([alert('d3', 'on-hold', T - 25 * 3600, 'paused')]).state, 'unknown');
+    for (const a of [alert('d4', 'on-hold', T, 'busy'), alert('d4', 'on-hold', T), alert('d4', 'done', T), alert('d4', 'on-hold', T, 'daily-limit', 'sent')]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([a]).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(of([]).state, 'unknown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.current(of([daily]), { nowS: T + 3600, trustS: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.HOLD_TRUST_S }).state, 'limited');
+  });
+
+  it('[RQT9] partnerClient.state: the state; her refusals thrown; an older engine, too many requests or no answer: unknown', async () => {
+    const sent = [];
+    let answer = res(200, { quota: q({ state: 'paused', reason: 'paused', what: ['picture'], scope: 'person' }) });
+    const client = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.partnerClient({ baseUrl: 'https://reader.example', partnerKey: 'k', fetch: async (url, init) => { sent.push([init.method, url, JSON.parse(init.body)]); if (answer instanceof Error) throw answer; return answer; } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await client.state({ apiEndpoint: 'https://t@her.example/', eventId: 'not-sent' })).state, 'paused');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(sent[0], ['POST', 'https://reader.example/partner/v1/state', { source: { apiEndpoint: 'https://t@her.example/' } }]);
+    for (const [status, id] of [[403, 'person-consent-required'], [403, 'no-correction-child'], [401, 'partner-key-refused'], [400, 'endpoint-refused']]) {
+      answer = res(status, { error: { id } });
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(client.state({ apiEndpoint: 'x' }), (e) => e instanceof _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSLibError && e.innerObject.reason === id);
+    }
+    for (const a of [res(404, { error: { id: 'not-found' } }), res(429, { error: { id: 'rate-limited' } }), res(503, undefined), new Error('offline')]) {
+      answer = a;
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await client.state({ apiEndpoint: 'x' })).state, 'unknown');
+    }
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/readerSession.test.js"
 /*!*************************************!*\
   !*** ./tests/readerSession.test.js ***!
@@ -73571,75 +74052,77 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _cmcConversation_test_js__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! ./cmcConversation.test.js */ "./tests/cmcConversation.test.js");
 /* harmony import */ var _cmcConversationExisting_test_js__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! ./cmcConversationExisting.test.js */ "./tests/cmcConversationExisting.test.js");
 /* harmony import */ var _cmcHandOver_test_js__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ./cmcHandOver.test.js */ "./tests/cmcHandOver.test.js");
-/* harmony import */ var _readerSession_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./readerSession.test.js */ "./tests/readerSession.test.js");
-/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
-/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
-/* harmony import */ var _cmcConversationGridRows_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./cmcConversationGridRows.test.js */ "./tests/cmcConversationGridRows.test.js");
-/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
-/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
-/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
-/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
-/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
-/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
-/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
-/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
-/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
-/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
-/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
-/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
-/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
-/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
-/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
-/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
-/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
-/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
-/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
-/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
-/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
-/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
-/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
-/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
-/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
-/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
-/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
-/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
-/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
-/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
-/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
-/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
-/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
-/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
-/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
-/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _readerQuota_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./readerQuota.test.js */ "./tests/readerQuota.test.js");
+/* harmony import */ var _readerSession_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./readerSession.test.js */ "./tests/readerSession.test.js");
+/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
+/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
+/* harmony import */ var _cmcConversationGridRows_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./cmcConversationGridRows.test.js */ "./tests/cmcConversationGridRows.test.js");
+/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
+/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
+/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
+/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
+/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
+/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
+/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
+/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
+/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
+/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
+/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
+/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
+/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
+/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
+/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
+/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
+/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
+/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
+/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
+/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
+/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
+/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
+/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
+/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
+/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
+/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
+/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
+/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
+/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
+/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
+/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
+/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
+/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
+/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
+/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
+/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
