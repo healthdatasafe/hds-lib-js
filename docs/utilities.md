@@ -281,13 +281,14 @@ got = await readerQuota.fetch({ baseUrl, key, previous: got });       // 304 whi
 const quota = await readerSession.partnerClient({ baseUrl, partnerKey }).state({ apiEndpoint });
 // in a session: every answer carries it
 const now = readerQuota.fromEnvelope(envelope);
-// her own app: her month and a pause from her managed store, and the holds said in the Reader's conversation
+// her own app: her month and a pause from her managed store, and what the Reader says in its conversation (service-state, holds)
 const state = readerQuota.merge([await readerQuota.fromManaged(connection), readerQuota.fromConversation(alerts)]);
 if (readerQuota.allows(state, 'chart')) { /* offer it */ } else { /* say why: state.reason, not before state.until */ }
 ```
 
 - `unknown` (an older engine, no answer, a state past its time) offers every action: the server holds or refuses what it must.
-- `available` is only said by the engine, and trusted 60 s (`current`); nothing derived is ever `available`.
+- `available` is only said by the engine, and trusted 60 s (`current`), 10 min in the conversation (the alert `service-state`,
+  data-model CONVERSATION.md § What the contact can be asked now); nothing derived is ever `available`.
 - `gauge` is the caller's own counter. Never show another number: the whole service's is a state only.
 - `fromManaged` needs her personal token (her delegate's too); any other access gives `unknown`.
 

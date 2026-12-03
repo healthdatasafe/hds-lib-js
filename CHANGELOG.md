@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.114.0] - 2026-12-03
+
+### Added (plan 128 phase Q, Q2: the Reader's state said in its conversation; data-model 4.75.0)
+
+- **The conversation alert kind `service-state`**: `CONVERSATION_ALERT_KINDS.SERVICE_STATE`, its schema and the MUSTs the
+  schema cannot say (`checkConversationAlertHds`: `busy` never a reason, `what` and `until` with `limited` only, nothing but
+  the version with `available`), its fixed words, `SERVICE_STATES`, `SERVICE_WHATS`, `SERVICE_SCOPES`; read back with
+  `serviceStateOf(alerts)`, the highest `version` whatever the order. `listConversationAlerts` returns them (duplicates by
+  version): a consumer that lists every kind skips this one, it is no line of the conversation.
+- **`readerQuota.fromConversation` reads it**: `available` (trusted 10 min), `limited` (until its `until`, else 25 h),
+  `paused` (25 h); a hold later than the state still counts, an earlier one never again. `AVAILABLE_TRUST_S`.
+- **`readerQuota.merge`**: `available` from the conversation stands beside sources that know nothing (her managed store
+  with room, or none): the state covers every limit (`QuotaState.whole`, left out of what `merge` returns).
+
 ## [2.113.0] - 2026-12-03
 
 ### Added (plan 128 phase Q, Q1: the Reader's quota state, said up front)

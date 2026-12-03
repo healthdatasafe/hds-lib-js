@@ -3,7 +3,7 @@
  * action, a PDF is always allowed, a derived state comes from a fresh hold or her managed store only.
  */
 import { assert } from './test-utils/deps-node.js';
-import { HDSLibError, readerQuota as rq, readerSession as rs } from '../ts/index.ts';
+import { HDSLibError, cmcConversation as cv, readerQuota as rq, readerSession as rs } from '../ts/index.ts';
 
 const T = Date.parse('2026-12-03T16:30:00Z') / 1000;
 const MIDNIGHT = Date.parse('2026-12-04T00:00:00Z') / 1000;
@@ -130,6 +130,86 @@ describe('[RQT] the Reader\'s quota state', function () {
     for (const a of [alert('d4', 'on-hold', T, 'busy'), alert('d4', 'on-hold', T), alert('d4', 'done', T), alert('d4', 'on-hold', T, 'daily-limit', 'sent')]) assert.strictEqual(of([a]).state, 'unknown');
     assert.strictEqual(of([]).state, 'unknown');
     assert.strictEqual(rq.current(of([daily]), { nowS: T + 3600, trustS: rq.HOLD_TRUST_S }).state, 'limited');
+  });
+
+  describe('[RQS] the alert service-state (data-model 4.75.0)', () => {
+    const svc = (time, hds, direction = 'received') => ({ alertEventId: `s${time}${hds.version}`, kind: 'service-state', hds: { kind: 'service-state', ...hds }, time, direction, from: null });
+    const hold = (about, time, holdCode = 'daily-limit') => ({ alertEventId: about + time, kind: 'task-status', hds: { kind: 'task-status', about, status: 'on-hold', attempt: 1, holdCode }, time, direction: 'received', from: null });
+    const of = (alerts, o) => rq.fromConversation(alerts, { nowS: T, ...o });
+    const limited = svc(T - 100, { state: 'limited', reason: 'daily-limit', what: ['picture'], scope: 'system', until: MIDNIGHT, version: 5 });
+
+    it('[RQS1] the highest version wins, whatever the order and the time; sent ones are not read', () => {
+      assert.deepStrictEqual(of([limited]), { v: 1, state: 'limited', reason: 'daily-limit', what: ['picture'], scope: 'system', until: MIDNIGHT, asOf: T - 100, version: 5, whole: true });
+      assert.strictEqual(of([svc(T - 50, { state: 'available', version: 4 }), limited]).state, 'limited', 'an older version is ignored, also when it comes later');
+      for (const list of [[limited, svc(T - 50, { state: 'available', version: 6 })], [svc(T - 50, { state: 'available', version: 6 }), limited], [svc(T - 150, { state: 'available', version: 6 }), limited]]) assert.strictEqual(of(list).state, 'available');
+      assert.strictEqual(of([svc(T - 10, { state: 'limited', version: 9 }, 'sent')]).state, 'unknown');
+      for (const version of [undefined, 'a', 1.5, 2 ** 53]) assert.strictEqual(of([svc(T - 10, { state: 'limited', version })]).state, 'unknown');
+    });
+
+    it('[RQS2] how long it is trusted: available 10 min, limited until its end else 25 h, paused 25 h; past it unknown, never available', () => {
+      const at = (hds, age) => of([svc(T - age, { version: 5, ...hds })]).state;
+      assert.deepStrictEqual([at({ state: 'available' }, 600), at({ state: 'available' }, 601)], ['available', 'unknown']);
+      assert.deepStrictEqual([at({ state: 'limited' }, 25 * 3600), at({ state: 'limited' }, 25 * 3600 + 1)], ['limited', 'unknown']);
+      assert.deepStrictEqual([at({ state: 'paused' }, 25 * 3600), at({ state: 'paused' }, 25 * 3600 + 1)], ['paused', 'unknown']);
+      const month = svc(T, { state: 'limited', reason: 'monthly-limit', until: JANUARY, version: 5 });
+      assert.deepStrictEqual([of([month], { nowS: JANUARY - 1 }).state, of([month], { nowS: JANUARY }).state], ['limited', 'unknown']);
+      assert.deepStrictEqual([of([limited], { nowS: MIDNIGHT - 1 }).state, of([limited], { nowS: MIDNIGHT }).state], ['limited', 'unknown'], 'offered again at its end with no other alert');
+      assert.strictEqual(of([svc(T + 120, { state: 'available', version: 5 })]).state, 'available', 'a device clock behind');
+    });
+
+    it('[RQS3] a hold later than the state counts; one not later never again, also once the state is no longer trusted', () => {
+      const lift = svc(T - 60, { state: 'available', version: 6 });
+      assert.strictEqual(of([hold('d1', T - 100), limited, lift]).state, 'available');
+      assert.strictEqual(of([hold('d1', T - 100), lift], { nowS: T + 3600 }).state, 'unknown', 'not limited again when available expires');
+      assert.strictEqual(of([hold('d1', T - 60), lift]).state, 'available', 'the same time: the state');
+      const since = of([hold('d1', T - 59), lift]);
+      assert.deepStrictEqual([since.state, since.derived, since.whole], ['limited', true, undefined]);
+      assert.strictEqual(of([svc(T - 60, { state: 'limited', what: ['chart'], version: 6 }), hold('d1', T - 10)]).what[0], 'picture', 'the worst of both');
+      assert.strictEqual(of([svc(T - 60, { state: 'paused', reason: 'paused', version: 6 }), hold('d1', T - 10)]).state, 'paused');
+    });
+
+    it('[RQS4] read tolerantly: an unknown state claims nothing (and still supersedes), unknown what, scope and reason', () => {
+      assert.strictEqual(of([limited, svc(T - 10, { state: 'sleepy', version: 9 })]).state, 'unknown');
+      const odd = of([svc(T - 10, { state: 'limited', what: ['video'], scope: 'galaxy', reason: 'x-acme-queue', version: 9 })]);
+      assert.deepStrictEqual([odd.what, odd.scope, odd.reason], [['picture'], undefined, 'x-acme-queue']);
+      const chart = of([svc(T - 10, { state: 'limited', what: ['chart', 'video'], version: 9 })]);
+      assert.deepStrictEqual([rq.allows(chart, 'chart'), rq.allows(chart, 'picture'), rq.allows(chart, 'pdf')], [false, true, true]);
+      assert.deepStrictEqual(of([svc(T - 10, { state: 'available', reason: 'paused', what: ['picture'], until: T + 5, version: 9 })]), { v: 1, state: 'available', asOf: T - 10, version: 9, whole: true });
+      const paused = of([svc(T - 10, { state: 'paused', until: T - 5, what: ['chart'], version: 9 })]);
+      assert.deepStrictEqual([paused.state, paused.until, paused.what], ['paused', undefined, ['picture']]);
+    });
+
+    it('[RQS5] merged: it stands beside a store that knows nothing; never over a worse one; a store read never clears it', () => {
+      const available = of([svc(T - 10, { state: 'available', version: 9 })]);
+      const room = { ...rq.unknown(T), clears: ['monthly-limit'], gauge: { unit: 'calls', period: 'month', used: 3, cap: 1500 } };
+      const m = rq.merge([available, room]);
+      assert.deepStrictEqual([m.state, m.whole, m.gauge.used], ['available', undefined, 3]);
+      assert.strictEqual(rq.merge([available, rq.unknown(T)]).state, 'available');
+      assert.strictEqual(rq.merge([available, q({ state: 'paused' })]).state, 'paused');
+      assert.strictEqual(rq.merge([q({ state: 'available' }), rq.unknown(T)]).state, 'unknown', 'one that speaks for some limits does not');
+      const month = of([svc(T - 10, { state: 'limited', reason: 'monthly-limit', scope: 'person', until: JANUARY, version: 9 })]);
+      assert.strictEqual(rq.merge([month, room]).state, 'limited');
+    });
+
+    it('[RQS6] parsed from the alerts as delivered, a repeat kept apart by its version; never a notice', () => {
+      const e = (id, time, hds) => ({ id, time, type: 'notification/alert-cmc', content: { hds, from: { username: 'reader', host: 'x' } } });
+      const parsed = cv.parseConversationAlerts([e('a', T - 90, limited.hds), e('b', T - 80, { ...limited.hds, version: 6 }), e('b2', T - 79, { ...limited.hds, version: 6 }), e('z', T - 70, { kind: 'service-nonsense', version: 9 })]);
+      assert.deepStrictEqual(parsed.map(a => [a.kind, a.hds.version, a.alertEventId]), [['service-state', 5, 'a'], ['service-state', 6, 'b2']]);
+      assert.strictEqual(cv.serviceStateOf(parsed).alertEventId, 'b2');
+      assert.strictEqual(cv.taskStatusOf(parsed, 'd1'), null);
+    });
+
+    it('[RQS7] written checked: the MUSTs the schema cannot say', () => {
+      const ok = [limited.hds, { kind: 'service-state', state: 'available', version: 1 }, { kind: 'service-state', state: 'paused', reason: 'paused', scope: 'system', version: 1 }, { kind: 'service-state', state: 'limited', what: ['chart'], version: 1 }];
+      for (const h of ok) assert.deepStrictEqual(cv.checkConversationAlertHds(h), [], JSON.stringify(h));
+      const content = cv.buildConversationAlertContent(limited.hds);
+      assert.deepStrictEqual([content.code, content.title.fr, content.ackRequired], ['hds-service-state', 'État du service', undefined]);
+      for (const bad of [
+        { ...limited.hds, reason: 'busy' }, { ...limited.hds, reason: 'paused' }, { ...limited.hds, state: 'paused' }, { ...limited.hds, state: 'available' }, { ...limited.hds, state: 'limited-soon' },
+        { kind: 'service-state', state: 'paused', reason: 'daily-limit', version: 1 }, { kind: 'service-state', state: 'available', scope: 'system', version: 1 }, { kind: 'service-state', state: 'paused', until: MIDNIGHT, version: 1 },
+        { ...limited.hds, about: 'd1' }, { ...limited.hds, gauge: { used: 1 } }, { ...limited.hds, what: [] }, { ...limited.hds, what: ['all'] }, { ...limited.hds, version: 0 }, { kind: 'service-state', state: 'available' }
+      ]) assert.throws(() => cv.buildConversationAlertContent(bad), (e) => e.innerObject?.reason === 'invalid-alert', JSON.stringify(bad));
+    });
   });
 
   it('[RQT9] partnerClient.state: the state; her refusals thrown; an older engine, too many requests or no answer: unknown', async () => {
