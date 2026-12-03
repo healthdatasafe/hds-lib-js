@@ -132,6 +132,42 @@ describe('[RQT] the Reader\'s quota state', function () {
     assert.strictEqual(rq.current(of([daily]), { nowS: T + 3600, trustS: rq.HOLD_TRUST_S }).state, 'limited');
   });
 
+  describe('[RQG] a hold ends with its document (2.115.0)', () => {
+    const MID = MIDNIGHT;
+    const hold = (about, time) => ({ alertEventId: 'h' + about + time, kind: 'task-status', hds: { kind: 'task-status', about, status: 'on-hold', attempt: 1, holdCode: 'daily-limit' }, time, direction: 'received', from: null });
+    const doc = (kind, eventId, time) => ({ alertEventId: kind + time, kind, eventId, time, direction: 'sent', from: null, current: true });
+
+    it('[RQG1] taken back since: unknown before the day ends; a hold after it was shared again counts; another document\'s holds still', () => {
+      const of = (alerts, documentAlerts, o) => rq.fromConversation(alerts, { nowS: T, documentAlerts, ...o });
+      const shared = doc('document-shared', 'd1', T - 200);
+      assert.deepStrictEqual([of([hold('d1', T - 100)], [shared]).state, of([hold('d1', T - 100)], [shared]).until], ['limited', MID]);
+      const back = doc('document-unshared', 'd1', T - 50);
+      assert.strictEqual(of([hold('d1', T - 100)], [shared, back]).state, 'unknown');
+      assert.strictEqual(of([hold('d1', T - 100)], [shared, doc('document-unshared', 'd1', T - 100)]).state, 'unknown', 'the same second');
+      assert.strictEqual(of([hold('d1', T - 100)], [shared, back, doc('document-shared', 'd1', T - 20)]).state, 'unknown', 'shared again: that hold is over');
+      assert.strictEqual(of([hold('d1', T - 10)], [shared, back, doc('document-shared', 'd1', T - 20)]).state, 'limited');
+      assert.strictEqual(of([hold('d1', T - 100), hold('d2', T - 90)], [shared, back]).state, 'limited');
+      assert.strictEqual(of([hold('d1', T - 100)], [shared], { gone: (a) => a === 'd1' }).state, 'unknown');
+      const svc = { alertEventId: 's', kind: 'service-state', hds: { kind: 'service-state', state: 'limited', until: MID, version: 5 }, time: T - 150, direction: 'received', from: null };
+      assert.strictEqual(of([svc, hold('d1', T - 100)], [shared, back]).state, 'limited', 'what the engine says stays the authority');
+    });
+
+    it('[RQG2] fromRelationship: the alerts, what she took back, the documents gone; a document not read proves nothing; never throws', async () => {
+      const ev = (id, time, hds, from = true) => ({ id, time, type: 'notification/alert-cmc', content: { hds, ...(from ? { from: { username: 'reader', host: 'x' } } : {}) } });
+      const account = (events, docs = {}) => ({ apiOne: async (m, p) => { assert.strictEqual(p.streams[0], 'coll'); return events; }, api: async (calls) => calls.map(c => docs[c.params.id] ?? { error: { id: 'unexpected' } }) });
+      const read = (conn) => rq.fromRelationship(conn, 'coll', { nowS: T });
+      const onHold = ev('a', T - 100, hold('d1').hds);
+      const there = { d1: { event: { id: 'd1' } } };
+      assert.strictEqual((await read(account([onHold], there))).state, 'limited');
+      assert.strictEqual((await read(account([onHold, ev('b', T - 50, { kind: 'document-unshared', eventId: 'd1' }, false)], there))).state, 'unknown');
+      assert.strictEqual((await read(account([onHold], { d1: { error: { id: 'unknown-resource' } } }))).state, 'unknown');
+      assert.strictEqual((await read(account([onHold], { d1: { event: { id: 'd1', trashed: true } } }))).state, 'unknown');
+      assert.strictEqual((await read(account([onHold], {}))).state, 'limited', 'another refusal proves nothing');
+      assert.strictEqual((await read(account([onHold, ev('c', T - 40, { kind: 'service-state', state: 'available', version: 3 })], there))).state, 'available');
+      assert.strictEqual((await read({ apiOne: async () => { throw new Error('offline'); }, api: async () => [] })).state, 'unknown');
+    });
+  });
+
   describe('[RQS] the alert service-state (data-model 4.75.0)', () => {
     const svc = (time, hds, direction = 'received') => ({ alertEventId: `s${time}${hds.version}`, kind: 'service-state', hds: { kind: 'service-state', ...hds }, time, direction, from: null });
     const hold = (about, time, holdCode = 'daily-limit') => ({ alertEventId: about + time, kind: 'task-status', hds: { kind: 'task-status', about, status: 'on-hold', attempt: 1, holdCode }, time, direction: 'received', from: null });

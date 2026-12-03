@@ -2148,25 +2148,60 @@ export async function answerQuestion (
 
 /**
  * Answer proposed values without writing one: `skip`, `request-item` (a kept-aside or unmapped one) or `duplicate`.
- * One answer, `inReplyTo` the first candidate. With `shownAt`, refused when one of them changed since it was shown.
+ * One answer, `inReplyTo` the first candidate; over `ANSWER_MAX` candidates (2.115.0; the contract's limit), one answer for each
+ * `ANSWER_MAX`, the items read again in between (one the contact deleted meanwhile is left out), her `note` on the first: the
+ * first is returned, the others in `more`. With `shownAt`, refused when one of them changed since it was shown. A failure
+ * after the first answer throws it with the answers written in `innerObject.answers`: what is still open can be answered again.
  */
 export async function answerProposedValues (
   connection: pryv.Connection,
   rel: ConversationRelationship,
   params: { about: string; candidateIds: string[]; action: 'skip' | 'request-item' | 'duplicate'; shownAt?: number; basis?: 'existing-value'; note?: string }
-): Promise<AnswerWritten> {
+): Promise<AnswerWritten & { more?: AnswerWritten[] }> {
   const { streams, collectorStreamId } = await personSide(connection, rel, 'answerProposedValues');
-  const conv = conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
+  const read = async (): Promise<DocumentConversation> => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
+  let conv = await read();
   const first = conv.proposedValues.find(p => p.candidateId === params.candidateIds?.[0]);
   if (first == null) throw new HDSLibError('answerProposedValues: unknown candidate', { reason: 'unknown-candidate' });
   if (params.shownAt != null && conv.proposedValues.some(p => params.candidateIds.includes(p.candidateId) && p.item.modified > params.shownAt!)) {
     throw new HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
   }
-  const content: Record<string, any> = { kind: 'answer', inReplyTo: first.item.id, about: params.about, action: params.action, candidateIds: [...params.candidateIds] };
-  if (params.basis != null) content.basis = params.basis;
-  if (params.note != null) content.note = params.note;
-  return { ...await writeAnswer(connection, streams.sent, collectorStreamId, content, first.item, conv), action: params.action, written: [] };
+  const answerOne = async (candidateIds: string[], target: ConversationItem, note: string | undefined): Promise<AnswerWritten> => {
+    const content: Record<string, any> = { kind: 'answer', inReplyTo: target.id, about: params.about, action: params.action, candidateIds };
+    if (params.basis != null) content.basis = params.basis;
+    if (note != null) content.note = note;
+    return { ...await writeAnswer(connection, streams.sent, collectorStreamId, content, target, conv), action: params.action, written: [] };
+  };
+  const one = await answerOne(params.candidateIds.slice(0, ANSWER_MAX), first.item, params.note).catch((e: unknown) => {
+    // the first answer is written, its alert was not: the rest goes on, and it is told at the end
+    if (params.candidateIds.length > ANSWER_MAX && (e as any)?.innerObject?.reason === 'alert-not-posted') return { answerEventId: (e as any).innerObject.answerEventId as string, alertEventId: '', action: params.action, written: [] } satisfies AnswerWritten;
+    throw e;
+  });
+  if (params.candidateIds.length <= ANSWER_MAX) return one;
+  const answers: AnswerWritten[] = [one];
+  for (let start = ANSWER_MAX; start < params.candidateIds.length; start += ANSWER_MAX) {
+    try {
+      // R3: what an answer covers is read again just before it is written
+      conv = await read();
+      const ids = params.candidateIds.slice(start, start + ANSWER_MAX).filter(id => conv.proposedValues.some(p => p.candidateId === id));
+      if (ids.length === 0) continue;
+      if (params.shownAt != null && conv.proposedValues.some(p => ids.includes(p.candidateId) && p.item.modified > params.shownAt!)) {
+        throw new HDSLibError('answerProposedValues: a proposed value changed since it was shown', { reason: 'changed-since-shown' });
+      }
+      answers.push(await answerOne(ids, conv.proposedValues.find(p => p.candidateId === ids[0])!.item, undefined));
+    } catch (e) {
+      const inner = (e as any)?.innerObject;
+      if (inner?.reason !== 'alert-not-posted') throw new HDSLibError((e as Error)?.message ?? 'answerProposedValues: failed', { ...(inner != null && typeof inner === 'object' ? inner : {}), answers });
+      answers.push({ answerEventId: inner.answerEventId, alertEventId: '', action: params.action, written: [] });
+    }
+  }
+  const notPosted = answers.filter(a => a.alertEventId === '').map(a => a.answerEventId);
+  if (notPosted.length > 0) throw new HDSLibError('an answer was written, its alert was not posted', { reason: 'alert-not-posted', answerEventId: notPosted[0], notPosted, answers });
+  return { ...one, more: answers.slice(1) };
 }
+
+/** The most candidates one answer covers (`message/hds-conversation-v1`, `answer.candidateIds`). */
+export const ANSWER_MAX = 200;
 
 /**
  * R3, the answer her app gives without a tap: `confirm` with `basis: profile-match` on the document's open
@@ -2308,8 +2343,8 @@ export function holdsProposedValue (e: { type: string; content?: any; clientData
  * she could confirm (`proposalRefusal` null for `engines`), and only while no `is-this-yours` is open or `not-mine`.
  * Her events: on the item's stream, of one of its types, not written from this document by any engine, on day D,
  * holding the value; one event per candidate over the document (candidates already answered keep theirs), an event
- * fitting several going to its own UTC day first, then the nearest, then the first candidate. One answer for the run,
- * `inReplyTo` the first matched. Null when nothing matched.
+ * fitting several going to its own UTC day first, then the nearest, then the first candidate. One answer for the run
+ * (one for each `ANSWER_MAX` values, 2.115.0), `inReplyTo` the first matched. Null when nothing matched.
  */
 export async function autoMarkDuplicates (
   connection: pryv.Connection,

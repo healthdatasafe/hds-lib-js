@@ -282,7 +282,7 @@ const quota = await readerSession.partnerClient({ baseUrl, partnerKey }).state({
 // in a session: every answer carries it
 const now = readerQuota.fromEnvelope(envelope);
 // her own app: her month and a pause from her managed store, and what the Reader says in its conversation (service-state, holds)
-const state = readerQuota.merge([await readerQuota.fromManaged(connection), readerQuota.fromConversation(alerts)]);
+const state = readerQuota.merge([await readerQuota.fromManaged(connection), await readerQuota.fromRelationship(connection, rel.localCollectorStreamId)]);
 if (readerQuota.allows(state, 'chart')) { /* offer it */ } else { /* say why: state.reason, not before state.until */ }
 ```
 
@@ -290,6 +290,8 @@ if (readerQuota.allows(state, 'chart')) { /* offer it */ } else { /* say why: st
 - `available` is only said by the engine, and trusted 60 s (`current`), 10 min in the conversation (the alert `service-state`,
   data-model CONVERSATION.md § What the contact can be asked now); nothing derived is ever `available`.
 - `gauge` is the caller's own counter. Never show another number: the whole service's is a state only.
+- `fromRelationship` (2.115.0) reads the alerts, what she took back and the documents gone; with your own reading of the alerts,
+  `fromConversation(alerts, { documentAlerts, gone })`: without them, the hold of a document she took back counts until its time.
 - `fromManaged` needs her personal token (her delegate's too); any other access gives `unknown`.
 
 ## Logger

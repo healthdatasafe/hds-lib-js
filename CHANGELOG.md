@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.115.0] - 2026-12-03
+
+### Fixed (plan 128: two findings of the engine v0.62.0 gate)
+
+- **`readerQuota`: a hold ends with its document.** `fromConversation` derived `limited` until the day's end from an `on-hold` of a
+  document taken back since. New options `documentAlerts` (`cmcDocuments.listDocumentAlerts` of the same stream) and `gone`; new
+  `readerQuota.fromRelationship(connection, collectorStreamId)`, which reads the conversation, what she took back, and whether the
+  documents that hold it still exist. **A host that calls `fromConversation` itself passes `documentAlerts`, or calls
+  `fromRelationship`.** What the Reader says (`service-state`) stays the authority.
+- **`cmcConversation.answerProposedValues` over 200 candidates**: one answer for each 200 (`ANSWER_MAX`, the contract's limit; before,
+  refused whole: a chart of 237 boxes could not be set aside at once). Up to 200 nothing changes. The first answer is returned, the
+  others in `more`; a failure after it carries `answers`. `autoMarkDuplicates` and a check's hand-over go through it.
+- **No change for a host** for the second one.
+
 ## [2.114.0] - 2026-12-03
 
 ### Added (plan 128 phase Q, Q2: the Reader's state said in its conversation; data-model 4.75.0)
