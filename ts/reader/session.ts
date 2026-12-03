@@ -4,7 +4,7 @@
  * draft with the conversation components it already has.
  *
  * - `partnerClient`: the partner service, with a partner key and, per request, the partner's own CMC grant on her account
- *   (`source.apiEndpoint`, never kept here): `openCheck` (`POST /partner/v1/checks`, then its GET polled while `reading`),
+ *   (`source.apiEndpoint`, never kept here): `state` (what may be asked for her now), `openCheck` (`POST /partner/v1/checks`, then its GET polled while `reading`),
  *   `check`, `answer`, `close`.
  * - `sessionClient`: the session API with an application key: `open`, `submit`, `read`, `draft`, `answer`, `identify`,
  *   `settleIdentity`, `status`, `close`.
@@ -18,6 +18,8 @@
  * header only, never in a URL or an error; keep them on a backend.
  */
 import { HDSLibError } from '../errors.ts';
+import { fromEnvelope, unknown as unknownQuota } from './quota.ts';
+import type { QuotaState, ReaderIntake } from './quota.ts';
 import type { ConversationItem, DocumentConversation, ProposedDocumentView, ProposedValueState, ProposedValueView, QuestionView } from '../cmc/conversation.ts';
 
 // ---- the engine's contract (hds-reader-engine src/session/contract.ts, session.ts), as the client sees it ---- //
@@ -27,8 +29,11 @@ export interface CostRecord { task: string; calls: number; arm?: string; backend
 
 /** A document's state in its session. */
 export type DocumentStatus = 'prepared' | 'awaiting-answers' | 'read' | 'identity-pending' | 'on-hold' | 'error' | 'not-mine';
-/** `reading`: a step runs on the server; the draft's GET says when it is over. */
-export type SessionStatus = 'opened' | DocumentStatus | 'reading' | 'closed';
+/**
+ * `reading`: a step runs on the server; the draft's GET says when it is over. `preparing`: a submission is being prepared (its
+ * answer took longer than the server waits); the session's `status` lists its documents when it is over.
+ */
+export type SessionStatus = 'opened' | DocumentStatus | 'reading' | 'preparing' | 'closed';
 
 /** Every answer of the server. */
 export interface Envelope<R> {
@@ -44,6 +49,8 @@ export interface Envelope<R> {
    * the step is over.
    */
   progress?: { step: string; done?: number; total?: number };
+  /** 2.113.0: the quota state for the session's subject (engine plan 128 Q1; read it with `readerQuota.fromEnvelope`); absent before, and on `close`. */
+  quota?: QuotaState;
   results: R;
   cost: CostRecord[];
 }
@@ -90,9 +97,10 @@ export interface IdentityResults {
   anchor?: Record<string, unknown>;
 }
 
-export interface OpenResults { session: string; expiresAt: number; idleS: number; allowed: { kinds: string[]; scopes: string[] } }
-export interface SubmitResults { documents: Array<{ documentId: string; mediaType: string; size: number }> }
-export interface StatusResults { documents: Array<{ documentId: string; status: DocumentStatus | 'reading'; holdCode?: string; errorCode?: string }>; expiresAt: number; idleUntil: number }
+export interface OpenResults { session: string; expiresAt: number; idleS: number; allowed: { kinds: string[]; scopes: string[] }; /** 2.113.0: what the engine takes. */ intake?: ReaderIntake }
+/** `wouldHold` (2.113.0): read now, this picture would wait, and why (a hold code). */
+export interface SubmitResults { documents: Array<{ documentId: string; mediaType: string; size: number; wouldHold?: string }> }
+export interface StatusResults { documents: Array<{ documentId: string; status: DocumentStatus | 'reading' | 'preparing'; holdCode?: string; errorCode?: string; wouldHold?: string }>; expiresAt: number; idleUntil: number }
 export interface CloseResults { records: number; total?: CostRecord }
 
 /** Where her document is, through the partner's own CMC grant on her account (passed per request, never kept). */
@@ -198,7 +206,17 @@ export interface PartnerClient {
   /** Her answers; the service fetches the document again through `source` when a step needs it. */
   answer: (session: string, documentId: string, source: Source, answers: AnswerIn[], opts?: WaitOptions) => Promise<Envelope<DraftView>>;
   close: (session: string) => Promise<Envelope<CloseResults>>;
+  /**
+   * 2.113.0: what may be asked for her now (`POST /partner/v1/state`), before a document is chosen or copied; nothing of her
+   * documents is read. No number in it. Her consent is checked (`person-consent-required`, `no-correction-child` throw as in
+   * `openCheck`, and so do a wrong key or endpoint); anything else that gives no state (an engine without the route, too many
+   * requests, no answer) is `unknown`: offer the check, the service holds what it must.
+   */
+  state: (source: Pick<Source, 'apiEndpoint'>) => Promise<QuotaState>;
 }
+
+/** The refusals `state` throws: the caller's to fix, or hers to give. The rest is a state not known. */
+const STATE_REFUSALS = new Set(['partner-key-refused', 'endpoint-refused', 'person-consent-required', 'no-correction-child', 'bad-request']);
 
 export function partnerClient (o: ClientOptions & { partnerKey: string }): PartnerClient {
   const call = caller(o, o?.partnerKey);
@@ -214,7 +232,15 @@ export function partnerClient (o: ClientOptions & { partnerKey: string }): Partn
       const first = await call('POST', `/partner/v1/checks/${seg(session)}/answers`, { source, documentId, answers });
       return await settled(first, async () => await check(session), o, wait);
     },
-    close: async (session) => await call('DELETE', `/partner/v1/checks/${seg(session)}`)
+    close: async (session) => await call('DELETE', `/partner/v1/checks/${seg(session)}`),
+    state: async (source) => {
+      try {
+        return fromEnvelope(await call('POST', '/partner/v1/state', { source: { apiEndpoint: source?.apiEndpoint } }));
+      } catch (e) {
+        if (STATE_REFUSALS.has((e as HDSLibError).innerObject?.reason)) throw e;
+        return unknownQuota();
+      }
+    }
   };
 }
 

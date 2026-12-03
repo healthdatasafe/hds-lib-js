@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [2.113.0] - 2026-12-03
+
+### Added (plan 128 phase Q, Q1: the Reader's quota state, said up front)
+
+- **`readerQuota`**: what may be asked of the Reader now, so that an app does not offer what would only wait. `fetch` (the
+  sessions server's `GET /state`, with its ETag), `fromEnvelope` (`Envelope.quota`), `fromManaged` (her month and a pause,
+  from her own managed store), `fromConversation` (derived from the holds said about her documents), `merge`, `allows(state,
+  'chart' | 'picture' | 'pdf')`, and `parse`, `current`, `newer`, `unknown`, `nextReset`. Nothing derived is ever
+  `available`; `unknown` (an older engine, no answer, an expired state) offers the actions; a PDF is always allowed. Types
+  `ReaderQuotaState`, `ReaderIntake`, `FetchedReaderQuota`.
+- **`readerSession`**: `Envelope.quota`, `OpenResults.intake`, `wouldHold` on listed documents, `partnerClient.state(source)`
+  (her consent's refusals throw; an engine without the route answers `unknown`). All optional: an older engine sends none.
+
+### Fixed
+
+- `SessionStatus` and `StatusResults` have the `preparing` status the engine sends since its S6 (types only).
+
 ## [2.112.0] - 2026-12-03
 
 ### Fixed (B-2026-12-03-6: a written row's day is never handed back)

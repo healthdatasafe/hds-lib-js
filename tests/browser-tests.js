@@ -20,6 +20,7 @@ import './cmcItemReminders.test.js';
 import './cmcConversation.test.js';
 import './cmcConversationExisting.test.js';
 import './cmcHandOver.test.js';
+import './readerQuota.test.js';
 import './readerSession.test.js';
 import './cmcConversationDone.test.js';
 import './cmcConversationDocument.test.js';
