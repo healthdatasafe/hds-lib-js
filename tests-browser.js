@@ -31162,6 +31162,8 @@ async function writeQuestion(personConnection, streams, content) {
  * answer is not hers on this question or a later answer of hers on it exists (she answered again since the contact
  * read: the contact reads the row again instead of voiding an answer it never judged). Returns false (nothing written)
  * when the judged answer is not a `confirm` that counts (void already, or another action): nothing to hand back.
+ * 2.112.0: refused (`invalid-item`, `written`: the row's written candidateIds) when a value of the row is written (in an
+ * answer's `written`): her day is kept for good once a value of the row was saved.
  */
 async function rewriteQuestion(personConnection, streams, about, questionId, judged, mismatches) {
     const answerId = judged?.answerId;
@@ -31185,6 +31187,12 @@ async function rewriteQuestion(personConnection, streams, about, questionId, jud
         throw new errors_ts_1.HDSLibError('rewriteQuestion: she answered again since the judged answer; read her latest answer first', { reason: 'invalid-item', questionId, answerId, newer });
     if (!isCountingRowConfirm(q, answer))
         return false;
+    // 2.112.0 (CONVERSATION.md § A day handed back): never on a row with a written value, its question is not rewritten
+    const rowKey = gridRowKeyOf(q.item.content.context?.anchor, q.item.content.context?.grid);
+    const written = conv.proposedValues.filter(pv => rowKey != null && gridRowKeyOf(pv.item.content.anchor, pv.item.content.grid) === rowKey &&
+        (pv.writtenEventId != null || conv.writtenCandidates[pv.candidateId] != null)).map(pv => pv.candidateId);
+    if (written.length > 0)
+        throw new errors_ts_1.HDSLibError('rewriteQuestion: a value of the row is written; its question is not rewritten', { reason: 'invalid-item', questionId, written });
     // 4.69.0: the content unchanged but for `context.mismatches`, set to the boxes whose written date disagrees, or left out
     const { mismatches: _old, ...context } = (q.item.content.context ?? {});
     const content = { ...q.item.content, context: { ...context, ...(mismatches != null && mismatches.length > 0 ? { mismatches } : {}) } };
@@ -57758,6 +57766,31 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     // a skip after it: the voided confirm is no longer her latest answer
     await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'skip', shownAt: person.clock });
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: a2 }), refused(/answered again/));
+  });
+
+  it('[CNVW17] 2.112.0: rewriteQuestion refuses a row with a written value; another row is handed back', async () => {
+    const { person, rel, streams, conv } = await setup();
+    const q1 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(1, 2) });
+    const q2 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, streams, { ...rowDate(2, 2) });
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(2), value(3), value(2, 2)]);
+    const a1 = (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-02'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
+    const b1 = (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerQuestion(person, rel, { questionId: q2, action: 'confirm', time: noon('2026-09-03'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
+    const created = (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02'))])).created[0];
+    // her app wrote that value (her confirm, its written entry)
+    await person.apiOne('events.create', {
+      streamIds: [streams.sent],
+      type: 'message/hds-conversation-v1',
+      content: { kind: 'answer', about: DOC, inReplyTo: created.eventId, action: 'confirm', candidateIds: [created.candidateId], written: [{ candidateId: created.candidateId, eventId: 'ev-value' }] },
+      clientData: { related: { [DOC]: true } }
+    });
+    const before = (await conv()).questions.find((q) => q.item.id === q1).item.modified;
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }),
+      (e) => e.innerObject?.reason === 'invalid-item' && /a value of the row is written/.test(e.message) && e.innerObject.written.includes(created.candidateId));
+    const after = (await conv()).questions.find((q) => q.item.id === q1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(after.item.modified, before, 'nothing written');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(after.state, 'answered', 'her day kept');
+    // the row below has no written value: handed back
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rewriteQuestion(person, streams, DOC, q2, { answerId: b1 }), true);
   });
 });
 
