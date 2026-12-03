@@ -515,6 +515,31 @@ describe('[CNV-W2] the contact writes a page in one pass (4.66.0)', function () 
     await cv.answerQuestion(person, rel, { questionId: q1, action: 'skip', shownAt: person.clock });
     await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q1, { answerId: a2 }), refused(/answered again/));
   });
+
+  it('[CNVW17] 2.112.0: rewriteQuestion refuses a row with a written value; another row is handed back', async () => {
+    const { person, rel, streams, conv } = await setup();
+    const q1 = await cv.writeQuestion(person, streams, { ...rowDate(1, 2) });
+    const q2 = await cv.writeQuestion(person, streams, { ...rowDate(2, 2) });
+    await cv.writeProposedValues(person, streams, DOC, [value(2), value(3), value(2, 2)]);
+    const a1 = (await cv.answerQuestion(person, rel, { questionId: q1, action: 'confirm', time: noon('2026-09-02'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
+    const b1 = (await cv.answerQuestion(person, rel, { questionId: q2, action: 'confirm', time: noon('2026-09-03'), timePrecision: 'day', shownAt: person.clock })).answerEventId;
+    const created = (await cv.writeProposedValues(person, streams, DOC, [value(2, 1, noon('2026-09-02'))])).created[0];
+    // her app wrote that value (her confirm, its written entry)
+    await person.apiOne('events.create', {
+      streamIds: [streams.sent],
+      type: 'message/hds-conversation-v1',
+      content: { kind: 'answer', about: DOC, inReplyTo: created.eventId, action: 'confirm', candidateIds: [created.candidateId], written: [{ candidateId: created.candidateId, eventId: 'ev-value' }] },
+      clientData: { related: { [DOC]: true } }
+    });
+    const before = (await conv()).questions.find((q) => q.item.id === q1).item.modified;
+    await assert.rejects(cv.rewriteQuestion(person, streams, DOC, q1, { answerId: a1 }),
+      (e) => e.innerObject?.reason === 'invalid-item' && /a value of the row is written/.test(e.message) && e.innerObject.written.includes(created.candidateId));
+    const after = (await conv()).questions.find((q) => q.item.id === q1);
+    assert.strictEqual(after.item.modified, before, 'nothing written');
+    assert.strictEqual(after.state, 'answered', 'her day kept');
+    // the row below has no written value: handed back
+    assert.strictEqual(await cv.rewriteQuestion(person, streams, DOC, q2, { answerId: b1 }), true);
+  });
 });
 
 describe('[CNV-P] a reading\'s progress and not-accepted (4.69.0)', () => {
