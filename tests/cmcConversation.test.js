@@ -169,6 +169,30 @@ describe('[CNV] cmcConversation', function () {
   });
 
   describe('[CNV-A] alerts', () => {
+    it('[CNV10p] 2.111.0: every alert is read, page after page (1,200: those past the first 500 returned still parsed); `limit` one request; `fromTime` / `modifiedSince` passed on', async () => {
+      const person = account();
+      const from = { username: 'reader', host: 'x' };
+      const post = (hds, time) => person.apiOne('events.create', { streamIds: [COLLECTORS], type: 'notification/alert-cmc', time, content: { hds, from } }, 'event');
+      for (let i = 0; i < 1197; i++) await post({ kind: 'task-status', about: 'd' + i, status: 'thinking', attempt: 1 }, 5000 + i);
+      // returned after the first 1,197 (as a platform returns the oldest last)
+      await post({ kind: 'task-status', about: 'old', status: 'thinking', attempt: 1 }, 1000);
+      await post({ kind: 'task-status', about: 'old', status: 'done', attempt: 1 }, 1001);
+      await post({ kind: 'notice', code: 'typed-text-not-read' }, 1002);
+      person.calls.length = 0;
+      const alerts = await cv.listConversationAlerts(person, COLLECTORS);
+      assert.strictEqual(alerts.length, 1200);
+      assert.strictEqual(cv.taskStatusOf(alerts, 'old')?.hds.status, 'done');
+      assert.ok(alerts.some(a => a.kind === 'notice' && a.hds.code === 'typed-text-not-read'));
+      assert.deepStrictEqual(alerts.map(a => a.time), [...alerts.map(a => a.time)].sort((a, b) => a - b), 'oldest first');
+      assert.deepStrictEqual(person.calls.map(c => [c.params.skip, c.params.limit]), [[0, 1000], [1000, 1000], [2000, 1000], [3000, 1000], [4000, 1000]]);
+      person.calls.length = 0;
+      assert.strictEqual((await cv.listConversationAlerts(person, COLLECTORS, { limit: 10 })).length, 10);
+      assert.deepStrictEqual(person.calls.map(c => [c.params.skip, c.params.limit]), [[undefined, 10]]);
+      person.calls.length = 0;
+      await cv.listConversationAlerts(person, COLLECTORS, { fromTime: 1001, modifiedSince: 7 });
+      assert.ok(person.calls.length > 0 && person.calls.every(c => c.params.fromTime === 1001 && c.params.modifiedSince === 7));
+    });
+
     it('[CNV10] the mirrored hds schema equals the published one (descriptions aside)', async () => {
       const published = await (await fetch(ALERT_SCHEMA_URL)).json();
       const strip = (o) => Array.isArray(o)

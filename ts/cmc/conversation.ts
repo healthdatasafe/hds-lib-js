@@ -2762,11 +2762,23 @@ export async function postConversationAlert (connection: pryv.Connection, collec
   return { alertEventId: event.id };
 }
 
-/** The conversation alerts on one collectors stream (either side), as `parseConversationAlerts` returns them. */
-export async function listConversationAlerts (connection: pryv.Connection, collectorStreamId: string, opts: { limit?: number; fromTime?: number } = {}): Promise<ConversationAlert[]> {
-  const params: Record<string, unknown> = { streams: [collectorStreamId], types: [ET_ALERT], limit: opts.limit ?? 500 };
+/**
+ * The conversation alerts on one collectors stream (either side), as `parseConversationAlerts` returns them. 2.111.0:
+ * every alert, page after page as `listConversationItems` reads (before: the newest 500 only, so an older `task-status`
+ * or notice was silently left out). `limit`: one request of that many, the newest (as before). `fromTime` /
+ * `modifiedSince`: only the alerts from that time / changed since (seconds), for a caller that needs the recent ones.
+ */
+export async function listConversationAlerts (
+  connection: pryv.Connection,
+  collectorStreamId: string,
+  opts: { limit?: number; fromTime?: number; modifiedSince?: number } = {}
+): Promise<ConversationAlert[]> {
+  const params: Record<string, unknown> = { streams: [collectorStreamId], types: [ET_ALERT] };
   if (opts.fromTime != null) params.fromTime = opts.fromTime;
-  const events = await connection.apiOne('events.get', params as any, 'events') as any[];
+  if (opts.modifiedSince != null) params.modifiedSince = opts.modifiedSince;
+  const events = opts.limit != null
+    ? await connection.apiOne('events.get', { ...params, limit: opts.limit } as any, 'events') as any[]
+    : await readAllPages(connection, params);
   return parseConversationAlerts(events);
 }
 
