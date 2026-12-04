@@ -5,7 +5,7 @@
  *
  * - `partnerClient`: the partner service, with a partner key and, per request, the partner's own CMC grant on her account
  *   (`source.apiEndpoint`, never kept here): `state` (what may be asked for her now), `openCheck` (`POST /partner/v1/checks`, then its GET polled while `reading`),
- *   `check`, `answer`, `close`.
+ *   `check`, `read` (another document of the check's file), `answer`, `close`.
  * - `sessionClient`: the session API with an application key: `open`, `submit`, `read`, `draft`, `answer`, `identify`,
  *   `settleIdentity`, `status`, `close`.
  * - `toDocumentConversation(view, about)`: a session's draft as hds-lib's `DocumentConversation`, so hds-forms' review
@@ -198,13 +198,31 @@ const seg = (s: string): string => {
 
 // ---- the partner service ---- //
 
+/** One document of a check's file (`wouldHold`: read now, this picture would wait, and why). */
+export interface PartnerDocument { documentId: string; pages: number[]; readable: boolean; kind?: string; status: DocumentStatus | 'reading' | 'preparing'; holdCode?: string; errorCode?: string; wouldHold?: string }
+
+/** 2.118.0: with more than one document read for values, all of them, and the one this answer is about (`read`). */
+export type PartnerEnvelope = Envelope<DraftView> & { severalDocuments?: { documents: PartnerDocument[]; read: string } };
+
 export interface PartnerClient {
-  /** `POST /partner/v1/checks` (her consent and the fetch are checked at once: 403, 404), then the draft once read. */
-  openCheck: (source: Source, opts?: WaitOptions & { lang?: string; kinds?: string[] }) => Promise<Envelope<DraftView>>;
-  /** The check's draft as it is (`reading` while a step runs). */
-  check: (session: string) => Promise<Envelope<DraftView>>;
-  /** Her answers; the service fetches the document again through `source` when a step needs it. */
-  answer: (session: string, documentId: string, source: Source, answers: AnswerIn[], opts?: WaitOptions) => Promise<Envelope<DraftView>>;
+  /**
+   * `POST /partner/v1/checks` (her consent and the fetch are checked at once: 403, 404), then the draft once read: the first
+   * document read for values of her file. `severalDocuments` lists the others, read with `read`.
+   */
+  openCheck: (source: Source, opts?: WaitOptions & { lang?: string; kinds?: string[] }) => Promise<PartnerEnvelope>;
+  /** The check's draft as it is (`reading` while a step runs); 2.118.0: `documentId`, another document's. Nothing is read or fetched. */
+  check: (session: string, documentId?: string) => Promise<PartnerEnvelope>;
+  /**
+   * 2.118.0: reads one document of the check, reads it again after a hold or an error, or goes on with a step that ended
+   * `needs-document` (the service fetches it again through `source`, the one the check was opened with). Her consent is checked.
+   */
+  read: (session: string, documentId: string, source: Source, opts?: WaitOptions) => Promise<PartnerEnvelope>;
+  /**
+   * Her answers about one document of the check; the service fetches it again through `source` when a step needs it. 2.118.0: a
+   * step that ends `needs-document` after the request goes on with one `read` (none with `timeoutMs` 0); still `needs-document`, or
+   * the service busy (`busy`, `rate-limited`), her answers are kept: call `read` later.
+   */
+  answer: (session: string, documentId: string, source: Source, answers: AnswerIn[], opts?: WaitOptions) => Promise<PartnerEnvelope>;
   close: (session: string) => Promise<Envelope<CloseResults>>;
   /**
    * 2.113.0: what may be asked for her now (`POST /partner/v1/state`), before a document is chosen or copied; nothing of her
@@ -220,7 +238,10 @@ const STATE_REFUSALS = new Set(['partner-key-refused', 'endpoint-refused', 'pers
 
 export function partnerClient (o: ClientOptions & { partnerKey: string }): PartnerClient {
   const call = caller(o, o?.partnerKey);
-  const check = async (session: string): Promise<Envelope<DraftView>> => await call('GET', `/partner/v1/checks/${seg(session)}`);
+  const doc = (session: string, documentId: string): string => `/partner/v1/checks/${seg(session)}/documents/${seg(documentId)}`;
+  const check = async (session: string, documentId?: string): Promise<PartnerEnvelope> => await call('GET', documentId === undefined ? `/partner/v1/checks/${seg(session)}` : doc(session, documentId));
+  const read = async (session: string, documentId: string, source: Source, wait?: WaitOptions): Promise<PartnerEnvelope> =>
+    await settled<DraftView>(await call('POST', `${doc(session, documentId)}/read`, { source }), async () => await check(session, documentId), o, wait);
   return {
     openCheck: async (source, opts = {}) => {
       const { lang, kinds, ...wait } = opts;
@@ -228,9 +249,18 @@ export function partnerClient (o: ClientOptions & { partnerKey: string }): Partn
       return await settled(first, async () => await check(first.session), o, wait);
     },
     check,
+    read,
     answer: async (session, documentId, source, answers, wait) => {
       const first = await call('POST', `/partner/v1/checks/${seg(session)}/answers`, { source, documentId, answers });
-      return await settled(first, async () => await check(session), o, wait);
+      const out = await settled<DraftView>(first, async () => await check(session, documentId), o, wait);
+      if (out.holdCode !== 'needs-document' || (wait?.timeoutMs ?? o.timeoutMs ?? 1) <= 0) return out;
+      try {
+        return await read(session, documentId, source, wait);
+      } catch (e) {
+        // her answers are kept: the caller reads it later
+        if (['busy', 'rate-limited'].includes((e as HDSLibError).innerObject?.reason)) return out;
+        throw e;
+      }
     },
     close: async (session) => await call('DELETE', `/partner/v1/checks/${seg(session)}`),
     state: async (source) => {

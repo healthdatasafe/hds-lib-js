@@ -137,8 +137,9 @@ describe('[RSC] the Reader session clients', function () {
     const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
     const { fetch, seen } = fakeServer({
       'POST /partner/v1/checks': () => [201, env('reading', { documentId: 'd1', values: [], questions: [], notices: [] })],
-      'GET /partner/v1/checks/s1': () => (++polls < 2 ? [200, env('reading', CHART[0].results)] : [200, env('awaiting-answers', CHART[polls > 2 ? 1 : 0].results)]),
+      'GET /partner/v1/checks/s1': () => (++polls < 2 ? [200, env('reading', CHART[0].results)] : [200, env('awaiting-answers', CHART[0].results)]),
       'POST /partner/v1/checks/s1/answers': () => [202, env('reading', CHART[0].results)],
+      'GET /partner/v1/checks/s1/documents/d1': () => [200, env('awaiting-answers', CHART[1].results)],
       'DELETE /partner/v1/checks/s1': () => [200, env('closed', { records: 1 })]
     });
     const p = rs.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
@@ -150,6 +151,57 @@ describe('[RSC] the Reader session clients', function () {
     assert.deepStrictEqual(seen.find(r => r.method === 'POST' && r.path.endsWith('/answers')).body, { source, documentId: 'd1', answers: [{ questionId: 'draft-e3', action: 'confirm', day: '2026-03-01' }] });
     assert.strictEqual((await p.close('s1')).status, 'closed');
     assert.ok(seen.every(r => r.headers.authorization === `Bearer ${PARTNER_KEY}`));
+  });
+
+  it('[RSC6] 2.118.0: several documents listed while it polls, each checked, read and answered by its id', async () => {
+    const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
+    const severalDocuments = { documents: [{ documentId: 'd1', pages: [1], readable: true, status: 'awaiting-answers' }, { documentId: 'd2', pages: [2], readable: true, status: 'prepared' }], read: 'd1' };
+    const { fetch, seen } = fakeServer({
+      'POST /partner/v1/checks': () => [201, env('reading', LAB[0].results, { severalDocuments })],
+      'GET /partner/v1/checks/s1': () => [200, env('awaiting-answers', LAB[0].results, { severalDocuments })],
+      'GET /partner/v1/checks/s1/documents/d2': () => [200, env('awaiting-answers', { ...LAB[1].results, documentId: 'd2' })],
+      'POST /partner/v1/checks/s1/documents/d2/read': () => [202, env('reading', { documentId: 'd2', values: [], questions: [], notices: [] })],
+      'POST /partner/v1/checks/s1/answers': () => [200, env('read', { ...LAB[1].results, documentId: 'd2' })]
+    });
+    const p = rs.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    assert.deepStrictEqual((await p.openCheck(source)).severalDocuments, severalDocuments);
+    const second = await p.read('s1', 'd2', source);
+    assert.deepStrictEqual([second.status, second.results.documentId], ['awaiting-answers', 'd2']);
+    assert.deepStrictEqual(seen.find(r => r.path.endsWith('/read')).body, { source });
+    assert.strictEqual((await p.check('s1', 'd2')).results.documentId, 'd2');
+    assert.strictEqual((await p.answer('s1', 'd2', source, [{ questionId: 'q', action: 'skip' }])).status, 'read');
+    assert.strictEqual(seen.at(-1).body.documentId, 'd2');
+    assert.ok(seen.every(r => !r.path.includes('grant') && r.headers.authorization === `Bearer ${PARTNER_KEY}`));
+  });
+
+  it('[RSC7] 2.118.0: an answer whose step ends needs-document goes on with one read; her answers kept when the service is busy; none with timeoutMs 0', async () => {
+    const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
+    const held = [200, env('on-hold', PAGED[1].results, { holdCode: 'needs-document' })];
+    let answered = [202, env('reading', PAGED[0].results)];
+    let read = [200, env('awaiting-answers', PAGED[2].results)];
+    const { fetch, seen } = fakeServer({
+      'POST /partner/v1/checks/s1/answers': () => answered,
+      'GET /partner/v1/checks/s1/documents/d1': () => held,
+      'POST /partner/v1/checks/s1/documents/d1/read': () => read
+    });
+    const p = rs.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    const answer = async (opts) => await p.answer('s1', 'd1', source, [{ questionId: 'q', action: 'confirm', day: '2024-05-02' }], opts);
+    const reads = () => seen.filter(r => r.path.endsWith('/read')).length;
+    assert.deepStrictEqual([(await answer()).status, reads()], ['awaiting-answers', 1]);
+    assert.deepStrictEqual(seen.find(r => r.path.endsWith('/read')).body, { source });
+    read = held;
+    const still = await answer();
+    assert.deepStrictEqual([still.status, still.holdCode, reads()], ['on-hold', 'needs-document', 2], 'no loop');
+    for (const [status, id] of [[409, 'busy'], [429, 'rate-limited']]) {
+      read = [status, { error: { id } }];
+      assert.strictEqual((await answer()).holdCode, 'needs-document');
+    }
+    read = [409, { error: { id: 'document-changed' } }];
+    await assert.rejects(answer(), (e) => e.innerObject.reason === 'document-changed');
+    const before = reads();
+    answered = held;
+    assert.strictEqual((await answer({ timeoutMs: 0 })).holdCode, 'needs-document');
+    assert.strictEqual(reads(), before);
   });
 
   it('[RSC3] refusals carry the server\'s code and status, never the key; still reading past the time; no polling with timeoutMs 0', async () => {
