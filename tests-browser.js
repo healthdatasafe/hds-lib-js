@@ -377,9 +377,46 @@ const errorIds = Object.freeze({
   // paired with (a later accept replaced it), refused when retried; never
   // retried (open-pryv.io 2.0.0-rc.90+).
   INCOMING_ACCEPT_SUPERSEDED: 'cmc-incoming-accept-superseded',
+  // Counterparty identity check (open-pryv.io 2.0.0-rc.99).
+  // The counterparty's claimed `{ username, host }` is not the one the
+  // endpoint its traffic uses belongs to (accepter side: the offer's
+  // requester vs the capability URL; requester side: the accept's `from` vs
+  // the granted endpoint). `failure.detail = { claimed, endpoint, cause }`.
+  // Permanent.
+  COUNTERPARTY_UNVERIFIED: 'cmc-counterparty-unverified',
+  // The named host's service information could not be read; retried.
+  COUNTERPARTY_VERIFICATION_UNAVAILABLE: 'cmc-counterparty-verification-unavailable',
+  // The event read through the capability URL is not in that capability's own
+  // offer stream: not an offer the requester's core minted. Permanent.
+  CAPABILITY_OFFER_NOT_MINTED: 'cmc-capability-offer-not-minted',
+  // Requester side: the granted access, read with its own token, was not
+  // minted for this account (`failure.detail.cause`). Permanent.
+  INCOMING_ACCEPT_GRANT_MISMATCH: 'cmc-incoming-accept-grant-mismatch',
+  // Requester side: the same check could not be made; retried.
+  INCOMING_ACCEPT_GRANT_UNREADABLE: 'cmc-incoming-accept-grant-unreadable',
+  // Accepter side: a back-channel named another endpoint than the one the
+  // relationship's counterparty was verified on. Permanent.
+  BACK_CHANNEL_ENDPOINT_MISMATCH: 'cmc-back-channel-endpoint-mismatch',
+  // API error on `events.create` of a `consent/request-cmc` with a
+  // capability: the core could not read its own account's identity to stamp
+  // on the offer. Nothing is stored; write it again.
+  MINT_IDENTITY_UNAVAILABLE: 'cmc-mint-identity-unavailable',
   // An app or shared access wrote a protocol record outside the plugin's own
   // paths (answered 403 `forbidden` with this `data.id`).
   PROTECTED_EVENT_WRITE: 'cmc-protected-event-write',
+  // An app or shared access created or updated an access with a permission
+  // under `:_cmc:_internal` (403 `forbidden`, open-pryv.io release after
+  // 2.0.0-rc.98).
+  PROTECTED_STREAM_GRANT: 'cmc-protected-stream-grant',
+  // A counterparty access (the peer's token on this account) updated, trashed
+  // or deleted a chat or system message, or an event on a chats / collectors
+  // stream, that it did not create (403 `forbidden`, open-pryv.io release
+  // after 2.0.0-rc.98).
+  COUNTERPARTY_NOT_AUTHOR: 'cmc-counterparty-not-author',
+  // An accept refused because the account already relates to another
+  // identity whose per-peer stream ids would be the same (accept trigger
+  // `failure.reason`, permanent; open-pryv.io 2.0.0-rc.99).
+  COUNTERPARTY_IDENTITY_CONFLICT: 'cmc-counterparty-identity-conflict',
   REVOKE_DELETE_FAILED: 'cmc-revoke-delete-failed',
   REVOKE_DELIVERY_FAILED: 'cmc-revoke-delivery-failed',
   REVOKE_FORBIDDEN: 'cmc-revoke-forbidden',
@@ -2907,10 +2944,23 @@ const errorIds = Object.freeze({
    * log in directly before retrying.
    */
   GENUINE_LOGIN_REQUIRED: 'delegation-genuine-login-required',
+  /**
+   * From core 2.0.0-rc.98: a delegate token (a session obtained with
+   * `getToken`) called `getToken`, `acceptAttach` or `createAccount` on the
+   * account it operates. A delegate token does not act as a delegate (no
+   * delegation chains): these calls need a sign-in of the account itself.
+   */
+  CHAIN_NOT_ALLOWED: 'delegation-chain-not-allowed',
   NOT_FOUND: 'delegation-not-found',
   INVITE_EXPIRED: 'delegation-invite-expired',
   NOT_ACTIVE: 'delegation-not-active',
   USERNAME_TAKEN: 'delegation-username-taken',
+  /**
+   * `createAccount`: the username does not follow the registration rules
+   * (5 to 60 lowercase letters, digits and `-`, not starting nor ending with
+   * `-`).
+   */
+  INVALID_USERNAME: 'delegation-invalid-username',
   UNKNOWN_CORE: 'delegation-unknown-core',
   CREATION_FAILED: 'delegation-creation-failed',
   PERSONAL_TOKEN_REQUIRED: 'delegation-personal-token-required',
@@ -2921,7 +2971,28 @@ const errorIds = Object.freeze({
    * records no delegation lineage (CMC consent accept / scope update /
    * request). Only the account owner can.
    */
-  GRANT_REQUIRES_OWNER: 'delegation-grant-requires-owner'
+  GRANT_REQUIRES_OWNER: 'delegation-grant-requires-owner',
+  /**
+   * `detachDelegate`: `opts.keepAccessIds` names an access that is not a
+   * consent grant given through the relationship removed; nothing changed.
+   */
+  INVALID_KEEP_LIST: 'delegation-invalid-keep-list',
+  /**
+   * From core 2.0.0-rc.99: an account holds as many pending invites as it
+   * may (`requestAttach`, HTTP 429). `data.side` says which side is full:
+   * `'received'` (the delegate must answer some of its invites first) or
+   * `'sent'` (the inviting account must cancel some; `data.limit` gives the
+   * limit). Invites sent for an account transfer are outside both limits.
+   * Also answered, whatever the limit, to an account already holding 1000 or
+   * more older pending invites until enough of them are deleted.
+   */
+  TOO_MANY_PENDING_INVITES: 'delegation-too-many-pending-invites',
+  /**
+   * From core 2.0.0-rc.99: the account created as many controlled accounts
+   * today as it may (`createAccount`, HTTP 429 with `Retry-After`).
+   * `data: { limit, retryAfterSeconds }`.
+   */
+  TOO_MANY_ACCOUNTS_CREATED: 'delegation-too-many-accounts-created'
 });
 
 const DELEGATION_ID_VALUES = new Set(Object.values(errorIds));
@@ -3039,7 +3110,13 @@ class Delegation {
   /**
    * B invites a delegate. `POST /delegations/attach-request`.
    * A delegate PAT acting as B MAY call this (that is how a delegate adds a
-   * co-delegate).
+   * co-delegate); it stays allowed from core 2.0.0-rc.98, unlike
+   * `getToken` / `acceptAttach` / `createAccount`.
+   *
+   * From core 2.0.0-rc.99 an invite expires 30 days after it is made, and
+   * pending invites are limited on both sides: past the limit this throws
+   * {@link DelegationError} `delegation-too-many-pending-invites` (429) with
+   * `data.side` `'received'` or `'sent'`.
    *
    * @param {string} delegateUsername  the account to invite as delegate.
    * @returns {Promise<DelegationRecord>} the pending invite record
@@ -3063,6 +3140,8 @@ class Delegation {
 
   /**
    * List the delegates of the connected (B) account. `GET /delegations/delegates`.
+   * From core 2.0.0-rc.99, invites not answered within their 30 days are left
+   * out (an account-transfer invite stays listed).
    *
    * @returns {Promise<DelegateRecord[]>} each `{ relId, delegate:{username,
    *   hostSlug}, status, requestedAt, activatedAt?, lastTokenIssuedAt? }`.
@@ -3106,6 +3185,13 @@ class Delegation {
    * A accepts a pending invite from a controlled account.
    * `POST /delegations/controlled/{username}/accept`.
    *
+   * Needs a sign-in of A itself: from core 2.0.0-rc.98, a delegate token
+   * (a connection obtained with {@link getToken} / {@link openControlled}) is
+   * refused with {@link DelegationError} `delegation-chain-not-allowed` (403).
+   * An invite not answered within its 30 days throws
+   * {@link DelegationError} `delegation-invite-expired` (410; from core
+   * 2.0.0-rc.99 the invite is then removed): ask the account to invite again.
+   *
    * @param {string} controlledUsername  the inviting account.
    * @returns {Promise<DelegationRecord>} `{ relId, controlled:{username},
    *   status:'active', activatedAt }`.
@@ -3117,6 +3203,9 @@ class Delegation {
   /**
    * A refuses a pending invite. `POST /delegations/controlled/{username}/refuse`.
    * A unilateral decline (not a detach) — gated on A's personal token.
+   * From core 2.0.0-rc.99 it applies to a pending invite only: on an active
+   * or stale relationship it throws {@link DelegationError}
+   * `delegation-not-found` (404).
    *
    * @param {string} controlledUsername  the inviting account.
    * @returns {Promise<void>}
@@ -3128,6 +3217,9 @@ class Delegation {
   /**
    * List the accounts the connected (A) account controls.
    * `GET /delegations/controlled`.
+   *
+   * From core 2.0.0-rc.99, invites not answered within their 30 days are left
+   * out.
    *
    * @returns {Promise<ControlledRecord[]>} each `{ relId, controlled:{username,
    *   hostSlug}, status, requestedAt, activatedAt? }`. `status` may be
@@ -3154,6 +3246,11 @@ class Delegation {
    * `POST /delegations/controlled/{username}/token`. On a torn-down
    * relationship the mirror flips to `stale` and this throws
    * {@link DelegationError} `delegation-not-active`.
+   *
+   * Needs a sign-in of A itself: from core 2.0.0-rc.98, a delegate token
+   * (this connection is itself a delegate session on A) is refused with
+   * {@link DelegationError} `delegation-chain-not-allowed` (403). A delegate
+   * token does not reach the accounts the controlled account manages.
    *
    * @param {string} controlledUsername  the controlled account.
    * @returns {Promise<{token: string, apiEndpoint: string}>} the delegate PAT
@@ -3191,13 +3288,53 @@ class Delegation {
    * password-less account is reachable only through delegates until one sets
    * a password. `core` picks the target core (default = A's own).
    *
+   * Needs a sign-in of A itself: from core 2.0.0-rc.98, a delegate token is
+   * refused with {@link DelegationError} `delegation-chain-not-allowed` (403).
+   *
+   * From core 2.0.0-rc.99 the creation follows the platform's registration
+   * policy (unless the platform opts out):
+   *   - where registration needs an invitation token, pass one as
+   *     `params.invitationToken`; without a valid one the core answers
+   *     `400 invitationToken-invalid`;
+   *   - while the platform setup is pending, `403 forbidden`;
+   *   - one account creates at most a set number of accounts a day (20 by
+   *     default): {@link DelegationError} `delegation-too-many-accounts-created`
+   *     (429, `data: { limit, retryAfterSeconds }`);
+   *   - an email already held by another account answers
+   *     `409 item-already-exists` with `data: { email }` (it answered
+   *     `delegation-username-taken` before);
+   *   - a failed creation does not count toward the daily limit, except one
+   *     refused for a wrong invitation token or for an email held by
+   *     another account.
+   * `invitationToken-invalid`, `forbidden` and `item-already-exists` are not
+   * `delegation-*` ids: they reject as plain `pryv` API errors, not as a
+   * {@link DelegationError}.
+   *
    * @param {Object} params
    * @param {string} params.username   the new account's username.
    * @param {string} [params.email]    optional email.
    * @param {string} [params.password] optional password (random if omitted).
    * @param {string} [params.core]     optional target core (id or URL).
    * @param {string} [params.language] optional preferred language.
-   * @returns {Promise<{delegation: DelegationRecord, apiEndpoint?: string}>}
+   * @param {string} [params.invitationToken] the invitation token, where the
+   *   creating core's registration requires one (core 2.0.0-rc.99 or later,
+   *   else refused with `invitationToken-invalid`, 400; an older core
+   *   ignores it).
+   * @param {string} [params.emailProof] the proof answered by
+   *   `POST {register}email-challenge/verify` for `email` (the code challenge
+   *   run with the address's owner). Read only where the platform requires a
+   *   proved address at registration
+   *   (`account.emailVerification.requireAtRegistration`); a proof that is not
+   *   valid is refused with `forbidden` (403) and
+   *   `data.emailVerificationRequired: true`, nothing created.
+   * @returns {Promise<{delegation: DelegationRecord, apiEndpoint?: string, emailStatus?: ('proved'|'asserted'|'pending'), emailVerificationSent?: boolean}>}
+   *   `emailStatus` says what became of `email`: `'proved'` (the account's
+   *   email, proved by `emailProof`), `'asserted'` (the account's email, the
+   *   platform asks no proof), `'pending'` (not the account's email yet: it
+   *   becomes it once its holder opens the verification link mailed to it).
+   *   `emailVerificationSent` comes with `'pending'`: whether that mail went
+   *   out. Both are absent when no `email` was given, or from a core of an
+   *   earlier release.
    */
   async createAccount (params) {
     if (params == null || typeof params.username !== 'string' || params.username.length === 0) {
@@ -3208,8 +3345,15 @@ class Delegation {
     if (params.password !== undefined) body.password = params.password;
     if (params.core !== undefined) body.core = params.core;
     if (params.language !== undefined) body.language = params.language;
+    if (params.invitationToken !== undefined) body.invitationToken = params.invitationToken;
+    if (params.emailProof !== undefined) body.emailProof = params.emailProof;
     const res = await this._apiOne('delegations.createAccount', body);
-    return { delegation: res.delegation, apiEndpoint: res.apiEndpoint };
+    return {
+      delegation: res.delegation,
+      apiEndpoint: res.apiEndpoint,
+      ...(res.emailStatus !== undefined ? { emailStatus: res.emailStatus } : {}),
+      ...(res.emailVerificationSent !== undefined ? { emailVerificationSent: res.emailVerificationSent } : {})
+    };
   }
 }
 
@@ -14139,7 +14283,8 @@ class Connection {
     const fs = __webpack_require__(/*! fs */ "?e606");
     const path = __webpack_require__(/*! path */ "?2070");
 
-    if (!fs || !path) {
+    // browser bundles map fs and path to empty modules (package.json "browser" field)
+    if (typeof fs?.openAsBlob !== 'function' || typeof path?.basename !== 'function') {
       throw new Error('createEventWithFile is only available in Node.js. Use createEventWithFormData in browser.');
     }
 
@@ -74599,7 +74744,7 @@ const validate = validate10;/* harmony default export */ const __WEBPACK_DEFAULT
 (module) {
 
 "use strict";
-module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.22.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
+module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.23.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","browser":{"fs":false,"path":false},"dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
 
 /***/ }
 
