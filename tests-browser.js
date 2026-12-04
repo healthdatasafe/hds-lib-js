@@ -37203,7 +37203,7 @@ exports.toDocumentConversation = toDocumentConversation;
  *
  * - `partnerClient`: the partner service, with a partner key and, per request, the partner's own CMC grant on her account
  *   (`source.apiEndpoint`, never kept here): `state` (what may be asked for her now), `openCheck` (`POST /partner/v1/checks`, then its GET polled while `reading`),
- *   `check`, `answer`, `close`.
+ *   `check`, `read` (another document of the check's file), `answer`, `close`.
  * - `sessionClient`: the session API with an application key: `open`, `submit`, `read`, `draft`, `answer`, `identify`,
  *   `settleIdentity`, `status`, `close`.
  * - `toDocumentConversation(view, about)`: a session's draft as hds-lib's `DocumentConversation`, so hds-forms' review
@@ -37298,7 +37298,9 @@ const seg = (s) => {
 const STATE_REFUSALS = new Set(['partner-key-refused', 'endpoint-refused', 'person-consent-required', 'no-correction-child', 'bad-request']);
 function partnerClient(o) {
     const call = caller(o, o?.partnerKey);
-    const check = async (session) => await call('GET', `/partner/v1/checks/${seg(session)}`);
+    const doc = (session, documentId) => `/partner/v1/checks/${seg(session)}/documents/${seg(documentId)}`;
+    const check = async (session, documentId) => await call('GET', documentId === undefined ? `/partner/v1/checks/${seg(session)}` : doc(session, documentId));
+    const read = async (session, documentId, source, wait) => await settled(await call('POST', `${doc(session, documentId)}/read`, { source }), async () => await check(session, documentId), o, wait);
     return {
         openCheck: async (source, opts = {}) => {
             const { lang, kinds, ...wait } = opts;
@@ -37306,9 +37308,21 @@ function partnerClient(o) {
             return await settled(first, async () => await check(first.session), o, wait);
         },
         check,
+        read,
         answer: async (session, documentId, source, answers, wait) => {
             const first = await call('POST', `/partner/v1/checks/${seg(session)}/answers`, { source, documentId, answers });
-            return await settled(first, async () => await check(session), o, wait);
+            const out = await settled(first, async () => await check(session, documentId), o, wait);
+            if (out.holdCode !== 'needs-document' || (wait?.timeoutMs ?? o.timeoutMs ?? 1) <= 0)
+                return out;
+            try {
+                return await read(session, documentId, source, wait);
+            }
+            catch (e) {
+                // her answers are kept: the caller reads it later
+                if (['busy', 'rate-limited'].includes(e.innerObject?.reason))
+                    return out;
+                throw e;
+            }
         },
         close: async (session) => await call('DELETE', `/partner/v1/checks/${seg(session)}`),
         state: async (source) => {
@@ -71161,8 +71175,9 @@ describe('[RSC] the Reader session clients', function () {
     const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
     const { fetch, seen } = fakeServer({
       'POST /partner/v1/checks': () => [201, env('reading', { documentId: 'd1', values: [], questions: [], notices: [] })],
-      'GET /partner/v1/checks/s1': () => (++polls < 2 ? [200, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[0].results)] : [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[polls > 2 ? 1 : 0].results)]),
+      'GET /partner/v1/checks/s1': () => (++polls < 2 ? [200, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[0].results)] : [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[0].results)]),
       'POST /partner/v1/checks/s1/answers': () => [202, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[0].results)],
+      'GET /partner/v1/checks/s1/documents/d1': () => [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.CHART[1].results)],
       'DELETE /partner/v1/checks/s1': () => [200, env('closed', { records: 1 })]
     });
     const p = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
@@ -71174,6 +71189,57 @@ describe('[RSC] the Reader session clients', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(seen.find(r => r.method === 'POST' && r.path.endsWith('/answers')).body, { source, documentId: 'd1', answers: [{ questionId: 'draft-e3', action: 'confirm', day: '2026-03-01' }] });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await p.close('s1')).status, 'closed');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(seen.every(r => r.headers.authorization === `Bearer ${PARTNER_KEY}`));
+  });
+
+  it('[RSC6] 2.118.0: several documents listed while it polls, each checked, read and answered by its id', async () => {
+    const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
+    const severalDocuments = { documents: [{ documentId: 'd1', pages: [1], readable: true, status: 'awaiting-answers' }, { documentId: 'd2', pages: [2], readable: true, status: 'prepared' }], read: 'd1' };
+    const { fetch, seen } = fakeServer({
+      'POST /partner/v1/checks': () => [201, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results, { severalDocuments })],
+      'GET /partner/v1/checks/s1': () => [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[0].results, { severalDocuments })],
+      'GET /partner/v1/checks/s1/documents/d2': () => [200, env('awaiting-answers', { ..._test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[1].results, documentId: 'd2' })],
+      'POST /partner/v1/checks/s1/documents/d2/read': () => [202, env('reading', { documentId: 'd2', values: [], questions: [], notices: [] })],
+      'POST /partner/v1/checks/s1/answers': () => [200, env('read', { ..._test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.LAB[1].results, documentId: 'd2' })]
+    });
+    const p = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((await p.openCheck(source)).severalDocuments, severalDocuments);
+    const second = await p.read('s1', 'd2', source);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([second.status, second.results.documentId], ['awaiting-answers', 'd2']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(seen.find(r => r.path.endsWith('/read')).body, { source });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await p.check('s1', 'd2')).results.documentId, 'd2');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await p.answer('s1', 'd2', source, [{ questionId: 'q', action: 'skip' }])).status, 'read');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(seen.at(-1).body.documentId, 'd2');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(seen.every(r => !r.path.includes('grant') && r.headers.authorization === `Bearer ${PARTNER_KEY}`));
+  });
+
+  it('[RSC7] 2.118.0: an answer whose step ends needs-document goes on with one read; her answers kept when the service is busy; none with timeoutMs 0', async () => {
+    const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
+    const held = [200, env('on-hold', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.PAGED[1].results, { holdCode: 'needs-document' })];
+    let answered = [202, env('reading', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.PAGED[0].results)];
+    let read = [200, env('awaiting-answers', _test_utils_readerSessionDrafts_js__WEBPACK_IMPORTED_MODULE_3__.PAGED[2].results)];
+    const { fetch, seen } = fakeServer({
+      'POST /partner/v1/checks/s1/answers': () => answered,
+      'GET /partner/v1/checks/s1/documents/d1': () => held,
+      'POST /partner/v1/checks/s1/documents/d1/read': () => read
+    });
+    const p = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerSession.partnerClient({ baseUrl: 'https://reader.example', partnerKey: PARTNER_KEY, fetch, pollMs: 0 });
+    const answer = async (opts) => await p.answer('s1', 'd1', source, [{ questionId: 'q', action: 'confirm', day: '2024-05-02' }], opts);
+    const reads = () => seen.filter(r => r.path.endsWith('/read')).length;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([(await answer()).status, reads()], ['awaiting-answers', 1]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(seen.find(r => r.path.endsWith('/read')).body, { source });
+    read = held;
+    const still = await answer();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([still.status, still.holdCode, reads()], ['on-hold', 'needs-document', 2], 'no loop');
+    for (const [status, id] of [[409, 'busy'], [429, 'rate-limited']]) {
+      read = [status, { error: { id } }];
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await answer()).holdCode, 'needs-document');
+    }
+    read = [409, { error: { id: 'document-changed' } }];
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(answer(), (e) => e.innerObject.reason === 'document-changed');
+    const before = reads();
+    answered = held;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((await answer({ timeoutMs: 0 })).holdCode, 'needs-document');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(reads(), before);
   });
 
   it('[RSC3] refusals carry the server\'s code and status, never the key; still reading past the time; no polling with timeoutMs 0', async () => {
