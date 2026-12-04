@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [2.117.0] - 2026-12-04
+
+### Changed
+
+- **Dependencies**: `pryv`, `@pryv/socket.io`, `@pryv/monitor`, `@pryv/delegation`, `@pryv/encryption` 3.22.0 → 3.23.0;
+  `@pryv/cmc` 3.26.0 → 3.27.0. Additive: new CMC error ids (counterparty identity check, `cmc-protected-stream-grant`,
+  `cmc-counterparty-not-author`, …), group settings typings (`account.getGroupSettings` / `setGroupSettings`,
+  `memberAttribution`), delegation `createAccount` `invitationToken` / `emailProof` and new error ids.
+- **For a host reading chat**: `ChatMessageContent.sentBy` is now `ChatSentBy`, the member's account **or** `{ pseudonym }`
+  (a group in `pseudonym` mode), or absent (`none`): do not assume `sentBy.username`. hds-lib reads no `sentBy` itself.
+  The revoke helpers still wait for the outcome by default (as in 3.26.0).
+
 ## [2.116.0] - 2026-12-04
 
 ### Security
