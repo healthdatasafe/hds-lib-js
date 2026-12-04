@@ -153,7 +153,7 @@ describe('[RSC] the Reader session clients', function () {
     assert.ok(seen.every(r => r.headers.authorization === `Bearer ${PARTNER_KEY}`));
   });
 
-  it('[RSC6] 2.116.0: several documents listed while it polls, each checked, read and answered by its id', async () => {
+  it('[RSC6] 2.118.0: several documents listed while it polls, each checked, read and answered by its id', async () => {
     const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
     const severalDocuments = { documents: [{ documentId: 'd1', pages: [1], readable: true, status: 'awaiting-answers' }, { documentId: 'd2', pages: [2], readable: true, status: 'prepared' }], read: 'd1' };
     const { fetch, seen } = fakeServer({
@@ -174,7 +174,7 @@ describe('[RSC] the Reader session clients', function () {
     assert.ok(seen.every(r => !r.path.includes('grant') && r.headers.authorization === `Bearer ${PARTNER_KEY}`));
   });
 
-  it('[RSC7] 2.116.0: an answer whose step ends needs-document goes on with one read; her answers kept when the service is busy; none with timeoutMs 0', async () => {
+  it('[RSC7] 2.118.0: an answer whose step ends needs-document goes on with one read; her answers kept when the service is busy; none with timeoutMs 0', async () => {
     const source = { apiEndpoint: 'https://grant@her.example/', eventId: HER };
     const held = [200, env('on-hold', PAGED[1].results, { holdCode: 'needs-document' })];
     let answered = [202, env('reading', PAGED[0].results)];

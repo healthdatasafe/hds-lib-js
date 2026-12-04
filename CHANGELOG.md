@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [2.118.0] - 2026-12-04
+
+### Added (plan 128, B-2026-12-02-1 and B-2026-12-01-42: a partner names a document; needs the hds-reader-engine after 0.63.0)
+
+- **`readerSession.partnerClient`**: `read(session, documentId, source)` reads another document of the check's file (two reports in
+  one PDF), reads one again after a hold or an error, or goes on with a step that ended `needs-document`; `check(session, documentId)`
+  is that document's draft. Every draft carries `severalDocuments` (`PartnerDocument`, `PartnerEnvelope`) when there is more than one
+  to read: `openCheck` lost it while it polled.
+- `answer` polls the document it answered (it polled the check's first one), and goes on by itself, once, when the step ends
+  `needs-document` after the request.
+
 ## [2.117.0] - 2026-12-04
 
 ### Changed

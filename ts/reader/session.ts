@@ -201,7 +201,7 @@ const seg = (s: string): string => {
 /** One document of a check's file (`wouldHold`: read now, this picture would wait, and why). */
 export interface PartnerDocument { documentId: string; pages: number[]; readable: boolean; kind?: string; status: DocumentStatus | 'reading' | 'preparing'; holdCode?: string; errorCode?: string; wouldHold?: string }
 
-/** 2.116.0: with more than one document read for values, all of them, and the one this answer is about (`read`). */
+/** 2.118.0: with more than one document read for values, all of them, and the one this answer is about (`read`). */
 export type PartnerEnvelope = Envelope<DraftView> & { severalDocuments?: { documents: PartnerDocument[]; read: string } };
 
 export interface PartnerClient {
@@ -210,15 +210,15 @@ export interface PartnerClient {
    * document read for values of her file. `severalDocuments` lists the others, read with `read`.
    */
   openCheck: (source: Source, opts?: WaitOptions & { lang?: string; kinds?: string[] }) => Promise<PartnerEnvelope>;
-  /** The check's draft as it is (`reading` while a step runs); 2.116.0: `documentId`, another document's. Nothing is read or fetched. */
+  /** The check's draft as it is (`reading` while a step runs); 2.118.0: `documentId`, another document's. Nothing is read or fetched. */
   check: (session: string, documentId?: string) => Promise<PartnerEnvelope>;
   /**
-   * 2.116.0: reads one document of the check, reads it again after a hold or an error, or goes on with a step that ended
+   * 2.118.0: reads one document of the check, reads it again after a hold or an error, or goes on with a step that ended
    * `needs-document` (the service fetches it again through `source`, the one the check was opened with). Her consent is checked.
    */
   read: (session: string, documentId: string, source: Source, opts?: WaitOptions) => Promise<PartnerEnvelope>;
   /**
-   * Her answers about one document of the check; the service fetches it again through `source` when a step needs it. 2.116.0: a
+   * Her answers about one document of the check; the service fetches it again through `source` when a step needs it. 2.118.0: a
    * step that ends `needs-document` after the request goes on with one `read` (none with `timeoutMs` 0); still `needs-document`, or
    * the service busy (`busy`, `rate-limited`), her answers are kept: call `read` later.
    */
