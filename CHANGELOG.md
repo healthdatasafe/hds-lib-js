@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [2.116.0] - 2026-12-04
+
+### Security
+
+- pryv 3.22.0: stricter apiEndpoint parsing.
+
+### Changed
+
+- **Dependencies**: `pryv`, `@pryv/socket.io`, `@pryv/monitor`, `@pryv/delegation`, `@pryv/encryption` 3.21.0 → 3.22.0;
+  `@pryv/cmc` 3.25.0 → 3.26.0.
+- **For a host**: `pryv.utils.extractTokenAndAPIEndpoint` / `new pryv.Connection(apiEndpoint)` now throw
+  `Invalid apiEndpoint: ambiguous URL` on an endpoint other parsers could read differently (more than one `@`, a query or
+  fragment, a backslash or white space, a token with `:`, `%` or `@`); only `http` and `https`. `pryv.utils.buildAPIEndpoint`
+  refuses a token it cannot place. `Service` login and endpoint building refuse usernames other than letters, digits and `-`.
+  hds-lib builds no such endpoint itself; no API change in hds-lib.
+
 ## [2.115.1] - 2026-12-03
 
 ### Fixed (plan 128: 2.115.0's batches never half written in silence)
