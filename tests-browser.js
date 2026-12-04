@@ -59,6 +59,10 @@ const ET_SYSTEM_SCOPE_UPDATE = ET_SCOPE_UPDATE;
 // offboarding sweep (written by the server only).
 const ET_MEMBER_ACCESS = 'consent/member-access-cmc';
 const ET_MEMBER_REVOKE = 'consent/member-revoke-cmc';
+// Written by the server only, on the requester's side: one record per
+// accepted relationship (counterparty, invite, live or ended), on the stream
+// the invite was published on. Read with `listRelationships`.
+const ET_RELATIONSHIP = 'consent/relationship-cmc';
 
 const EVENT_TYPES_LIFECYCLE = [ET_REQUEST, ET_ACCEPT, ET_REFUSE, ET_REVOKE];
 const EVENT_TYPES_CHAT = [ET_CHAT];
@@ -380,6 +384,9 @@ const errorIds = Object.freeze({
   REVOKE_DELIVERY_FAILED: 'cmc-revoke-delivery-failed',
   REVOKE_FORBIDDEN: 'cmc-revoke-forbidden',
   REVOKE_NO_PEER_ENDPOINT: 'cmc-revoke-no-peer-endpoint',
+  // Client-side: the token was refused while a revoke helper waited for an
+  // outcome, and the revoke did not name that token's own access.
+  REVOKE_OUTCOME_UNKNOWN: 'cmc-revoke-outcome-unknown',
   SCOPE_UPDATE_TARGET_STREAM_MISMATCH: 'cmc-scope-update-target-stream-mismatch',
   USER_CHOICE_NOT_ALLOWED: 'cmc-consent-user-choice-not-allowed',
   // Group membership, refused when the trigger is written (`error.data.id`).
@@ -397,6 +404,8 @@ const errorIds = Object.freeze({
   MEMBER_ACCESS_EXPIRY_OUT_OF_RANGE: 'cmc-member-access-expiry-out-of-range',
   // Too many requests from this membership in the last minute.
   MEMBER_ACCESS_RATE_LIMITED: 'cmc-member-access-rate-limited',
+  // Too many chat messages from this membership (HTTP 429, `Retry-After`).
+  MEMBER_CHAT_RATE_LIMITED: 'cmc-member-chat-rate-limited',
   // A request for the same patient is still running: ask again shortly.
   MEMBER_ACCESS_IN_FLIGHT: 'cmc-member-access-in-flight',
   // A membership offer asked for more than team streams at `read` or
@@ -418,7 +427,9 @@ const errorIds = Object.freeze({
   MEMBER_ACCESS_NOT_RETRYABLE: 'cmc-member-access-not-retryable',
   // An offboarding sweep could not delete every access it minted.
   MEMBER_REVOKE_RESIDUAL: 'cmc-member-revoke-residual',
-  // Chat and alerts from a member to the group are not supported.
+  // A member channel the core does not support: chat or alerts from a member
+  // to the group, a chat update by a member (a member reply on a patient's
+  // chat stream is supported by cores that relay it).
   MEMBER_CHANNEL_NOT_SUPPORTED: 'cmc-member-channel-not-supported',
   // Client-side: the group's core answered without a member access and
   // without a failure, so it does not support member access.
@@ -792,6 +803,109 @@ async function listInviteAccepters (conn, params) {
   return { items };
 }
 
+const RELATIONSHIP_STATES = ['live', 'ended', 'all'];
+const RELATIONSHIP_ID_PREFIX = 'cmcrl_';
+
+function actorOrNull (value) {
+  if (value == null || typeof value !== 'object') return null;
+  if (typeof value.username !== 'string' || value.username === '' ||
+      typeof value.host !== 'string' || value.host === '') return null;
+  // Identity only, whatever else a record carries.
+  return { username: value.username, host: value.host };
+}
+
+function numberOrNull (value) {
+  return (typeof value === 'number' && Number.isFinite(value)) ? value : null;
+}
+
+function relationshipFromEvent (event) {
+  const c = (event && event.content) || {};
+  const counterparty = actorOrNull(c.counterparty);
+  let peerSlug = null;
+  if (counterparty != null) {
+    try { peerSlug = counterpartySlug(counterparty); } catch (_e) { /* not slug-safe: no chat stream either */ }
+  }
+  const features = (c.features != null && typeof c.features === 'object')
+    ? { chat: c.features.chat === true, systemMessaging: c.features.systemMessaging === true }
+    : null;
+  return {
+    relationshipEventId: event.id,
+    counterparty,
+    peerSlug,
+    scopeStreamId: (typeof c.scopeStreamId === 'string' && c.scopeStreamId) ||
+      (event.streamIds && event.streamIds[0]) || event.streamId || null,
+    appCode: (typeof c.appCode === 'string' && c.appCode) || null,
+    inviteEventId: (typeof c.inviteEventId === 'string' && c.inviteEventId) || null,
+    mode: (c.mode === 'single-use' || c.mode === 'open-link') ? c.mode : null,
+    membership: c.membership === true,
+    features,
+    state: (typeof c.state === 'string' && c.state) || null,
+    acceptedAt: numberOrNull(c.acceptedAt),
+    endedAt: numberOrNull(c.endedAt),
+    endedBy: (typeof c.endedBy === 'string' && c.endedBy) || null,
+    time: numberOrNull(event.time)
+  };
+}
+
+/**
+ * List the relationship records (`consent/relationship-cmc`) under a stream:
+ * the roster of who accepted the invites published there, single-use and
+ * open-link alike. The requester's core writes one record per accepted
+ * relationship (identity and state only, no endpoint or token), keeps it
+ * `live` while the relationship lasts and marks it `ended` when it ends.
+ * Reads recursively, so a group's stream lists the records of its sub-teams.
+ * Works with a membership connection: a member sees the records of the
+ * streams its membership covers (pass one of its team streams).
+ *
+ * Relationships accepted before the core wrote these records have none: use
+ * `listInvites` (single-use) or `listInviteAccepters` (owner) for those.
+ * Only events with a server-made id (`cmcrl_` prefix) are listed: on a core
+ * that does not write records, an event of that type written by a client is
+ * ignored rather than taken for a roster entry.
+ *
+ * One `events.get` call, newest first (by first accept). `limit` bounds the
+ * events read, so with a `state` filter fewer may be returned; `truncated`
+ * true means more records may exist: page back with `toTime` (records'
+ * `time`). A `toTime` without `fromTime` reads from the beginning (the API
+ * alone would read only the 24 hours before it).
+ *
+ * @param {Object} conn
+ * @param {Object} [params]
+ * @param {string} [params.scopeStreamId=':_cmc:apps']
+ * @param {'live'|'ended'|'all'} [params.state='live']
+ * @param {number} [params.limit=1000]
+ * @param {number} [params.fromTime] - first accept at or after (seconds)
+ * @param {number} [params.toTime]   - first accept at or before (seconds)
+ * @returns {Promise<{relationships:Array, truncated:boolean}>}
+ */
+async function listRelationships (conn, params) {
+  params = params || {};
+  const state = params.state || 'live';
+  if (!RELATIONSHIP_STATES.includes(state)) {
+    throw new Error('listRelationships: params.state must be one of ' + RELATIONSHIP_STATES.join(', '));
+  }
+  const limit = params.limit || 1000;
+  const query = {
+    streams: [params.scopeStreamId || NS_APPS],
+    types: [ET_RELATIONSHIP],
+    limit
+  };
+  if (params.fromTime != null) query.fromTime = params.fromTime;
+  if (params.toTime != null) {
+    query.toTime = params.toTime;
+    if (params.fromTime == null) query.fromTime = 0;
+  }
+  const events = (await conn.apiOne('events.get', query, 'events')) || [];
+  const relationships = events
+    // Only the server writes these ids (`events.create` takes cuid ids only):
+    // on a core without the record, the type is unprotected and any token
+    // with `contribute` could write a look-alike.
+    .filter(function (e) { return e != null && typeof e.id === 'string' && e.id.startsWith(RELATIONSHIP_ID_PREFIX); })
+    .map(relationshipFromEvent)
+    .filter(function (r) { return state === 'all' || r.state === state; });
+  return { relationships, truncated: events.length >= limit };
+}
+
 /**
  * Revoke a relationship (provider side — back-channel access). Posts a
  * `consent/revoke-cmc` event with `{ accessId, reason }`; plugin
@@ -811,7 +925,10 @@ async function listInviteAccepters (conn, params) {
  * @param {string} [params.inviteEventId]         - alternative to accessId
  * @param {string} [params.scopeStreamId]         - own scope to write into (required with accessId; auto-derived with inviteEventId)
  * @param {Object} [params.reason]
- * @returns {Promise<void>}
+ * @param {boolean} [params.waitForCompletion=true] - wait for the server's outcome (see writeRevoke)
+ * @param {number}  [params.completionTimeoutMs=60000]
+ * @param {number}  [params.completionPollIntervalMs=300]
+ * @returns {Promise<{revokeEventId:string, status:string}>} throws CmcError when refused or failed
  */
 async function revokeRelationship (conn, params) {
   if (params == null) throw new Error('revokeRelationship: params required');
@@ -852,11 +969,90 @@ async function revokeRelationship (conn, params) {
   }
   const content = { accessId };
   if (params.reason) content.reason = params.reason;
-  await conn.apiOne('events.create', {
-    streamIds: [scopeStreamId],
-    type: ET_REVOKE,
-    content
-  }, 'event');
+  return writeRevoke(conn, scopeStreamId, content, params, 'revoke');
+}
+
+const REVOKE_COMPLETION_TIMEOUT_MS = 60000;
+const REVOKE_COMPLETION_POLL_INTERVAL_MS = 300;
+
+/**
+ * Write a `consent/revoke-cmc` trigger and, unless `opts.waitForCompletion`
+ * is false, wait for its outcome: the server answers the write `pending` and
+ * revokes afterwards (it tells the counterparty first, then deletes the
+ * relationship access), so a resolved write alone does not mean the
+ * relationship ended.
+ *
+ * Resolves `{ revokeEventId, status }`: `status` is `'completed'` once the
+ * server reports it, or the status the write answered with when not waiting.
+ * Throws `CmcError`:
+ *   - `cmc-revoke-forbidden` when the core refuses the write (the access may
+ *     not delete that relationship access; nothing was written), `cause` the
+ *     API error;
+ *   - the trigger's `failure.reason` when it ends `failed`, `cause` the
+ *     failure (`{ reason, detail }`) with `revokeEventId`;
+ *   - `cmc-capability-timeout` when no outcome arrives in time (the revoke
+ *     may still complete: read the event `revokeEventId` from `cause`).
+ * A revoke that deletes the very access the connection uses (a self-revoke:
+ * the trigger's author, `event.createdBy`, is the access it names) leaves no
+ * token to read the outcome with: it resolves `completed` when the token is
+ * refused while waiting, since only that deletion ends it. A token refused
+ * on any other revoke (a session that expired, an access deleted meanwhile)
+ * says nothing of the outcome: `CmcError` `cmc-revoke-outcome-unknown`,
+ * `cause` `{ revokeEventId, error }`.
+ */
+function isSelfRevoke (event, content) {
+  const author = event && typeof event.createdBy === 'string' ? accessIdBase(event.createdBy) : null;
+  return author != null && typeof content.accessId === 'string' && author === accessIdBase(content.accessId);
+}
+
+// The access id alone: `createdBy` may append the caller id after a space,
+// and an access id may carry a `:<serial>` suffix.
+function accessIdBase (ref) {
+  return ref.split(' ')[0].split(':')[0];
+}
+
+async function writeRevoke (conn, scopeStreamId, content, opts, action) {
+  let event;
+  try {
+    event = await conn.apiOne('events.create', {
+      streamIds: [scopeStreamId],
+      type: ET_REVOKE,
+      content
+    }, 'event');
+  } catch (err) {
+    if (cmcIdFromApiError(err) === errorIds.REVOKE_FORBIDDEN) {
+      throw new CmcError('CMC ' + action + ' refused: this access may not delete the relationship access ' + content.accessId, errorIds.REVOKE_FORBIDDEN, err);
+    }
+    throw err;
+  }
+  const writtenStatus = (event && event.content && event.content.status) || 'pending';
+  if (opts.waitForCompletion === false) {
+    return { revokeEventId: event.id, status: writtenStatus };
+  }
+  let finalEvent;
+  try {
+    finalEvent = await pollTriggerCompletion(conn, event.id, {
+      timeoutMs: opts.completionTimeoutMs || REVOKE_COMPLETION_TIMEOUT_MS,
+      intervalMs: opts.completionPollIntervalMs || REVOKE_COMPLETION_POLL_INTERVAL_MS
+    });
+  } catch (err) {
+    const inner = err && err.innerObject;
+    if (inner && inner.id === 'invalid-access-token') {
+      if (isSelfRevoke(event, content)) return { revokeEventId: event.id, status: 'completed' };
+      throw new CmcError('CMC ' + action + ': the token was refused while waiting for the outcome of ' + event.id,
+        errorIds.REVOKE_OUTCOME_UNKNOWN, { revokeEventId: event.id, error: err });
+    }
+    if (err instanceof CmcError && err.id === errorIds.CAPABILITY_TIMEOUT) {
+      throw new CmcError(err.message, err.id, { revokeEventId: event.id });
+    }
+    throw err;
+  }
+  const fc = finalEvent.content || {};
+  if (fc.status === 'failed') {
+    const reason = (fc.failure && fc.failure.reason) || 'cmc-handler-threw';
+    throw new CmcError('CMC ' + action + ' failed: ' + reason, reason, { revokeEventId: event.id, ...(fc.failure || {}) });
+  }
+  return { revokeEventId: event.id, status: fc.status };
 }
 
 /**
@@ -1338,17 +1534,16 @@ async function refuseInvite (conn, capabilityUrl, opts) {
  * @param {string} params.scopeStreamId   - own scope to write into
  * @param {string} params.accessId        - the local data-grant access id
  * @param {Object} [params.reason]
- * @returns {Promise<void>}
+ * @param {boolean} [params.waitForCompletion=true] - wait for the server's outcome (see writeRevoke)
+ * @param {number}  [params.completionTimeoutMs=60000]
+ * @param {number}  [params.completionPollIntervalMs=300]
+ * @returns {Promise<{revokeEventId:string, status:string}>}
  */
 async function revokeAcceptance (conn, params) {
   if (params == null) throw new Error('revokeAcceptance: params required');
   const content = { accessId: params.accessId };
   if (params.reason) content.reason = params.reason;
-  await conn.apiOne('events.create', {
-    streamIds: [params.scopeStreamId],
-    type: ET_REVOKE,
-    content
-  }, 'event');
+  return writeRevoke(conn, params.scopeStreamId, content, params, 'revoke');
 }
 
 /**
@@ -1432,6 +1627,14 @@ async function listAcceptedRelationships (conn, params) {
 /**
  * Send a chat message. Posts `message/chat-cmc` to
  * `<scopeStreamId>:chats:<peerSlug>`.
+ *
+ * A group member may reply on a patient's chat stream of its teams with its
+ * membership connection (cores that relay member chat; `contribute` or
+ * `manage` on the stream): the group's core sends it as the group and stamps
+ * `content.sentBy` (the member) on both sides. Past the core's per-membership
+ * budget the write is refused with HTTP 429, `error.data.id`
+ * `cmc-member-chat-rate-limited` and a `Retry-After` header. API errors are
+ * thrown as is.
  *
  * @param {Object} conn
  * @param {Object} params
@@ -1909,7 +2112,13 @@ function isMemberAccessRetryable (err) {
  * @param {string} [params.accessId]       - the member's back-channel access, instead of inviteEventId
  * @param {string} [params.scopeStreamId]  - stream the revoke is written on (default: the request's stream)
  * @param {Object} [params.reason]
- * @returns {Promise<void>}
+ * @param {boolean} [params.waitForCompletion=true] - wait for the server's outcome (see writeRevoke)
+ * @param {number}  [params.completionTimeoutMs=60000]
+ * @param {number}  [params.completionPollIntervalMs=300]
+ * @returns {Promise<{revokeEventId:string, status:string}>} throws CmcError when refused or
+ *   failed. Token: a personal token, or (cores that allow it) an app token holding
+ *   `contribute` or `manage` on the membership's scope stream on the member's
+ *   account; otherwise `cmc-revoke-forbidden`, leave with a personal token
  */
 async function leaveMembership (conn, params) {
   if (params == null) throw new Error('leaveMembership: params required');
@@ -1920,9 +2129,9 @@ async function leaveMembership (conn, params) {
   const invite = await getInviteStatus(conn, params.inviteEventId);
   if (invite.backChannelAccessId) {
     return revokeRelationship(conn, {
+      ...params,
       accessId: invite.backChannelAccessId,
-      scopeStreamId: params.scopeStreamId || invite.scopeStreamId,
-      reason: params.reason
+      scopeStreamId: params.scopeStreamId || invite.scopeStreamId
     });
   }
   if (invite.status !== 'accepted') {
@@ -2053,12 +2262,21 @@ async function listMembers (conn) {
  * sweeps the accesses it created for this member on patients' accounts
  * (follow it with `listSweeps` / `getSweepStatus`).
  *
+ * Waits for the revoke's outcome and throws like `revokeRelationship` (see
+ * writeRevoke): `cmc-revoke-forbidden` when the token may not delete the
+ * membership access (use the group's personal token: an app token, even one
+ * holding the team streams, cannot end a membership), the failure reason
+ * when the trigger fails.
+ *
  * @param {Object} conn
  * @param {Object} params
  * @param {string} params.membershipAccessId
  * @param {string} params.scopeStreamId    - group's stream the revoke is written on (`scopeStreamId` from listMembers)
  * @param {Object} [params.reason]
- * @returns {Promise<{revokeEventId:string}>}
+ * @param {boolean} [params.waitForCompletion=true] - wait for the server's outcome (see writeRevoke)
+ * @param {number}  [params.completionTimeoutMs=60000]
+ * @param {number}  [params.completionPollIntervalMs=300]
+ * @returns {Promise<{revokeEventId:string, status:string}>}
  */
 async function revokeMembership (conn, params) {
   if (params == null || !params.membershipAccessId || !params.scopeStreamId) {
@@ -2066,12 +2284,7 @@ async function revokeMembership (conn, params) {
   }
   const content = { accessId: params.membershipAccessId };
   if (params.reason) content.reason = params.reason;
-  const event = await conn.apiOne('events.create', {
-    streamIds: [params.scopeStreamId],
-    type: ET_REVOKE,
-    content
-  }, 'event');
-  return { revokeEventId: event.id };
+  return writeRevoke(conn, params.scopeStreamId, content, params, 'membership revoke');
 }
 
 function sweepRecordFromEvent (event) {
@@ -2548,6 +2761,7 @@ module.exports = {
   ET_SYSTEM_SCOPE_UPDATE,
   ET_MEMBER_ACCESS,
   ET_MEMBER_REVOKE,
+  ET_RELATIONSHIP,
   EVENT_TYPES_LIFECYCLE,
   EVENT_TYPES_CHAT,
   EVENT_TYPES_SYSTEM,
@@ -2573,6 +2787,7 @@ module.exports = {
   listInvites,
   getInviteStatus,
   listInviteAccepters,
+  listRelationships,
   revokeRelationship,
   invalidateCapability,
   proposeScopeUpdate,
@@ -4904,7 +5119,7 @@ class SocketIO extends EventEmitter {
 
       this.connection.username()
         .then(username => {
-          const socketEndpoint = this.connection.endpoint + username + '?auth=' + this.connection.token;
+          const socketEndpoint = this.connection.endpoint + username + '?auth=' + encodeURIComponent(this.connection.token);
           // Cap reconnects so a server-side outage can't drive a runaway loop.
           // socket.io-client default is reconnectionAttempts: Infinity, max delay 5s.
           // With these settings, a stuck client gives up after ~10 attempts spread
@@ -11855,6 +12070,7 @@ module.exports = {
  * [BSD-3-Clause](https://github.com/pryv/lib-js/blob/master/LICENSE)
  */
 module.exports = get;
+module.exports.loginLabel = loginLabel;
 
 const Messages = {
   LOADING: {
@@ -11867,6 +12083,11 @@ const Messages = {
   LOGIN: {
     en: 'Signin',
     fr: 'Login'
+  },
+  // The sign-in button's label: `{LOGIN}` is the LOGIN message, `{serviceName}`
+  // the platform's name. A service may define it per language.
+  LOGIN_LABEL: {
+    en: '{LOGIN}: {serviceName}'
   },
   SIGNOUT_CONFIRM: {
     en: 'Logout?',
@@ -11952,6 +12173,17 @@ function get (languageCode, definitions) {
     res[key] = myMessages[key][languageCode] || myMessages[key].en;
   });
   return res;
+}
+
+/**
+ * The sign-in button's label from resolved `messages`: their `LOGIN_LABEL`
+ * format with `{LOGIN}` and `{serviceName}` filled in. A format that is not a
+ * string falls back to the default one.
+ */
+function loginLabel (messages, serviceName) {
+  const format = typeof messages.LOGIN_LABEL === 'string' ? messages.LOGIN_LABEL : Messages.LOGIN_LABEL.en;
+  const values = { LOGIN: messages.LOGIN, serviceName };
+  return format.replace(/\{(LOGIN|serviceName)\}/g, (_m, key) => values[key] ?? '');
 }
 
 
@@ -13314,7 +13546,7 @@ function getLoadingMessage (loginButton) {
 }
 
 function getInitializedMessage (loginButton, serviceName) {
-  return messagesOf(loginButton).LOGIN + ': ' + serviceName;
+  return Messages.loginLabel(messagesOf(loginButton), serviceName);
 }
 
 
@@ -14412,11 +14644,9 @@ class OAuth2Client {
     if (!apiEndpoint) {
       throw new Error('OAuth2Client: token response is missing the Pryv "apiEndpoint" extension');
     }
-    // Validate the endpoint the Connection will actually send the token to, not
-    // the raw apiEndpoint string: Connection splits token/endpoint on the LAST
-    // `@` (utils regex), so a crafted `http://tok@127.0.0.1/x@evil/` parses as
-    // loopback here but posts the token to `evil` there. Assert on the extracted
-    // endpoint to close that parser-divergence gap.
+    // Validate the endpoint the Connection will actually send the token to (the
+    // extracted one, which refuses an endpoint other parsers could read with
+    // another host), not the raw apiEndpoint string.
     const { endpoint } = utils.extractTokenAndAPIEndpoint(String(apiEndpoint));
     assertSecureApiEndpoint(endpoint);
     // DPoP flow → a SignedConnection bound to the same key the token was
@@ -14696,6 +14926,12 @@ class Service {
    * @returns {APIEndpoint} The constructed API endpoint URL
    */
   static buildAPIEndpoint (serviceInfo, username, token) {
+    // A username is letters, digits and `-`: anything else (a `/`, `@`, `.`
+    // or `:`) would move the endpoint, and the password or token sent to it,
+    // to another host or path.
+    if (typeof username !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(username)) {
+      throw new PryvError('Invalid username: it cannot be placed in an apiEndpoint');
+    }
     const endpoint = serviceInfo.api.replace('{username}', username);
     return utils.buildAPIEndpoint({ endpoint, token });
   }
@@ -16735,8 +16971,21 @@ module.exports = resolveDotPath;
  * @license
  * [BSD-3-Clause](https://github.com/pryv/lib-js/blob/master/LICENSE)
  */
-const regexAPIandToken = /(.+):\/\/(.+)@(.+)/gm;
 const regexSchemaAndPath = /(.+):\/\/(.+)/gm;
+// http(s), `://`, then the authority (up to the first `/`, `?` or `#`) and
+// the rest. Read the way `new URL()` reads the same string (checked below).
+const regexSchemeAuthorityRest = /^(https?):\/\/([^/?#]*)(.*)$/is;
+// A token: letters, digits and the URL user-part characters that need no
+// encoding and end nothing (no `:`, `@`, `/`, `?`, `#`, `%`, backslash).
+const regexToken = /^[A-Za-z0-9._~!$&'()*+,;=-]+$/;
+// A host: a name (ASCII; `_` as container names use) or an IPv4 address, or
+// an IPv6 address in brackets, with an optional port.
+const regexHost = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?\.?)(?::[0-9]{1,5})?$/;
+// A path: `/` and the characters a URL path holds without ending or
+// changing it (no `@`, `?`, `#`, backslash, white space).
+const regexPath = /^(?:\/[A-Za-z0-9._~!$&'()*+,;=:%/-]*)?$/;
+// A username placed in an endpoint (Pryv usernames: letters, digits, `-`).
+const regexUsername = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 const buildSearchParams = __webpack_require__(/*! ./lib/buildSearchParams */ "./node_modules/pryv/src/lib/buildSearchParams.js");
 
 /**
@@ -16807,34 +17056,55 @@ const utils = module.exports = {
   },
 
   /**
-   * From a APIEndpoint URL, return an object (TokenAndAPI) with two properties
+   * From a APIEndpoint URL, return an object (TokenAndAPI) with two properties.
+   * The endpoint is read the way `new URL()` reads it: `http` or `https`, the
+   * token as the authority's user part, a host, an optional port and a path.
    * @memberof pryv.utils
    * @param {APIEndpoint} apiEndpoint
    * @returns {TokenAndEndpoint}
+   * @throws {Error} `Cannot find endpoint, invalid URL format` when it is not such a URL;
+   *   `Invalid apiEndpoint: ambiguous URL` when other URL parsers could read another host
+   *   or token in it (an `@` after the authority, more than one `@`, a query or fragment,
+   *   a backslash, white space, characters outside those of a token, host or path).
    */
   extractTokenAndAPIEndpoint: function (apiEndpoint) {
-    regexAPIandToken.lastIndex = 0;
-    const res = regexAPIandToken.exec(apiEndpoint);
-
-    if (res !== null) { // has token
-      // add a trailing '/' to end point if missing
-      if (!res[3].endsWith('/')) {
-        res[3] += '/';
-      }
-      return { endpoint: res[1] + '://' + res[3], token: res[2] };
-    }
-    // else check if valid url
-    regexSchemaAndPath.lastIndex = 0;
-    const res2 = regexSchemaAndPath.exec(apiEndpoint);
-    if (res2 === null) {
+    if (typeof apiEndpoint !== 'string') {
       throw new Error('Cannot find endpoint, invalid URL format');
     }
-    // add a trailing '/' to end point if missing
-    if (!res2[2].endsWith('/')) {
-      res2[2] += '/';
+    const res = regexSchemeAuthorityRest.exec(apiEndpoint);
+    if (res === null || res[2] === '') {
+      throw new Error('Cannot find endpoint, invalid URL format');
     }
-
-    return { endpoint: res2[1] + '://' + res2[2], token: null };
+    const [, scheme, authority, rest] = res;
+    const ambiguous = () => new Error('Invalid apiEndpoint: ambiguous URL');
+    // Everything is checked against a positive grammar, so `new URL()` and any
+    // other parser find the same token and host: an endpoint that could be
+    // read with another host would send the token, and the calls, to a host
+    // other than the one a caller checked.
+    const at = authority.indexOf('@');
+    if (at !== authority.lastIndexOf('@')) throw ambiguous();
+    const token = at === -1 ? null : authority.slice(0, at);
+    const host = at === -1 ? authority : authority.slice(at + 1);
+    if (token === '' || host === '') {
+      throw new Error('Cannot find endpoint, invalid URL format');
+    }
+    if ((token !== null && !regexToken.test(token)) || !regexHost.test(host) || !regexPath.test(rest)) {
+      throw ambiguous();
+    }
+    let endpoint = scheme + '://' + host + rest;
+    // The same host as `new URL()` finds, which must parse it.
+    let parsed;
+    try {
+      parsed = new URL(apiEndpoint);
+    } catch (_e) {
+      throw ambiguous();
+    }
+    if (parsed.host === '' || parsed.host !== new URL(endpoint).host) throw ambiguous();
+    // add a trailing '/' to end point if missing
+    if (!endpoint.endsWith('/')) {
+      endpoint += '/';
+    }
+    return { endpoint, token };
   },
 
   /**
@@ -16844,6 +17114,20 @@ const utils = module.exports = {
    * @returns {APIEndpoint}
    */
   buildAPIEndpoint: function (tokenAndAPI) {
+    if (tokenAndAPI.token && !regexToken.test(tokenAndAPI.token)) {
+      throw new Error('Invalid token: it cannot be placed in an apiEndpoint');
+    }
+    const built = utils._buildAPIEndpoint(tokenAndAPI);
+    // What is built reads back as the same endpoint and token.
+    const back = utils.extractTokenAndAPIEndpoint(built);
+    if ((back.token ?? null) !== (tokenAndAPI.token ? String(tokenAndAPI.token) : null)) {
+      throw new Error('Invalid apiEndpoint: ambiguous URL');
+    }
+    return built;
+  },
+
+  /** @private `buildAPIEndpoint` without its checks. */
+  _buildAPIEndpoint: function (tokenAndAPI) {
     if (!tokenAndAPI.token) {
       let res = tokenAndAPI.endpoint + '';
       if (!tokenAndAPI.endpoint.endsWith('/')) {
@@ -16911,6 +17195,13 @@ const utils = module.exports = {
       return { token, username: null, host };
     }
     const username = endpoint.slice(tplPrefix.length, endpoint.length - tplSuffix.length);
+    // A "username" holding a dot, a slash or a port is another host or path
+    // that happens to start and end like the template: not this platform's.
+    if (!regexUsername.test(username)) {
+      let host = '';
+      try { host = new URL(endpoint).host; } catch (_e) {}
+      return { token, username: null, host };
+    }
     // Disambiguate by where {username} sits in the template:
     //   - subdomain  → prefix ends with `://` (username right after scheme)
     //   - path-style → prefix has more after `://` (host already in prefix)
@@ -74308,7 +74599,7 @@ const validate = validate10;/* harmony default export */ const __WEBPACK_DEFAULT
 (module) {
 
 "use strict";
-module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.21.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
+module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.22.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
 
 /***/ }
 
