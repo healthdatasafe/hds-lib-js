@@ -100,6 +100,12 @@ describe('[CONA] connectors: connector access', function () {
     assert.equal(connectorAccessRefusal({ ...ok, expires: NOW + CONNECTOR_ACCESS_REUSE_MIN_SECONDS }, LEAF, NOW), null);
   });
 
+  it('[CA01b] an updated access (`<id>:<serial>`) still has its own audit stream, named by the base id, ignored', () => {
+    const updated = { id: 'x:3', type: 'app', expires: NOW + CONNECTOR_ACCESS_EXPIRE_AFTER, permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }] };
+    assert.equal(connectorAccessRefusal(updated, LEAF, NOW), null);
+    assert.match(connectorAccessRefusal({ ...updated, permissions: [...updated.permissions, { streamId: ':_audit:access-y', level: 'read' }] }, LEAF, NOW), /not exactly read/);
+  });
+
   it('[CA02] reuses an exact access, never a broader one, and creates beside a refused one', async () => {
     const accesses = [
       { id: 'b', type: 'app', name: 'bridge-mira-connect', token: 'broad', permissions: [{ streamId: '*', level: 'manage' }] }

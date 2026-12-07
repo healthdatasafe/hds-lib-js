@@ -146,6 +146,17 @@ describe('[CSCP] cmcScope', function () {
       assert.strictEqual(result.status, 'pending');
       assert.strictEqual(conn.calls.filter(c => c.method === 'events.getOne').length, 0);
     });
+
+    it('[CSCP16] a serial-bearing accessId (`<id>:<serial>`, possibly stale) is written as its base id', async () => {
+      const updated = { ...rel, accessId: 'acc-1:4' };
+      const conn = scopeConnection();
+      await cmcScope.stopSharingStream(conn, updated, 'body-weight', { completionPollIntervalMs: 1 });
+      await cmcScope.shareStreamsAgain(conn, updated, ['body-vulva-bleeding'], { completionPollIntervalMs: 1 });
+      await cmcScope.changeSharedLevel(conn, updated, 'body-weight', 'contribute', { completionPollIntervalMs: 1 });
+      await cmcScope.replaceSharedStream(conn, updated, 'body-height', { streamId: 'body-vulva-bleeding', level: 'read' }, { completionPollIntervalMs: 1 });
+      const written = conn.calls.filter(c => c.method === 'events.create').map(c => c.params.content.accessId);
+      assert.deepStrictEqual(written, ['acc-1', 'acc-1', 'acc-1', 'acc-1']);
+    });
   });
 
   describe('[CSCP-N] parseSharingNotes / listSharingNotes', () => {

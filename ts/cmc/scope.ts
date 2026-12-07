@@ -36,8 +36,7 @@
 
 import { getModel } from '../HDSModel/HDSModelInitAndSingleton.ts';
 import { HDSLibError } from '../errors.ts';
-import { cmc } from '../patchedPryv.ts';
-import type { pryv } from '../patchedPryv.ts';
+import { cmc, pryv } from '../patchedPryv.ts';
 import { deriveCmcPermissions, formSpecFingerprint, formSpecForPerson, mirrorFormSpecOnAcceptEvent } from './formSpec.ts';
 import { canonicalPermissions, canonicalStreamId } from './shareIds.ts';
 import type { FormSpec } from './formSpec.ts';
@@ -639,6 +638,15 @@ function requireCollectorStream (rel: ScopeRelationship, fn: string): string {
   return rel.localCollectorStreamId;
 }
 
+/** An access id without its `:<serial>` (as `documents.relationshipIdOf`, not imported: documents.ts imports this file). */
+function accessBaseOf (accessId: string): string {
+  try {
+    return (pryv as any).utils.parseAccessRef(accessId).base;
+  } catch {
+    return accessId;
+  }
+}
+
 function stringList (v: unknown): string[] | null {
   return Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string') : null;
 }
@@ -687,7 +695,8 @@ async function writeScopeUpdate (
     event = await connection.apiOne('events.create', {
       streamIds: [collectorStreamId],
       type: ET_SCOPE_UPDATE,
-      content
+      // the base id: a cached `<id>:<serial>` goes stale at the next update and the platform refuses it (`stale-access-id`)
+      content: { ...content, accessId: accessBaseOf(content.accessId) }
     }, 'event') as { id: string };
   } catch (e) {
     // data-model 4.63.0: the platform refuses a grant written with a token obtained through account delegation

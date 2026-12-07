@@ -133,12 +133,15 @@ function apiEndpointOf (connection: ApiConnection, access: ConnectorAccessLike):
  * The stream permissions of `access` as granted, minus what the core adds on its
  * own: feature entries and the two entries injected into every non-personal
  * access (`:_system:account` at `none`, `:_audit:access-<own id>` at `read`).
+ * The audit stream names the access by its base id: an updated access is listed
+ * as `<id>:<serial>` (as `shareIds.namesAliasedStreams`).
  */
 function grantedStreamPermissions (access: ConnectorAccessLike): Array<{ streamId?: string; level?: string }> {
+  const audit = access.id != null ? ':_audit:access-' + access.id.split(':')[0] : null;
   return (access.permissions ?? []).filter((p) => {
     if (p == null || p.streamId == null) return false;
     if (p.streamId === ':_system:account' && p.level === 'none') return false;
-    if (access.id != null && p.streamId === ':_audit:access-' + access.id && p.level === 'read') return false;
+    if (audit != null && p.streamId.split(':').slice(0, 3).join(':') === audit && p.level === 'read') return false;
     return true;
   });
 }

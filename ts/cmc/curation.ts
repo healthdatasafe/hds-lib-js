@@ -101,11 +101,30 @@ export function isCurationTrusted (event: { createdBy?: string; modifiedBy?: str
   if (c == null) return false;
   if (c.appliedBy === 'person') return c.basedOn != null && event.clientData?.related?.[c.basedOn] === true;
   if (c.accessId == null) return false;
-  if (c.activity === 'confirm') return event.createdBy === c.accessId;
-  if (event.modifiedBy === c.accessId) return true;
-  const same = (v: { clientData?: Record<string, any> }): boolean => curationOf(v)?.recorded === c.recorded && curationOf(v)?.accessId === c.accessId;
+  const by = (ref: string | undefined): boolean => sameAccess(ref, c.accessId);
+  if (c.activity === 'confirm') return by(event.createdBy);
+  if (by(event.modifiedBy)) return true;
+  const same = (v: { clientData?: Record<string, any> }): boolean => curationOf(v)?.recorded === c.recorded && by(curationOf(v)?.accessId);
   const first = [...history].filter(same).sort((a: any, b: any) => (a.modified ?? 0) - (b.modified ?? 0))[0];
-  return first?.modifiedBy === c.accessId;
+  return by(first?.modifiedBy);
+}
+
+/**
+ * Two references to one access: an updated access is `<id>:<serial>` (the serial of its version at write time), and
+ * the platform may append a caller id after a space (`<accessId> <callerId>`).
+ */
+function sameAccess (a: string | null | undefined, b: string | null | undefined): boolean {
+  const base = (ref: string | null | undefined): string | null => {
+    const head = typeof ref === 'string' ? ref.split(' ')[0] : '';
+    if (head === '') return null;
+    try {
+      return (pryv as any).utils.parseAccessRef(head).base;
+    } catch {
+      return head;
+    }
+  };
+  const x = base(a);
+  return x != null && x === base(b);
 }
 
 /**
