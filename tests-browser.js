@@ -91,11 +91,6 @@ function assertSlugPiece (label, value) {
       'cmc-slug: ' + label + ' "' + value + '" must match ' + SLUG_PIECE_RE.toString()
     );
   }
-  if (value.includes(SEPARATOR)) {
-    throw new Error(
-      'cmc-slug: ' + label + ' "' + value + '" must not contain the double-hyphen separator'
-    );
-  }
 }
 
 /**
@@ -111,8 +106,25 @@ function slugifyHost (host) {
   return hostNoPort.toLowerCase().replace(/\./g, '-');
 }
 
+/** One more hyphen in every run of two or more. */
+function escapePiece (piece) {
+  return piece.replace(/-{2,}/g, (run) => run + '-');
+}
+
+/** The reverse of escapePiece, on a piece that holds no run of exactly two. */
+function unescapePiece (piece) {
+  return piece.replace(/-{3,}/g, (run) => run.slice(1));
+}
+
 /**
  * Build a counterparty slug `<username>--<host-slug>`.
+ *
+ * A user name and a host may hold `--` themselves (`ab--cd`, a punycode host
+ * `xn--...`): there a run of two or more hyphens is written with one more, so
+ * the separator is the only run of exactly two (`ab--cd` on `pryv.me`:
+ * `ab---cd--pryv-me`). Never split a slug on `--`: use parseCounterpartySlug.
+ * Mirrors the server-side helper (open-pryv.io components/cmc/src/slug.ts):
+ * the slug is never sent, each side computes it.
  *
  * @param {Object} params
  * @param {string} params.username
@@ -124,12 +136,22 @@ function counterpartySlug (params) {
   assertSlugPiece('username', username);
   const hostSlug = slugifyHost(params.host);
   assertSlugPiece('host-slug', hostSlug);
-  return username + SEPARATOR + hostSlug;
+  // A name must not touch the separator with a hyphen of its own once a name
+  // holds `--` (no account and no host does).
+  if (username.includes(SEPARATOR) || hostSlug.includes(SEPARATOR)) {
+    if (username.endsWith('-')) {
+      throw new Error('cmc-slug: username "' + username + '" must not end with a hyphen when a name holds a double hyphen');
+    }
+    if (hostSlug.startsWith('-')) {
+      throw new Error('cmc-slug: host-slug "' + hostSlug + '" must not start with a hyphen when a name holds a double hyphen');
+    }
+  }
+  return escapePiece(username) + SEPARATOR + escapePiece(hostSlug);
 }
 
 /**
- * Parse a counterparty slug back to its pieces. Note: the host-slug is
- * lossy — `pryv-me` could come from `pryv.me` or `pryv-me`. Store the
+ * Parse a counterparty slug back to its pieces, unescaped. Note: the host-slug
+ * is lossy: `pryv-me` could come from `pryv.me` or `pryv-me`. Store the
  * canonical host alongside the slug if you need it.
  *
  * @param {string} slug
@@ -137,11 +159,22 @@ function counterpartySlug (params) {
  */
 function parseCounterpartySlug (slug) {
   assertNonEmpty('slug', slug);
+  const separators = [...slug.matchAll(/-+/g)].filter((run) => run[0] === SEPARATOR);
+  if (separators.length === 1) {
+    const at = /** @type {number} */ (separators[0].index);
+    const left = slug.slice(0, at);
+    const right = slug.slice(at + SEPARATOR.length);
+    assertSlugPiece('slug piece', left);
+    assertSlugPiece('slug piece', right);
+    return { username: unescapePiece(left), hostSlug: unescapePiece(right) };
+  }
+  // No run of exactly two: a name that touches the separator with a hyphen of
+  // its own (`bob` and `-x`: `bob---x`), read as it always was.
   const pieces = slug.split(SEPARATOR);
   if (pieces.length !== 2) {
     throw new Error(
-      'cmc-slug: counterparty slug "' + slug + '" must have exactly 2 ' +
-      'double-hyphen-separated pieces, got ' + pieces.length
+      'cmc-slug: counterparty slug "' + slug + '" must hold exactly one ' +
+      'double-hyphen separator'
     );
   }
   for (const piece of pieces) {
@@ -339,6 +372,11 @@ const errorIds = Object.freeze({
   SCOPE_UPDATE_TARGET_NOT_COUNTERPARTY: 'cmc-scope-update-target-not-counterparty',
   SCOPE_UPDATE_NOTHING_TO_APPLY: 'cmc-scope-update-nothing-to-apply',
   SCOPE_UPDATE_LOCAL_APPLY_FAILED: 'cmc-scope-update-local-apply-failed',
+  // The answer named the grant by the id of an earlier version of it.
+  SCOPE_UPDATE_TARGET_STALE: 'stale-access-id',
+  // The grant changed, but accesses the collector made through it could not
+  // all be narrowed with it: not applied, retried by the server.
+  SCOPE_UPDATE_NARROWING_INCOMPLETE: 'cmc-scope-update-narrowing-incomplete',
   // Client-side: the trigger completed but the server did not report the
   // change as applied (a server that predates applying approved requests).
   SCOPE_UPDATE_NOT_APPLIED: 'cmc-scope-update-not-applied',
@@ -386,6 +424,12 @@ const errorIds = Object.freeze({
   COUNTERPARTY_UNVERIFIED: 'cmc-counterparty-unverified',
   // The named host's service information could not be read; retried.
   COUNTERPARTY_VERIFICATION_UNAVAILABLE: 'cmc-counterparty-verification-unavailable',
+  // This platform limits its exchanges to listed platforms
+  // (`cmc.allowedPeerHosts`) and the counterparty's is not one of them
+  // (`failure.detail = { host, stage }`): on an accept, refuse, chat or system
+  // trigger, and as the error id of a counterparty's refused write. A
+  // revocation is never refused this way. Permanent.
+  PEER_HOST_NOT_ALLOWED: 'cmc-peer-host-not-allowed',
   // The event read through the capability URL is not in that capability's own
   // offer stream: not an offer the requester's core minted. Permanent.
   CAPABILITY_OFFER_NOT_MINTED: 'cmc-capability-offer-not-minted',
@@ -696,7 +740,8 @@ function revocationFromEvent (event) {
  * **The most specific identifier the two sides share decides, and nothing
  * falls through past it.** The tiers, narrowest first:
  *
- *   1. `accessId` — compared against `localAccessId` and `revokedAccessIds`;
+ *   1. `accessId`: compared against `localAccessId` and `revokedAccessIds`
+ *      (the access, whatever `:<serial>` an updated access's id carries);
  *   2. `acceptEventId`; 3. `offerEventId`; 4. `inviteEventId`;
  *   5. `scopeStreamId`.
  *
@@ -746,7 +791,7 @@ function revocationMatches (record, relationship) {
   // Tolerate a hand-built record, or a raw event passed in by mistake.
   const revoked = Array.isArray(record.revokedAccessIds) ? record.revokedAccessIds : [];
   if (r.accessId != null && (record.localAccessId != null || revoked.length > 0)) {
-    return record.localAccessId === r.accessId || revoked.indexOf(r.accessId) !== -1;
+    return [record.localAccessId].concat(revoked).some(function (id) { return isSameAccess(id, r.accessId); });
   }
   if (r.acceptEventId != null && record.acceptEventId != null) {
     return record.acceptEventId === r.acceptEventId;
@@ -1046,6 +1091,12 @@ function isSelfRevoke (event, content) {
 // and an access id may carry a `:<serial>` suffix.
 function accessIdBase (ref) {
   return ref.split(' ')[0].split(':')[0];
+}
+
+// Two references to one access: an updated access is listed as `<id>:<serial>`,
+// while the records the server writes name it by its id alone.
+function isSameAccess (a, b) {
+  return typeof a === 'string' && typeof b === 'string' && accessIdBase(a) === accessIdBase(b);
 }
 
 async function writeRevoke (conn, scopeStreamId, content, opts, action) {
@@ -1799,6 +1850,9 @@ async function acceptScopeUpdate (conn, scopeRequestEventId, opts) {
     dataGrantAccessId: fc.accessId || null,
     // Kept for callers of earlier versions; same value as dataGrantAccessId.
     newDataGrantAccessId: fc.accessId || null,
+    // The grant's current id (`<id>:<serial>`), for accesses.update; from the
+    // open-pryv.io 2.0.0-rc.100, else null.
+    dataGrantAccessRef: fc.accessRef || null,
     newPermissions: fc.newPermissions || [],
     status: fc.status,
     peerNotified: fc.status === 'completed'
@@ -2359,7 +2413,7 @@ async function getSweepStatus (conn, sweepEventId) {
 
 /**
  * Administrator side: list offboarding sweeps, most recent first.
- * `membershipAccessId` filters the events read (at most `limit`).
+ * `membershipAccessId` (as `listMembers` gives it) filters the events read (at most `limit`).
  *
  * @param {Object} conn
  * @param {Object} [params]
@@ -2379,7 +2433,7 @@ async function listSweeps (conn, params) {
   }, 'events');
   let items = events.map(sweepRecordFromEvent);
   if (params.membershipAccessId) {
-    items = items.filter(function (s) { return s.membershipAccessId === params.membershipAccessId; });
+    items = items.filter(function (s) { return isSameAccess(s.membershipAccessId, params.membershipAccessId); });
   }
   return { items, truncated: events.length >= limit };
 }
@@ -3163,8 +3217,11 @@ class Delegation {
    * The account owner may keep consent grants the delegate gave (core
    * 2.0.0-rc.31 or later): `opts.keepAccessIds` lists them; every other
    * consent grant of the relationship is withdrawn. Each id must be such a
-   * grant, else `delegation-invalid-keep-list` and nothing is changed. An
-   * older core ignores the list and withdraws them all.
+   * grant, named by its current id as `accesses.get` lists it (with its
+   * `:<serial>` once updated, the bare id only for a grant never updated),
+   * else `delegation-invalid-keep-list` (with `data.currentSerial` for an
+   * outdated id) and nothing is changed: read the grants again. An older core
+   * ignores the list and withdraws them all.
    *
    * @param {string} delegateUsername  the delegate to detach.
    * @param {Object} [opts]
@@ -26549,14 +26606,17 @@ function apiEndpointOf(connection, access) {
  * The stream permissions of `access` as granted, minus what the core adds on its
  * own: feature entries and the two entries injected into every non-personal
  * access (`:_system:account` at `none`, `:_audit:access-<own id>` at `read`).
+ * The audit stream names the access by its base id: an updated access is listed
+ * as `<id>:<serial>` (as `shareIds.namesAliasedStreams`).
  */
 function grantedStreamPermissions(access) {
+    const audit = access.id != null ? ':_audit:access-' + access.id.split(':')[0] : null;
     return (access.permissions ?? []).filter((p) => {
         if (p == null || p.streamId == null)
             return false;
         if (p.streamId === ':_system:account' && p.level === 'none')
             return false;
-        if (access.id != null && p.streamId === ':_audit:access-' + access.id && p.level === 'read')
+        if (audit != null && p.streamId.split(':').slice(0, 3).join(':') === audit && p.level === 'read')
             return false;
         return true;
     });
@@ -32449,6 +32509,13 @@ exports.curationHistoryOf = curationHistoryOf;
 exports.restoreUpdateOf = restoreUpdateOf;
 exports.restoreValue = restoreValue;
 exports.keepValue = keepValue;
+/**
+ * A third party's curation of a value (data-model 4.59.0, PROVENANCE.md § clientData.hdsCuration): the corrected value
+ * is a new version of the event, her earlier value is the version the event history keeps, and `clientData.hdsCuration`
+ * describes the current version (activity, role, reason, when, who by access id). Data-model 4.63.0: `confirm`, her
+ * account delegate confirmed the value before it was written (at create, nothing replaced; `cmcConversation`).
+ */
+const patchedPryv_ts_1 = __webpack_require__(/*! ../patchedPryv.js */ "./ts/patchedPryv.ts");
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
 exports.CURATION_KEY = 'hdsCuration';
@@ -32520,13 +32587,33 @@ function isCurationTrusted(event, history = []) {
         return c.basedOn != null && event.clientData?.related?.[c.basedOn] === true;
     if (c.accessId == null)
         return false;
+    const by = (ref) => sameAccess(ref, c.accessId);
     if (c.activity === 'confirm')
-        return event.createdBy === c.accessId;
-    if (event.modifiedBy === c.accessId)
+        return by(event.createdBy);
+    if (by(event.modifiedBy))
         return true;
-    const same = (v) => curationOf(v)?.recorded === c.recorded && curationOf(v)?.accessId === c.accessId;
+    const same = (v) => curationOf(v)?.recorded === c.recorded && by(curationOf(v)?.accessId);
     const first = [...history].filter(same).sort((a, b) => (a.modified ?? 0) - (b.modified ?? 0))[0];
-    return first?.modifiedBy === c.accessId;
+    return by(first?.modifiedBy);
+}
+/**
+ * Two references to one access: an updated access is `<id>:<serial>` (the serial of its version at write time), and
+ * the platform may append a caller id after a space (`<accessId> <callerId>`).
+ */
+function sameAccess(a, b) {
+    const base = (ref) => {
+        const head = typeof ref === 'string' ? ref.split(' ')[0] : '';
+        if (head === '')
+            return null;
+        try {
+            return patchedPryv_ts_1.pryv.utils.parseAccessRef(head).base;
+        }
+        catch {
+            return head;
+        }
+    };
+    const x = base(a);
+    return x != null && x === base(b);
 }
 /**
  * Her value before any curation (PROVENANCE.md § Restore my value): walk `replacesModified` back through the history to
@@ -35648,6 +35735,15 @@ function requireCollectorStream(rel, fn) {
     }
     return rel.localCollectorStreamId;
 }
+/** An access id without its `:<serial>` (as `documents.relationshipIdOf`, not imported: documents.ts imports this file). */
+function accessBaseOf(accessId) {
+    try {
+        return patchedPryv_ts_1.pryv.utils.parseAccessRef(accessId).base;
+    }
+    catch {
+        return accessId;
+    }
+}
 function stringList(v) {
     return Array.isArray(v) ? v.filter((s) => typeof s === 'string') : null;
 }
@@ -35687,7 +35783,8 @@ async function writeScopeUpdate(connection, collectorStreamId, content, opts) {
         event = await connection.apiOne('events.create', {
             streamIds: [collectorStreamId],
             type: exports.ET_SCOPE_UPDATE,
-            content
+            // the base id: a cached `<id>:<serial>` goes stale at the next update and the platform refuses it (`stale-access-id`)
+            content: { ...content, accessId: accessBaseOf(content.accessId) }
         }, 'event');
     }
     catch (e) {
@@ -61281,6 +61378,17 @@ describe('[CSCP] cmcScope', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(result.status, 'pending');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(conn.calls.filter(c => c.method === 'events.getOne').length, 0);
     });
+
+    it('[CSCP16] a serial-bearing accessId (`<id>:<serial>`, possibly stale) is written as its base id', async () => {
+      const updated = { ...rel, accessId: 'acc-1:4' };
+      const conn = scopeConnection();
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcScope.stopSharingStream(conn, updated, 'body-weight', { completionPollIntervalMs: 1 });
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcScope.shareStreamsAgain(conn, updated, ['body-vulva-bleeding'], { completionPollIntervalMs: 1 });
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcScope.changeSharedLevel(conn, updated, 'body-weight', 'contribute', { completionPollIntervalMs: 1 });
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcScope.replaceSharedStream(conn, updated, 'body-height', { streamId: 'body-vulva-bleeding', level: 'read' }, { completionPollIntervalMs: 1 });
+      const written = conn.calls.filter(c => c.method === 'events.create').map(c => c.params.content.accessId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(written, ['acc-1', 'acc-1', 'acc-1', 'acc-1']);
+    });
   });
 
   describe('[CSCP-N] parseSharingNotes / listSharingNotes', () => {
@@ -61757,6 +61865,12 @@ describe('[CONA] connectors: connector access', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: null }, LEAF, NOW), 'never expires');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_REUSE_MIN_SECONDS - 1 }, LEAF, NOW), /expires in less than/);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_REUSE_MIN_SECONDS }, LEAF, NOW), null);
+  });
+
+  it('[CA01b] an updated access (`<id>:<serial>`) still has its own audit stream, named by the base id, ignored', () => {
+    const updated = { id: 'x:3', type: 'app', expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER, permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }] };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)(updated, LEAF, NOW), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...updated, permissions: [...updated.permissions, { streamId: ':_audit:access-y', level: 'read' }] }, LEAF, NOW), /not exactly read/);
   });
 
   it('[CA02] reuses an exact access, never a broader one, and creates beside a refused one', async () => {
@@ -64275,6 +64389,19 @@ describe('[CURA] curation of a value (data-model 4.59.0)', () => {
     const p = { ...c, appliedBy: 'person', accessId: undefined, basedOn: 'corr1' };
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ clientData: { hdsCuration: p, related: { corr1: true } } }));
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ clientData: { hdsCuration: p } }));
+  });
+
+  it('[CURA8b] trust compares the access, not its version: `<id>:<serial>` and a caller id after a space', () => {
+    const c = { activity: 'correct', role: 'nurse', appliedBy: 'curator', accessId: 'acc:2', recorded: 7, reason: 'misread', changed: ['content'], replacesModified: 1 };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ modifiedBy: 'acc', clientData: { hdsCuration: c } }));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ modifiedBy: 'acc:3 caller', clientData: { hdsCuration: c } }));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ modifiedBy: 'acc2:2', clientData: { hdsCuration: c } }));
+    const history = [{ modified: 2, modifiedBy: 'acc:2', clientData: { hdsCuration: { ...c, accessId: 'acc' } } }];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ modifiedBy: 'her', clientData: { hdsCuration: c } }, history));
+    const confirm = { activity: 'confirm', role: 'other', appliedBy: 'curator', accessId: 'acc-dlg:5', recorded: 1, changed: [] };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ createdBy: 'acc-dlg:5', modifiedBy: 'her', clientData: { hdsCuration: confirm } }));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ createdBy: 'acc-dlg', clientData: { hdsCuration: confirm } }));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.isCurationTrusted({ createdBy: 'her', modifiedBy: 'acc-dlg', clientData: { hdsCuration: confirm } }));
   });
 
   it('[CURA9] plainEditClientData nulls the key when a plain edit changes a value field, never on an index write', () => {
