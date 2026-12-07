@@ -28773,7 +28773,7 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = void 0;
+exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
 exports.progressOf = progressOf;
 exports.holdCodeOf = holdCodeOf;
 exports.vouchedEnginesFor = vouchedEnginesFor;
@@ -28860,6 +28860,9 @@ const cmcText_ts_1 = __webpack_require__(/*! ./cmcText.js */ "./ts/cmc/cmcText.t
 const dataExport_ts_1 = __webpack_require__(/*! ./dataExport.js */ "./ts/cmc/dataExport.ts");
 const documents_ts_1 = __webpack_require__(/*! ./documents.js */ "./ts/cmc/documents.ts");
 const scope_ts_1 = __webpack_require__(/*! ./scope.js */ "./ts/cmc/scope.ts");
+const readCache_ts_1 = __webpack_require__(/*! ./readCache.js */ "./ts/cmc/readCache.ts");
+var readCache_ts_2 = __webpack_require__(/*! ./readCache.js */ "./ts/cmc/readCache.ts");
+Object.defineProperty(exports, "createReadCache", ({ enumerable: true, get: function () { return readCache_ts_2.createReadCache; } }));
 const curation_ts_1 = __webpack_require__(/*! ./curation.js */ "./ts/cmc/curation.ts");
 const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
 exports.CONVERSATION_ROOT_ID = 'conversation-items';
@@ -29398,18 +29401,22 @@ function parseConversationItems(events, streams) {
  * 2.110.0: a document's items are asked of the platform by their `clientData.related.<about>` (R1, an `events.get`
  * content query), one query per document, the documents together; a platform that refuses content queries is read
  * whole, as before, and filtered here. Pages are read 1000 at a time, the pages after the first together.
+ *
+ * 2.120.0: `cache` (`createReadCache`, kept by the caller): the first read is whole, the next ones read only the items changed,
+ * trashed or deleted since (one request each when nothing changed), with the same result; `whole: true` reads whole again.
  */
 async function listConversationItems(connection, streams, opts = {}) {
     const base = { streams: [streams.received, streams.sent], types: [exports.ET_CONVERSATION] };
+    const read = { cache: opts.cache, whole: opts.whole };
     const wanted = opts.about == null && opts.abouts == null ? null : [...new Set([...(opts.about != null ? [opts.about] : []), ...(opts.abouts ?? [])])];
     if (wanted == null)
-        return parseConversationItems(await readAllPages(connection, base), streams);
+        return parseConversationItems(await readAllPages(connection, base, read), streams);
     if (wanted.length === 0)
         return [];
     let events = null;
     if (!noContentQueries.has(connection) && wanted.every(id => RELATED_PATH_ID.test(id))) {
         try {
-            events = (await inBatches(wanted, PARALLEL_READS, about => readAllPages(connection, { ...base, clientData: [{ path: `related.${about}`, exists: true }] }))).flat();
+            events = (await inBatches(wanted, readCache_ts_1.PARALLEL_READS, about => readAllPages(connection, { ...base, clientData: [{ path: `related.${about}`, exists: true }] }, read))).flat();
         }
         catch (e) {
             if (!CONTENT_QUERY_REFUSED.has((0, appScope_ts_1.pryvErrorCode)(e)))
@@ -29417,24 +29424,16 @@ async function listConversationItems(connection, streams, opts = {}) {
             noContentQueries.add(connection);
         }
     }
-    events ??= await readAllPages(connection, base);
+    events ??= await readAllPages(connection, base, read);
     const keep = new Set(wanted);
-    return parseConversationItems(uniqueById(events), streams).filter(i => keep.has(i.about));
+    return parseConversationItems((0, readCache_ts_1.uniqueById)(events), streams).filter(i => keep.has(i.about));
 }
-const ITEMS_PAGE = 1000;
-/** Requests sent together (pages after the first, documents, days). */
-const PARALLEL_READS = 4;
 /** A `clientData` path segment the platform accepts (open-pryv content queries). */
 const RELATED_PATH_ID = /^[a-zA-Z0-9_:-]+$/;
 /** An older platform (unknown parameter) or a store without content queries. */
 const CONTENT_QUERY_REFUSED = new Set(['invalid-parameters-format', 'invalid-operation']);
 /** Connections whose platform refused a content query: read whole from then on. */
 const noContentQueries = new WeakSet();
-/** Each event once (a page boundary moved by a write during the read repeats one). */
-function uniqueById(events) {
-    const seen = new Set();
-    return events.filter(e => e?.id == null || (seen.has(e.id) ? false : (seen.add(e.id), true)));
-}
 /** `fn` over `list`, at most `size` at a time, results in the order of `list`. */
 async function inBatches(list, size, fn) {
     const out = [];
@@ -29442,19 +29441,9 @@ async function inBatches(list, size, fn) {
         out.push(...await Promise.all(list.slice(i, i + size).map(fn)));
     return out;
 }
-/** Every page of an `events.get`: the first alone, then `PARALLEL_READS` pages at a time until one is not full. */
-async function readAllPages(connection, params) {
-    const page = (skip) => connection.apiOne('events.get', { ...params, limit: ITEMS_PAGE, skip }, 'events');
-    const events = await page(0);
-    if (events.length < ITEMS_PAGE)
-        return events;
-    for (let skip = ITEMS_PAGE;; skip += ITEMS_PAGE * PARALLEL_READS) {
-        const pages = await Promise.all(Array.from({ length: PARALLEL_READS }, (_, i) => page(skip + i * ITEMS_PAGE)));
-        for (const p of pages)
-            events.push(...p);
-        if (pages.some(p => p.length < ITEMS_PAGE))
-            return uniqueById(events);
-    }
+/** Every page of an `events.get` (`readEvents`); with `cache`, only what changed since the last read. */
+async function readAllPages(connection, params, opts = {}) {
+    return await (0, readCache_ts_1.readEvents)(connection, params, opts);
 }
 const PV_ACTIONS = new Set(['confirm', 'correct', 'skip', 'request-item', 'duplicate']);
 const PD_ACTIONS = new Set(['confirm', 'correct', 'skip']);
@@ -31317,7 +31306,7 @@ async function herEventsByDay(connection, lookups) {
     const from = (day) => dayStart(day) - 14 * HOUR;
     const to = (day) => dayStart(day) + DAY + 12 * HOUR;
     const out = new Map();
-    await inBatches(ranges, PARALLEL_READS, async ({ streamId, days }) => {
+    await inBatches(ranges, readCache_ts_1.PARALLEL_READS, async ({ streamId, days }) => {
         const events = await eventsOnStream(connection, { streams: [streamId], fromTime: from(days[0]), toTime: to(days.at(-1)) });
         for (const day of days)
             out.set(streamId + '|' + day, events.filter(e => typeof e?.time === 'number' && e.time >= from(day) && e.time <= to(day)));
@@ -31693,6 +31682,10 @@ async function postConversationAlert(connection, collectorStreamId, hds) {
  * every alert, page after page as `listConversationItems` reads (before: the newest 500 only, so an older `task-status`
  * or notice was silently left out). `limit`: one request of that many, the newest (as before). `fromTime` /
  * `modifiedSince`: only the alerts from that time / changed since (seconds), for a caller that needs the recent ones.
+ *
+ * 2.120.0: `cache` (`createReadCache`, kept by the caller, e.g. a page that reads again on each alert or on a timer): the
+ * first read is whole, the next ones read only the alerts changed, trashed or deleted since (one request when nothing
+ * changed), with the same result; every hour, or on `whole: true`, whole again. Not with `limit`, `fromTime` or `modifiedSince`.
  */
 async function listConversationAlerts(connection, collectorStreamId, opts = {}) {
     const params = { streams: [collectorStreamId], types: [dataExport_ts_1.ET_ALERT] };
@@ -31702,7 +31695,7 @@ async function listConversationAlerts(connection, collectorStreamId, opts = {}) 
         params.modifiedSince = opts.modifiedSince;
     const events = opts.limit != null
         ? await connection.apiOne('events.get', { ...params, limit: opts.limit }, 'events')
-        : await readAllPages(connection, params);
+        : await readAllPages(connection, params, { cache: opts.cache, whole: opts.whole });
     return parseConversationAlerts(events);
 }
 // ---- the contact's side (through its grant on the person's children) ---- //
@@ -33067,6 +33060,7 @@ const localizeText_ts_1 = __webpack_require__(/*! ../localizeText.js */ "./ts/lo
 const appScope_ts_1 = __webpack_require__(/*! ./appScope.js */ "./ts/cmc/appScope.ts");
 const cmcText_ts_1 = __webpack_require__(/*! ./cmcText.js */ "./ts/cmc/cmcText.ts");
 const dataExport_ts_1 = __webpack_require__(/*! ./dataExport.js */ "./ts/cmc/dataExport.ts");
+const readCache_ts_1 = __webpack_require__(/*! ./readCache.js */ "./ts/cmc/readCache.ts");
 const formSpec_ts_1 = __webpack_require__(/*! ./formSpec.js */ "./ts/cmc/formSpec.ts");
 const scope_ts_1 = __webpack_require__(/*! ./scope.js */ "./ts/cmc/scope.ts");
 const shareIds_ts_1 = __webpack_require__(/*! ./shareIds.js */ "./ts/cmc/shareIds.ts");
@@ -33385,13 +33379,23 @@ async function postDocumentAlert(connection, collectorStreamId, kind, eventId, l
     }, 'event');
     return { alertEventId: event.id };
 }
-/** The document alerts on one collectors stream (either side), as `parseDocumentAlerts` returns them. */
+/**
+ * The document alerts on one collectors stream (either side), as `parseDocumentAlerts` returns them: the newest 500 (`limit`).
+ * 2.120.0: `fromTime` / `modifiedSince` (seconds): only the alerts from that time / changed since. `cache` (`createReadCache`, kept
+ * by the caller): every alert, every page, the first read whole and the next ones only what changed since (one request when
+ * nothing changed), every hour or on `whole: true` whole again; one cache serves `listConversationAlerts` of the same stream
+ * with the same read. Not with `limit`, `fromTime` or `modifiedSince`.
+ */
 async function listDocumentAlerts(connection, collectorStreamId, opts = {}) {
-    const events = await connection.apiOne('events.get', {
-        streams: [collectorStreamId],
-        types: [dataExport_ts_1.ET_ALERT],
-        limit: opts.limit ?? 500
-    }, 'events');
+    const params = { streams: [collectorStreamId], types: [dataExport_ts_1.ET_ALERT] };
+    if (opts.fromTime != null)
+        params.fromTime = opts.fromTime;
+    if (opts.modifiedSince != null)
+        params.modifiedSince = opts.modifiedSince;
+    if (opts.cache != null && opts.limit == null && opts.fromTime == null && opts.modifiedSince == null) {
+        return parseDocumentAlerts(await (0, readCache_ts_1.readEvents)(connection, params, { cache: opts.cache, whole: opts.whole }));
+    }
+    const events = await connection.apiOne('events.get', { ...params, limit: opts.limit ?? 500 }, 'events');
     return parseDocumentAlerts(events);
 }
 // ---- the person's side (personal token) ---- //
@@ -35284,6 +35288,156 @@ const TEXT = {
 
 /***/ },
 
+/***/ "./ts/cmc/readCache.ts"
+/*!*****************************!*\
+  !*** ./ts/cmc/readCache.ts ***!
+  \*****************************/
+(__unused_webpack_module, exports) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.PARALLEL_READS = exports.ITEMS_PAGE = void 0;
+exports.createReadCache = createReadCache;
+exports.uniqueById = uniqueById;
+exports.readEvents = readEvents;
+class Cache {
+    wholeEveryS;
+    overlapS;
+    requests = 0;
+    byConnection = new WeakMap();
+    constructor(opts) {
+        this.wholeEveryS = nonNegative(opts.wholeEveryS, 3600);
+        this.overlapS = nonNegative(opts.overlapS, 60);
+    }
+    mirror(connection, key) {
+        let mirrors = this.byConnection.get(connection);
+        if (mirrors == null)
+            this.byConnection.set(connection, mirrors = new Map());
+        let m = mirrors.get(key);
+        if (m == null)
+            mirrors.set(key, m = { events: new Map(), since: null, wholeAt: 0, inflight: null });
+        return m;
+    }
+}
+const nonNegative = (x, fallback) => typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : fallback;
+/** A cache for incremental reads (`listConversationAlerts`, `listConversationItems`, `listDocumentAlerts`, `readerQuota.fromRelationship`). */
+function createReadCache(opts = {}) {
+    return new Cache(opts ?? {});
+}
+exports.ITEMS_PAGE = 1000;
+/** Requests sent together (pages after the first, documents, days). */
+exports.PARALLEL_READS = 4;
+/** Each event once (a page boundary moved by a write during the read repeats one). */
+function uniqueById(events) {
+    const seen = new Set();
+    return events.filter(e => e?.id == null || (seen.has(e.id) ? false : (seen.add(e.id), true)));
+}
+/** Every page of an `events.get`: the first alone, then `PARALLEL_READS` pages at a time until one is not full. */
+async function readAllPages(connection, params, count) {
+    const page = (skip) => { count(); return connection.apiOne('events.get', { ...params, limit: exports.ITEMS_PAGE, skip }, 'events'); };
+    const events = await page(0);
+    if (events.length < exports.ITEMS_PAGE)
+        return events;
+    for (let skip = exports.ITEMS_PAGE;; skip += exports.ITEMS_PAGE * exports.PARALLEL_READS) {
+        const pages = await Promise.all(Array.from({ length: exports.PARALLEL_READS }, (_, i) => page(skip + i * exports.ITEMS_PAGE)));
+        for (const p of pages)
+            events.push(...p);
+        if (pages.some(p => p.length < exports.ITEMS_PAGE))
+            return uniqueById(events);
+    }
+}
+/** A query a read of what changed can follow: no time window, no paging, no state of its own. */
+const FIXED = ['fromTime', 'toTime', 'limit', 'skip', 'state', 'modifiedSince', 'includeDeletions', 'sortAscending', 'running'];
+/**
+ * The events of a query (`events.get` params without paging), every page. With `cache`: read whole the first time, then what
+ * changed since, merged; `whole`: read whole now. Without: read whole, as before.
+ */
+async function readEvents(connection, params, opts = {}) {
+    const cache = opts.cache instanceof Cache ? opts.cache : null;
+    if (cache == null || FIXED.some(k => params[k] != null)) {
+        return await readAllPages(connection, params, () => { if (cache != null)
+            cache.requests++; });
+    }
+    const m = cache.mirror(connection, JSON.stringify(params));
+    if (m.inflight != null)
+        return await m.inflight;
+    const whole = opts.whole === true || m.since == null || cache.wholeEveryS === 0 || Date.now() - m.wholeAt >= cache.wholeEveryS * 1000;
+    const run = (whole ? readWhole(connection, params, cache, m) : readChanges(connection, params, cache, m)).finally(() => { m.inflight = null; });
+    m.inflight = run;
+    return await run;
+}
+/** The server's time now (seconds), as the connection measured it; null when it does not say. */
+function serverNow(connection, localS) {
+    const delta = connection.deltaTime;
+    return typeof delta === 'number' && Number.isFinite(delta) ? localS + delta : null;
+}
+/** The latest change the events show (seconds, server time): the start of the next read when the connection does not measure the server's time. */
+function latestChange(events) {
+    let latest = null;
+    for (const e of events) {
+        const t = typeof e?.modified === 'number' ? e.modified : null;
+        if (t != null && (latest == null || t > latest))
+            latest = t;
+    }
+    return latest;
+}
+async function readWhole(connection, params, cache, m) {
+    const startedS = Date.now() / 1000;
+    m.since = null;
+    const events = await readAllPages(connection, params, () => { cache.requests++; });
+    m.events = new Map();
+    for (const e of events)
+        if (e?.id != null && e.trashed !== true)
+            m.events.set(e.id, e);
+    m.since = serverNow(connection, startedS) ?? latestChange(m.events.values());
+    m.wholeAt = Date.now();
+    return current(m);
+}
+async function readChanges(connection, params, cache, m) {
+    const startedS = Date.now() / 1000;
+    const query = { ...params, modifiedSince: m.since - cache.overlapS, state: 'all', includeDeletions: true };
+    const changed = [];
+    const deleted = [];
+    try {
+        for (let skip = 0;; skip += exports.ITEMS_PAGE) {
+            cache.requests++;
+            const res = await connection.apiOne('events.get', { ...query, limit: exports.ITEMS_PAGE, skip });
+            const events = Array.isArray(res?.events) ? res.events : [];
+            const deletions = Array.isArray(res?.eventDeletions) ? res.eventDeletions : [];
+            changed.push(...events);
+            deleted.push(...deletions);
+            if (events.length < exports.ITEMS_PAGE && deletions.length < exports.ITEMS_PAGE)
+                break;
+        }
+    }
+    catch (e) {
+        // the next read is whole: what this one missed is not known
+        m.since = null;
+        throw e;
+    }
+    for (const e of changed) {
+        if (e?.id == null)
+            continue;
+        if (e.trashed === true)
+            m.events.delete(e.id);
+        else
+            m.events.set(e.id, e);
+    }
+    for (const d of deleted)
+        if (d?.id != null)
+            m.events.delete(d.id);
+    m.since = serverNow(connection, startedS) ?? Math.max(m.since, latestChange(changed) ?? -Infinity);
+    return current(m);
+}
+/** The events kept, newest first as the platform returns them (then by id: one order whatever the reads). */
+function current(m) {
+    return [...m.events.values()].sort((a, b) => (b.time ?? 0) - (a.time ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+
+/***/ },
+
 /***/ "./ts/cmc/scope.ts"
 /*!*************************!*\
   !*** ./ts/cmc/scope.ts ***!
@@ -36958,6 +37112,7 @@ const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const conversation_ts_1 = __webpack_require__(/*! ../cmc/conversation.js */ "./ts/cmc/conversation.ts");
 const conversation_ts_2 = __webpack_require__(/*! ../cmc/conversation.js */ "./ts/cmc/conversation.ts");
 const documents_ts_1 = __webpack_require__(/*! ../cmc/documents.js */ "./ts/cmc/documents.ts");
+const readCache_ts_1 = __webpack_require__(/*! ../cmc/readCache.js */ "./ts/cmc/readCache.ts");
 /** The fewest calls a chart is read with (hds-reader-engine `src/quota.ts`): under it, no chart is read. */
 exports.CHART_CALLS_MIN = 20;
 /** How long a state of the sessions server is trusted without being confirmed (seconds). */
@@ -37129,16 +37284,26 @@ async function fromManaged(connection, opts = {}) {
         return unknown(nowS);
     }
 }
+/** `fromRelationship`'s own reads, by connection (held as long as the connection is). */
+const RELATIONSHIP_CACHE = (0, readCache_ts_1.createReadCache)();
 /** Taken back at or after that time; shared again since or not, the hold before it is over. */
 const takenBackSince = (documents, about, time) => (documents ?? []).some(d => d.kind === documents_ts_1.DOCUMENT_ALERT_KINDS.UNSHARED && d.eventId === about && d.time >= time);
 /**
  * What the Reader's relationship tells, read whole (2.115.0): its conversation alerts, what she took back, and whether the documents
  * that hold it still exist. `connection`: her account (or her delegate's, or a professional's own), `collectorStreamId` the
  * relationship's (`localCollectorStreamId`). Never throws: `unknown` when it cannot be read.
+ *
+ * 2.120.0: read incrementally. The first call on a connection reads the stream whole, the next ones only the alerts changed since
+ * (one request when nothing changed, `cmcConversation.listConversationAlerts` `cache`), whole again every hour; both reads are one.
+ * `cache`: a cache of the caller's (`cmcConversation.createReadCache`), null to read whole each time (as before); `whole`: read
+ * whole now. Before, each call read every page of the stream, and the newest 500 alerts again for what she took back.
  */
 async function fromRelationship(connection, collectorStreamId, opts = {}) {
     try {
-        const [alerts, documentAlerts] = await Promise.all([(0, conversation_ts_2.listConversationAlerts)(connection, collectorStreamId), (0, documents_ts_1.listDocumentAlerts)(connection, collectorStreamId)]);
+        const read = { cache: opts.cache === undefined ? RELATIONSHIP_CACHE : opts.cache, whole: opts.whole };
+        const [alerts, documentAlerts] = read.cache == null
+            ? await Promise.all([(0, conversation_ts_2.listConversationAlerts)(connection, collectorStreamId), (0, documents_ts_1.listDocumentAlerts)(connection, collectorStreamId)])
+            : await Promise.all([(0, conversation_ts_2.listConversationAlerts)(connection, collectorStreamId, read), (0, documents_ts_1.listDocumentAlerts)(connection, collectorStreamId, read)]);
         const said = fromConversation(alerts, { ...opts, documentAlerts });
         if (said.derived !== true)
             return said;
@@ -70871,6 +71036,251 @@ describe('[QSTX] Questionnaire (Plan 71)', function () {
 
 /***/ },
 
+/***/ "./tests/readCache.test.js"
+/*!*********************************!*\
+  !*** ./tests/readCache.test.js ***!
+  \*********************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./test-utils/pryvService.js */ "./tests/test-utils/pryvService.js");
+/**
+ * 2.120.0: incremental reads of the alerts and items. The first read is whole, the next ones read only what changed (one request
+ * when nothing did), and the result is always the one a whole read gives.
+ */
+
+
+
+
+const ALERT = 'notification/alert-cmc';
+const CONV = 'message/hds-conversation-v1';
+
+/** An account as the platform answers `events.get` (streams, types, `related` content queries, state, modifiedSince, deletions, pages). */
+function store ({ deltaTime = 0 } = {}) {
+  const s = { events: new Map(), deletions: [], clock: 1_000_000, requests: [], deltaTime };
+  s.tick = () => ++s.clock;
+  s.put = (e) => { const now = s.tick(); const prev = s.events.get(e.id); s.events.set(e.id, { created: prev?.created ?? now, ...prev, ...e, modified: now }); };
+  s.trash = (id) => s.put({ id, trashed: true });
+  s.delete = (id) => { s.events.delete(id); s.deletions.push({ id, deleted: s.tick() }); };
+  const matches = (e, p) => (p.streams == null || e.streamIds.some(id => p.streams.includes(id))) &&
+    (p.types == null || p.types.includes(e.type)) &&
+    (p.clientData == null || p.clientData.every(q => Object.hasOwn(e.clientData?.related ?? {}, q.path.replace(/^related\./, '')))) &&
+    (p.state === 'all' || (p.state === 'trashed' ? e.trashed === true : e.trashed !== true)) &&
+    (p.modifiedSince == null || e.modified >= p.modifiedSince);
+  s.connection = {
+    get deltaTime () { return s.deltaTime; },
+    apiOne: async (method, p, key) => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(method, 'events.get');
+      s.requests.push(p);
+      const all = [...s.events.values()].filter(e => matches(e, p)).sort((a, b) => b.time - a.time);
+      const skip = p.skip ?? 0;
+      const limit = p.limit ?? 20;
+      const res = { events: all.slice(skip, skip + limit).map(e => structuredClone(e)) };
+      if (p.includeDeletions && p.modifiedSince != null) res.eventDeletions = s.deletions.filter(d => d.deleted >= p.modifiedSince).slice(skip, skip + limit);
+      return key != null ? res[key] : res;
+    },
+    api: async (calls) => calls.map(c => { const e = s.events.get(c.params.id); return e == null ? { error: { id: 'unknown-resource' } } : { event: e }; })
+  };
+  return s;
+}
+
+const alert = (id, time, about, status = 'reading') => ({ id, time, type: ALERT, streamIds: ['coll'], content: { hds: { kind: 'task-status', about, status, attempt: 1 }, from: { username: 'reader', host: 'x' } } });
+const item = (id, time, about, stream = 'conv-received') => ({ id, time, type: CONV, streamIds: [stream], clientData: { related: { [about]: true } }, content: { kind: stream === 'conv-received' ? 'proposed-value' : 'answer', about, candidateId: id } });
+const STREAMS = { received: 'conv-received', sent: 'conv-sent' };
+
+describe('[RCC] incremental reads of the alerts and items (2.120.0)', function () {
+  // the connection's server time: local now + deltaTime; the store's clock is far in the past, so put the delta on it
+  const sync = (s) => { s.deltaTime = s.clock - Date.now() / 1000; };
+
+  it('[RCC1] the first read is whole (every page), an idle read again is one request, both equal to a whole read', async () => {
+    const s = store();
+    for (let i = 0; i < 2500; i++) s.put(alert('a' + i, 1000 + i, 'd' + i));
+    sync(s);
+    const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+    const first = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 5, 'pages 0, then 1-4 together');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(cache.requests, 5);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(first, await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll'));
+    s.requests.length = 0;
+    const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 1, 'idle: one request');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests[0].state, 'all');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests[0].includeDeletions, true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(s.requests[0].modifiedSince <= s.clock - 60, 'a minute of overlap');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(again, first);
+  });
+
+  it('[RCC2] after creates, updates, trashes and deletes: what a whole read gives, in one request', async () => {
+    const s = store();
+    for (let i = 0; i < 30; i++) s.put(alert('a' + i, 1000 + i, 'd' + i));
+    sync(s);
+    const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    s.put(alert('new', 2000, 'dn', 'received'));
+    s.put({ ...alert('a3', 1003, 'd3'), content: { hds: { kind: 'task-status', about: 'd3', status: 'done', attempt: 1 }, from: { username: 'reader', host: 'x' } } });
+    s.trash('a5');
+    s.trash('a6'); s.delete('a6');
+    s.delete('a7');
+    s.put({ ...alert('other', 3000, 'dx'), streamIds: ['elsewhere'] });
+    sync(s);
+    s.requests.length = 0;
+    const got = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 1);
+    const whole = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(got, whole);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(got.some(a => a.alertEventId === 'new'));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!got.some(a => ['a5', 'a6', 'a7', 'other'].includes(a.alertEventId)));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(got.find(a => a.alertEventId === 'a3').hds.status, 'done');
+  });
+
+  it('[RCC3] the items, of every document or of some (content queries): equal to a whole read after changes', async () => {
+    const s = store();
+    for (let i = 0; i < 20; i++) s.put(item('i' + i, 1000 + i, 'doc' + (i % 3), i % 2 === 0 ? 'conv-received' : 'conv-sent'));
+    sync(s);
+    const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+    const shown = { abouts: ['doc0', 'doc2'] };
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(s.connection, STREAMS, { cache });
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(s.connection, STREAMS, { ...shown, cache });
+    s.put(item('i100', 2000, 'doc0'));
+    s.put(item('i101', 2001, 'doc1', 'conv-sent'));
+    s.trash('i0'); s.delete('i0');
+    s.delete('i2');
+    s.put({ ...item('i4', 1004, 'doc1'), content: { kind: 'proposed-value', about: 'doc1', candidateId: 'i4', note: 'changed' } });
+    sync(s);
+    s.requests.length = 0;
+    const all = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(s.connection, STREAMS, { cache });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(all, await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(s.connection, STREAMS));
+    s.requests.length = 0;
+    const some = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(s.connection, STREAMS, { ...shown, cache });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 2, 'one per document');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(some, await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(s.connection, STREAMS, shown));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(some.some(i => i.id === 'i100') && !some.some(i => ['i0', 'i2'].includes(i.id)));
+  });
+
+  it('[RCC4] whole again: on whole, every wholeEveryS, and after a read of changes that failed', async () => {
+    const s = store();
+    for (let i = 0; i < 3; i++) s.put(alert('a' + i, 1000 + i, 'd' + i));
+    sync(s);
+    const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+    const isWhole = (p) => p.modifiedSince == null;
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    s.requests.length = 0;
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache, whole: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(isWhole(s.requests[0]));
+    s.requests.length = 0;
+    const apiOne = s.connection.apiOne;
+    s.connection.apiOne = async () => { throw new Error('offline'); };
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache }));
+    s.connection.apiOne = apiOne;
+    s.requests.length = 0;
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(isWhole(s.requests[0]), 'what the failed read missed is not known');
+    const always = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache({ wholeEveryS: 0 });
+    for (let k = 0; k < 2; k++) await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache: always });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(s.requests.slice(-2).every(isWhole));
+    const soon = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache({ wholeEveryS: 0.01 });
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache: soon });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    s.requests.length = 0;
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache: soon });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(isWhole(s.requests[0]));
+    // a query with a window or a limit is read as asked
+    s.requests.length = 0;
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache, fromTime: 1001 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(isWhole(s.requests[0]) && s.requests[0].fromTime === 1001);
+  });
+
+  it('[RCC5] more than a page of changes or deletions is read page after page', async () => {
+    const s = store();
+    for (let i = 0; i < 1500; i++) s.put(alert('a' + i, 1000 + i, 'd' + i));
+    sync(s);
+    const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    for (let i = 0; i < 1200; i++) s.delete('a' + i);
+    sync(s);
+    s.requests.length = 0;
+    const got = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 2);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(got, await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll'));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(got.length, 300);
+  });
+
+  it('[RCC6] a connection that does not measure the server\'s time: the next read starts at the latest change seen', async () => {
+    const s = store({ deltaTime: null });
+    for (let i = 0; i < 3; i++) s.put(alert('a' + i, 1000 + i, 'd' + i));
+    const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    s.requests.length = 0;
+    s.put(alert('b', 1100, 'db'));
+    const got = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests[0].modifiedSince, s.clock - 1 - 60);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(got, await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll'));
+  });
+
+  it('[RCC7] the document alerts share the read; fromRelationship reads one request when nothing changed', async () => {
+    const s = store();
+    for (let i = 0; i < 3; i++) s.put(alert('a' + i, 1000 + i, 'd' + i));
+    s.put({ id: 'u1', time: 1500, type: ALERT, streamIds: ['coll'], content: { hds: { kind: 'document-unshared', eventId: 'd1' } } });
+    sync(s);
+    const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+    const [alerts, docs] = await Promise.all([_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache }), _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcDocuments.listDocumentAlerts(s.connection, 'coll', { cache })]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 1, 'one read for both');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(alerts.length, 3);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(docs, await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcDocuments.listDocumentAlerts(s.connection, 'coll'));
+    const t = s.clock;
+    s.requests.length = 0;
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromRelationship(s.connection, 'coll', { nowS: t });
+    const first = s.requests.length;
+    s.requests.length = 0;
+    const state = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromRelationship(s.connection, 'coll', { nowS: t });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(first >= 1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 1, 'idle: one request');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(state, await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromRelationship(s.connection, 'coll', { nowS: t, cache: null }));
+    s.requests.length = 0;
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromRelationship(s.connection, 'coll', { nowS: t, cache: null });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 2, 'without a cache: as before');
+  });
+
+  describe('[RCP] on the platform', function () {
+    this.timeout(30000);
+    let connection;
+    before(async function () {
+      const user = await (0,_test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__.createUser)();
+      connection = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.pryv.Connection(user.apiEndpoint);
+      await connection.api([{ method: 'streams.create', params: { id: 'rcc-coll', name: 'coll' } }]);
+    });
+
+    it('[RCP1] modifiedSince, state all and includeDeletions: after creates, updates, trashes and deletes, equal to a whole read', async () => {
+      const create = async (n, about) => ({ id: (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.postConversationAlert(connection, 'rcc-coll', { kind: 'task-status', about, status: 'reading', attempt: n })).alertEventId });
+      const made = [];
+      for (let i = 0; i < 5; i++) made.push(await create(1, 'doc' + i));
+      const done = await connection.apiOne('events.getOne', { id: made[0].id }, 'event');
+      done.content.hds.status = 'done';
+      const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+      const first = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(connection, 'rcc-coll', { cache });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(first.length, 5);
+      await create(2, 'doc9');
+      await connection.apiOne('events.update', { id: made[0].id, update: { content: done.content } }, 'event');
+      await connection.apiOne('events.delete', { id: made[1].id });
+      await connection.apiOne('events.delete', { id: made[2].id });
+      await connection.apiOne('events.delete', { id: made[2].id });
+      const before = cache.requests;
+      const got = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(connection, 'rcc-coll', { cache });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(cache.requests - before, 1);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(got, await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(connection, 'rcc-coll'));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(got.length, 4);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(got.find(a => a.alertEventId === made[0].id).hds.status, 'done');
+    });
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/readerQuota.test.js"
 /*!***********************************!*\
   !*** ./tests/readerQuota.test.js ***!
@@ -75070,75 +75480,77 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _cmcConversationExisting_test_js__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! ./cmcConversationExisting.test.js */ "./tests/cmcConversationExisting.test.js");
 /* harmony import */ var _cmcHandOver_test_js__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ./cmcHandOver.test.js */ "./tests/cmcHandOver.test.js");
 /* harmony import */ var _readerQuota_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./readerQuota.test.js */ "./tests/readerQuota.test.js");
-/* harmony import */ var _readerSession_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./readerSession.test.js */ "./tests/readerSession.test.js");
-/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
-/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
-/* harmony import */ var _cmcConversationGridRows_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./cmcConversationGridRows.test.js */ "./tests/cmcConversationGridRows.test.js");
-/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
-/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
-/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
-/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
-/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
-/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
-/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
-/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
-/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
-/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
-/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
-/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
-/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
-/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
-/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
-/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
-/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
-/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
-/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
-/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
-/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
-/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
-/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
-/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
-/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
-/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
-/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
-/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
-/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
-/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
-/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
-/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
-/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
-/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
-/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
-/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _readCache_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./readCache.test.js */ "./tests/readCache.test.js");
+/* harmony import */ var _readerSession_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./readerSession.test.js */ "./tests/readerSession.test.js");
+/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
+/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
+/* harmony import */ var _cmcConversationGridRows_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./cmcConversationGridRows.test.js */ "./tests/cmcConversationGridRows.test.js");
+/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
+/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
+/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
+/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
+/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
+/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
+/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
+/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
+/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
+/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
+/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
+/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
+/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
+/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
+/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
+/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
+/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
+/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
+/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
+/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
+/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
+/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
+/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
+/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
+/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
+/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
+/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
+/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
+/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
+/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
+/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
+/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
+/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
+/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
+/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
+/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
