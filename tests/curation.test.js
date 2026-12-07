@@ -111,6 +111,19 @@ describe('[CURA] curation of a value (data-model 4.59.0)', () => {
     assert.ok(!curation.isCurationTrusted({ clientData: { hdsCuration: p } }));
   });
 
+  it('[CURA8b] trust compares the access, not its version: `<id>:<serial>` and a caller id after a space', () => {
+    const c = { activity: 'correct', role: 'nurse', appliedBy: 'curator', accessId: 'acc:2', recorded: 7, reason: 'misread', changed: ['content'], replacesModified: 1 };
+    assert.ok(curation.isCurationTrusted({ modifiedBy: 'acc', clientData: { hdsCuration: c } }));
+    assert.ok(curation.isCurationTrusted({ modifiedBy: 'acc:3 caller', clientData: { hdsCuration: c } }));
+    assert.ok(!curation.isCurationTrusted({ modifiedBy: 'acc2:2', clientData: { hdsCuration: c } }));
+    const history = [{ modified: 2, modifiedBy: 'acc:2', clientData: { hdsCuration: { ...c, accessId: 'acc' } } }];
+    assert.ok(curation.isCurationTrusted({ modifiedBy: 'her', clientData: { hdsCuration: c } }, history));
+    const confirm = { activity: 'confirm', role: 'other', appliedBy: 'curator', accessId: 'acc-dlg:5', recorded: 1, changed: [] };
+    assert.ok(curation.isCurationTrusted({ createdBy: 'acc-dlg:5', modifiedBy: 'her', clientData: { hdsCuration: confirm } }));
+    assert.ok(curation.isCurationTrusted({ createdBy: 'acc-dlg', clientData: { hdsCuration: confirm } }));
+    assert.ok(!curation.isCurationTrusted({ createdBy: 'her', modifiedBy: 'acc-dlg', clientData: { hdsCuration: confirm } }));
+  });
+
   it('[CURA9] plainEditClientData nulls the key when a plain edit changes a value field, never on an index write', () => {
     const curated = { ...EVENT, clientData: { ...EVENT.clientData, hdsCuration: { activity: 'correct' } } };
     assert.deepEqual(curation.plainEditClientData(curated, { content: 1 }), { hdsCuration: null });

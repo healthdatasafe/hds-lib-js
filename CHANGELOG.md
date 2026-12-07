@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [2.119.0] - 2026-12-07
+
+### Changed (open-pryv.io 2.0.0-rc.100: a scope update makes a new version of the grant, `<id>:<serial>`)
+
+- **Dependencies**: `@pryv/cmc` 3.27.0 → 3.28.0, `@pryv/delegation` 3.23.0 → 3.24.0 (`pryv` stays 3.23.0). cmc:
+  `revocationMatches` and `listSweeps({ membershipAccessId })` compare the access, not its version; new error ids
+  `stale-access-id` (`SCOPE_UPDATE_TARGET_STALE`), `cmc-scope-update-narrowing-incomplete`, `cmc-peer-host-not-allowed`;
+  `acceptScopeUpdate` returns `dataGrantAccessRef`; `counterpartySlug` escapes a `--` inside a name instead of throwing.
+  delegation: `detachDelegate({ keepAccessIds })` takes each grant by its current id.
+
+### Fixed
+
+- **`cmcScope`** (`stopSharingStream`, `shareStreamsAgain`, `changeSharedLevel`, `replaceSharedStream`): the scope update names
+  the grant by its base id, so a relationship read before another update (a stale `:<serial>`) no longer fails with
+  `stale-access-id`.
+- **Connector access check**: the core's own `:_audit:access-<id>` permission is recognised on an updated access too (it names
+  the base id), so an updated exact access is no longer refused as broader.
+- **`isCurationTrusted`**: compares the curator's access by its base id (and ignores a caller id after a space), so a curation
+  written before or after an update of that access stays trusted.
+
 ## [2.118.0] - 2026-12-04
 
 ### Added (plan 128, B-2026-12-02-1 and B-2026-12-01-42: a partner names a document; needs the hds-reader-engine after 0.63.0)
