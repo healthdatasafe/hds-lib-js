@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [2.120.0] - 2026-12-07
+
+### Added (plan 128: a page that reads its alerts again and again no longer reads the whole stream each time)
+
+- **`cmcConversation.createReadCache({ wholeEveryS?, overlapS? })`**: a cache a caller keeps between reads. Passed as `cache` to
+  `listConversationAlerts`, `listConversationItems` and `cmcDocuments.listDocumentAlerts`, the first read is whole and the next ones
+  read only what changed since (`modifiedSince` a minute before the last read, `state: 'all'`, `includeDeletions`), merged into what
+  was kept: one request when nothing changed, the result a whole read gives. Whole again every `wholeEveryS` (an hour), on
+  `whole: true`, and after a read that failed. `cache.requests` counts the requests. A query with `limit`, `fromTime` or
+  `modifiedSince` is read as asked. Before, a page that read the conversation on each alert read every page of the stream
+  (24,000 alerts: 25 requests) each time.
+- **`cmcDocuments.listDocumentAlerts`**: `fromTime`, `modifiedSince` (as `listConversationAlerts`); with `cache`, every alert, not
+  the newest 500, and one read with `listConversationAlerts` of the same stream.
+
+### Changed
+
+- **`readerQuota.fromRelationship`** reads incrementally by default (a cache per connection): polled, it sends one request when
+  nothing changed instead of every page of the stream and the newest 500 alerts again. Its reading of what she took back covers
+  every alert, not the newest 500. `cache`: one of the caller's, or null to read whole each time as before; `whole: true`.
+
+Not seen until the next whole read: an event moved out of the query (alerts and items are never moved), and one trashed then
+deleted between two reads under an access the platform gives no deletion records to (one that does not read the whole account;
+alerts are not deleted, items are, by her own access).
+
 ## [2.119.0] - 2026-12-07
 
 ### Changed (open-pryv.io 2.0.0-rc.100: a scope update makes a new version of the grant, `<id>:<serial>`)
