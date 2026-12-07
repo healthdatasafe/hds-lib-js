@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [2.121.0] - 2026-12-07
+
+### Added (plan 128 D110, data-model 4.77.0: a value the document marks unsure, status `ask`)
+
+- **`cmcConversation.STATUS_ASK`** (`ask`), **`REASON_MARKED_UNSURE`** (`marked-unsure`), **`isAsk(content)`**.
+- **`askBoxOf(conv, pv)`**: the open or skipped asks of `pv`'s box (same attachment, page and grid), `pv` first; outside a grid
+  `pv` alone. What one card asks and one `confirm` may cover.
+- **`askCoverRefusal(conv, candidateIds)`**: `ask-not-alone` when a `confirm` or `correct` would cover an ask with anything but the
+  asks of its own box (outside a grid: exactly one), `no-proposal` when one of them has none; null otherwise.
+- **`proposalRefusal(pv, engines, { ask })`**: an `ask` is `status` (not confirmable) unless `ask: true`, which only the card that
+  asks its one box passes; with it an ask without `proposal` is `no-proposal`. `CONFIRMABLE_STATUSES` stays `clear`, `check`: no
+  row, day or batch confirm, and no automatic answer, reaches an ask.
+- **`cmcHandOver.handOverRefusal(conv, decision, { ask })`**: as `proposalRefusal`; `HandOverRefusal` gains `ask-not-alone`.
+
+### Changed
+
+- **`checkConversationItem`**: an `ask` carries `reason` and `printed.value`, no `requestKey`, on a grid `anchor` with its `bbox`;
+  `marked-unsure` only on an `ask`.
+- **`checkAnswerFor`**: a `confirm` or `correct` covering an ask names the asks of its box only, each with a `proposal`; no answer
+  with a `basis` covers an ask; `request-item` never answers one (as before: its status).
+- **`acceptProposedValues`**: writes an ask only when every decision is an ask of its one box (one answer, as any confirm;
+  `correct` writes `hdsExtraction.corrected`); mixed with anything else each ask is refused `ask-not-alone` and the rest is written.
+  The "?" is never written: the value is hers once confirmed.
+- **`cmcHandOver.handOverProposedValues`**: the same rule for a professional's check (D70): an ask is sent only when the call's
+  decisions are the asks of its one box, else refused `ask-not-alone` and the rest sent.
+- **`writeProposedValues`**: a box with an ask is asked whole in the batch (no `check`, `clear` or `not-read` beside it), and an ask
+  without `proposal` is alone in its box.
+- **`cmcHandOver.enteredRefusal` / `sentCandidates`**: an ask without `proposal` is a box to type a value for, as a `not-read` one
+  (D77): the entry is a plain add, never a confirmed reading. An ask with a `proposal` is not typed.
+- **`cmcHandOver.existingValueMatches`**: only values with a confirmable status (`clear`, `check`); never an ask or an unknown
+  status (it had no status check).
+
+Unchanged and relied on: `autoMarkDuplicates` never marks an ask (`proposalRefusal`); `gridRows` counts an ask as a part that was
+read (`lastRead`); an ask with a proposal of an undated row is an undated value (`isUndatedGridValue`, deleted at `done` with its
+row's question); one without stays after `done` until she answers it, as a `not-read` box. `counts` are the contact's to write
+(an ask with a proposal in `proposed`, one without in `notRead`): no hds-lib code computes them.
+
 ## [2.120.0] - 2026-12-07
 
 ### Added (plan 128: a page that reads its alerts again and again no longer reads the whole stream each time)

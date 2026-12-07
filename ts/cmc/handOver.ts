@@ -26,8 +26,8 @@ import { ENTRY_CORRECTION, PROFESSIONAL_ROLES, buildCorrection, currentCorrectio
 import type { CorrectionLike, ProfessionalRole } from '../HDSModel/corrections.ts';
 import { isCorrectionStreamId } from './correctionIds.ts';
 import {
-  answerProposedValues, answeredDateOf, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows, holdsProposedValue,
-  listConversationItems, onComparedDay, proposalRefusal
+  CONFIRMABLE_STATUSES, answerProposedValues, answeredDateOf, askCoverRefusal, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows,
+  holdsProposedValue, isAsk, listConversationItems, onComparedDay, proposalRefusal
 } from './conversation.ts';
 import { CURATION_KEY } from './curation.ts';
 import type { Curation } from './curation.ts';
@@ -155,21 +155,22 @@ export async function requestedRelationshipsOf (connection: pryv.Connection, cmc
 
 // ---- the values (pure) ---- //
 
-export type HandOverRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'no-date' | 'no-correction' | 'invalid-correction';
+export type HandOverRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'no-date' | 'no-correction' | 'invalid-correction' | 'ask-not-alone';
 
 const CORRECTED_CLIENT_DATA = ['hdsComparator', 'hdsBasis'];
 
 /**
  * Why a decision cannot be handed over, as her own app would refuse to write it (`acceptProposedValues`), less the
  * identity gate: the professional bound the picture to her before sharing it, and answers `is-this-yours` with `skip`.
- * Null when it can (pure).
+ * Null when it can (pure). An `ask` (2.121.0, data-model 4.77.0) is `status` unless `params.ask` (the decisions of the call
+ * are the asks of its one box: `askCoverRefusal`, as `handOverProposedValues` checks), and `no-proposal` without one.
  */
-export function handOverRefusal (conv: DocumentConversation, decision: Decision, params: { shownAt: number; engines: readonly string[] }): HandOverRefusal | null {
+export function handOverRefusal (conv: DocumentConversation, decision: Decision, params: { shownAt: number; engines: readonly string[]; ask?: boolean }): HandOverRefusal | null {
   const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
   if (pv == null) return 'unknown-candidate';
   if (pv.item.modified > params.shownAt) return 'changed-since-shown';
   if (conv.identity === 'not-mine') return 'not-mine';
-  const refusal = proposalRefusal(pv, params.engines);
+  const refusal = proposalRefusal(pv, params.engines, { ask: params.ask === true });
   if (refusal != null) return refusal;
   if (decision.action === 'correct') {
     if (decision.correction == null) return 'no-correction';
@@ -287,6 +288,11 @@ export type EnteredRefusal = 'unknown-candidate' | 'changed-since-shown' | 'not-
 
 const DAY_S = 86400;
 
+/** A box nothing is proposed from, so a value is typed for it: a `not-read` one, or (4.77.0) an `ask` without `proposal`. */
+function enterable (c: Record<string, any>): boolean {
+  return c.reason === 'not-read' || (isAsk(c) && c.proposal == null);
+}
+
 /** Two proposed values of one box: same attachment, page, row and column */
 function sameBox (a: any, b: any): boolean {
   return a?.grid != null && b?.grid != null && a.grid.row === b.grid.row && a.grid.column === b.grid.column &&
@@ -300,7 +306,8 @@ function sameBox (a: any, b: any): boolean {
  * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day. Since 2.101.0
  * (data-model 4.66.0) a box of an asked row needs her day, kept by the contact (`gridRows`: `checking` or `dated`), else
  * `row-not-dated`, and `time` is that day by the box's column, else `day-differs`; a row with no question keeps the
- * caller's day (2.103.1).
+ * caller's day (2.103.1). 2.121.0 (data-model 4.77.0): an `ask` without `proposal` (a box marked unsure whose readings
+ * disagree) is such a box too: what is typed for it is an entry, never a confirmed reading.
  */
 export function enteredRefusal (conv: DocumentConversation, entry: EnteredValue, params: { shownAt: number; engines: readonly string[]; now?: number }): EnteredRefusal | null {
   const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
@@ -308,7 +315,7 @@ export function enteredRefusal (conv: DocumentConversation, entry: EnteredValue,
   if (pv.item.modified > params.shownAt) return 'changed-since-shown';
   if (conv.identity === 'not-mine') return 'not-mine';
   const c = pv.item.content;
-  if (c.reason !== 'not-read' || c.grid == null || c.anchor == null) return 'not-a-not-read-box';
+  if (!enterable(c) || c.grid == null || c.anchor == null) return 'not-a-not-read-box';
   if (pv.state !== 'open' && pv.state !== 'skipped') return 'answered';
   if (!(params.engines ?? []).includes(c.extraction?.engine)) return 'engine-not-vouched';
   const issue = checkValueProposal(entry.value);
@@ -479,8 +486,9 @@ export function sentCandidates (conv: DocumentConversation, corrections: Correct
   for (const pv of conv.proposedValues) {
     if (pv.state === 'open') continue;
     const p = pv.item.content.proposal;
-    // D77: a not-read box sent as a typed value: an add on its box (grid and page), when it was sent with her chart
-    if (p == null && pv.item.content.reason === 'not-read') {
+    // D77: a not-read box (4.77.0: or an ask without proposal) sent as a typed value: an add on its box (grid and page),
+    // when it was sent with her chart
+    if (p == null && enterable(pv.item.content)) {
       const c = pv.item.content;
       if (adds.some(a => a.clientData?.hdsSourceGrid?.row === c.grid?.row && a.clientData?.hdsSourceGrid?.column === c.grid?.column && a.clientData?.hdsSourceAnchor?.page === c.anchor?.page)) out.add(pv.candidateId);
       continue;
@@ -498,7 +506,8 @@ export function sentCandidates (conv: DocumentConversation, corrections: Correct
  * `events` already hold, one event per candidate. Her events: of the item's stream and one of its types, not trashed,
  * not written from document `about` (`sourceKey`), on the value's day (`onComparedDay`), holding the value. An event goes
  * to one candidate: its own UTC day first, then the nearest, then the first candidate. For her events read through a
- * contact's grant (a professional's check, D70); her own app keeps `autoMarkDuplicates`.
+ * contact's grant (a professional's check, D70); her own app keeps `autoMarkDuplicates`. Only values with a confirmable
+ * `status` (`clear`, `check`): 2.121.0, never an `ask` (data-model 4.77.0) or an unknown status (R8).
  */
 export function existingValueMatches (
   conv: DocumentConversation,
@@ -510,7 +519,7 @@ export function existingValueMatches (
   const pairs: Array<{ candidateId: string; index: number; event: string; own: number; distance: number }> = [];
   conv.proposedValues.forEach((pv: ProposedValueView, index) => {
     const proposal = pv.item.content.proposal;
-    if (pv.state !== 'open' || proposal == null) return;
+    if (pv.state !== 'open' || proposal == null || !CONFIRMABLE_STATUSES.includes(pv.item.content.status)) return;
     const time = typeof proposal.time === 'number' ? proposal.time : answeredDateOf(conv, pv.candidateId)?.time;
     if (typeof time !== 'number') return;
     const day = utcDay(time);
@@ -610,8 +619,13 @@ export async function handOverProposedValues (
       refused.push({ candidateId: entry.candidateId, reason: 'invalid-correction' });
     }
   }
+  // 2.121.0 (4.77.0): an ask is handed over only with the asks of its own box, as her own app writes it
+  const decisionIds = (params.decisions ?? []).map(d => d.candidateId);
+  const askIds = new Set(decisionIds.filter(id => { const pv = conv.proposedValues.find(p => p.candidateId === id); return pv != null && isAsk(pv.item.content); }));
+  const asksAlone = askIds.size > 0 && askCoverRefusal(conv, decisionIds) !== 'ask-not-alone';
   for (const decision of params.decisions ?? []) {
-    const reason = handOverRefusal(conv, decision, params);
+    if (askIds.has(decision.candidateId) && !asksAlone) { refused.push({ candidateId: decision.candidateId, reason: 'ask-not-alone' }); continue; }
+    const reason = handOverRefusal(conv, decision, { ...params, ask: asksAlone });
     if (reason != null) { refused.push({ candidateId: decision.candidateId, reason }); continue; }
     const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId)!;
     try {
