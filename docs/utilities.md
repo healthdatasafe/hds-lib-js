@@ -298,6 +298,11 @@ if (readerQuota.allows(state, 'chart')) { /* offer it */ } else { /* say why: st
 - `gauge` is the caller's own counter. Never show another number: the whole service's is a state only.
 - `fromRelationship` (2.115.0) reads the alerts, what she took back and the documents gone; with your own reading of the alerts,
   `fromConversation(alerts, { documentAlerts, gone })`: without them, the hold of a document she took back counts until its time.
+  2.120.0: it reads incrementally, so it can be polled: the first call on a connection reads the stream whole, the next ones only
+  what changed (one request when nothing did), whole again every hour (`cache: null`: whole each time; `whole: true`: now).
+- Polling the alerts or items yourself (`cmcConversation.listConversationAlerts`, `listConversationItems`,
+  `cmcDocuments.listDocumentAlerts`): pass a cache you keep, `const cache = cmcConversation.createReadCache()`, as `{ cache }`.
+  The result is a whole read's; the requests are those of what changed. `fromTime` / `modifiedSince` read only the recent ones.
 - `fromManaged` needs her personal token (her delegate's too); any other access gives `unknown`.
 
 ## Logger

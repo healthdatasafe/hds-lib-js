@@ -36,6 +36,10 @@ import { cmcText } from './cmcText.ts';
 import { ET_ALERT } from './dataExport.ts';
 import { DOCUMENTS_STREAM_ID, ensureShareStream, fileDocument, relationshipIdOf, shareStreamsOf, sharesAllDocuments } from './documents.ts';
 import { shareStreamsAgain } from './scope.ts';
+import { PARALLEL_READS, readEvents, uniqueById } from './readCache.ts';
+import type { ReadCache } from './readCache.ts';
+export { createReadCache } from './readCache.ts';
+export type { ReadCache, ReadCacheOptions } from './readCache.ts';
 import { CURATION_KEY, confirmCurationOf } from './curation.ts';
 import { PROFESSIONAL_ROLES } from '../HDSModel/corrections.ts';
 import type { ProfessionalRole } from '../HDSModel/corrections.ts';
@@ -629,45 +633,40 @@ export function parseConversationItems (events: any[], streams: ConversationStre
  * 2.110.0: a document's items are asked of the platform by their `clientData.related.<about>` (R1, an `events.get`
  * content query), one query per document, the documents together; a platform that refuses content queries is read
  * whole, as before, and filtered here. Pages are read 1000 at a time, the pages after the first together.
+ *
+ * 2.120.0: `cache` (`createReadCache`, kept by the caller): the first read is whole, the next ones read only the items changed,
+ * trashed or deleted since (one request each when nothing changed), with the same result; `whole: true` reads whole again.
  */
 export async function listConversationItems (
   connection: pryv.Connection,
   streams: ConversationStreams,
-  opts: { about?: string; abouts?: readonly string[] } = {}
+  opts: { about?: string; abouts?: readonly string[] } & IncrementalRead = {}
 ): Promise<ConversationItem[]> {
   const base = { streams: [streams.received, streams.sent], types: [ET_CONVERSATION] };
+  const read: IncrementalRead = { cache: opts.cache, whole: opts.whole };
   const wanted = opts.about == null && opts.abouts == null ? null : [...new Set([...(opts.about != null ? [opts.about] : []), ...(opts.abouts ?? [])])];
-  if (wanted == null) return parseConversationItems(await readAllPages(connection, base), streams);
+  if (wanted == null) return parseConversationItems(await readAllPages(connection, base, read), streams);
   if (wanted.length === 0) return [];
   let events: any[] | null = null;
   if (!noContentQueries.has(connection) && wanted.every(id => RELATED_PATH_ID.test(id))) {
     try {
-      events = (await inBatches(wanted, PARALLEL_READS, about => readAllPages(connection, { ...base, clientData: [{ path: `related.${about}`, exists: true }] }))).flat();
+      events = (await inBatches(wanted, PARALLEL_READS, about => readAllPages(connection, { ...base, clientData: [{ path: `related.${about}`, exists: true }] }, read))).flat();
     } catch (e) {
       if (!CONTENT_QUERY_REFUSED.has(pryvErrorCode(e) as string)) throw e;
       noContentQueries.add(connection);
     }
   }
-  events ??= await readAllPages(connection, base);
+  events ??= await readAllPages(connection, base, read);
   const keep = new Set(wanted);
   return parseConversationItems(uniqueById(events), streams).filter(i => keep.has(i.about));
 }
 
-const ITEMS_PAGE = 1000;
-/** Requests sent together (pages after the first, documents, days). */
-const PARALLEL_READS = 4;
 /** A `clientData` path segment the platform accepts (open-pryv content queries). */
 const RELATED_PATH_ID = /^[a-zA-Z0-9_:-]+$/;
 /** An older platform (unknown parameter) or a store without content queries. */
 const CONTENT_QUERY_REFUSED = new Set(['invalid-parameters-format', 'invalid-operation']);
 /** Connections whose platform refused a content query: read whole from then on. */
 const noContentQueries = new WeakSet<object>();
-
-/** Each event once (a page boundary moved by a write during the read repeats one). */
-function uniqueById (events: any[]): any[] {
-  const seen = new Set<string>();
-  return events.filter(e => e?.id == null || (seen.has(e.id) ? false : (seen.add(e.id), true)));
-}
 
 /** `fn` over `list`, at most `size` at a time, results in the order of `list`. */
 async function inBatches<T, R> (list: readonly T[], size: number, fn: (x: T) => Promise<R>): Promise<R[]> {
@@ -676,16 +675,17 @@ async function inBatches<T, R> (list: readonly T[], size: number, fn: (x: T) => 
   return out;
 }
 
-/** Every page of an `events.get`: the first alone, then `PARALLEL_READS` pages at a time until one is not full. */
-async function readAllPages (connection: pryv.Connection, params: Record<string, unknown>): Promise<any[]> {
-  const page = (skip: number): Promise<any[]> => connection.apiOne('events.get', { ...params, limit: ITEMS_PAGE, skip } as any, 'events') as Promise<any[]>;
-  const events = await page(0);
-  if (events.length < ITEMS_PAGE) return events;
-  for (let skip = ITEMS_PAGE; ; skip += ITEMS_PAGE * PARALLEL_READS) {
-    const pages = await Promise.all(Array.from({ length: PARALLEL_READS }, (_, i) => page(skip + i * ITEMS_PAGE)));
-    for (const p of pages) events.push(...p);
-    if (pages.some(p => p.length < ITEMS_PAGE)) return uniqueById(events);
-  }
+/** Every page of an `events.get` (`readEvents`); with `cache`, only what changed since the last read. */
+async function readAllPages (connection: pryv.Connection, params: Record<string, unknown>, opts: IncrementalRead = {}): Promise<any[]> {
+  return await readEvents(connection, params, opts);
+}
+
+/** 2.120.0: what a read takes to be incremental (`createReadCache`). */
+export interface IncrementalRead {
+  /** Kept by the caller between reads: the first read is whole, the next ones read only what changed (`createReadCache`). */
+  cache?: ReadCache | null;
+  /** With `cache`: read whole now (what a read of changes cannot see: an event moved out, one deleted unseen). */
+  whole?: boolean;
 }
 
 export type ProposedValueState = 'open' | 'confirmed' | 'corrected' | 'skipped' | 'requested' | 'duplicate' | 'replaced';
@@ -2875,18 +2875,22 @@ export async function postConversationAlert (connection: pryv.Connection, collec
  * every alert, page after page as `listConversationItems` reads (before: the newest 500 only, so an older `task-status`
  * or notice was silently left out). `limit`: one request of that many, the newest (as before). `fromTime` /
  * `modifiedSince`: only the alerts from that time / changed since (seconds), for a caller that needs the recent ones.
+ *
+ * 2.120.0: `cache` (`createReadCache`, kept by the caller, e.g. a page that reads again on each alert or on a timer): the
+ * first read is whole, the next ones read only the alerts changed, trashed or deleted since (one request when nothing
+ * changed), with the same result; every hour, or on `whole: true`, whole again. Not with `limit`, `fromTime` or `modifiedSince`.
  */
 export async function listConversationAlerts (
   connection: pryv.Connection,
   collectorStreamId: string,
-  opts: { limit?: number; fromTime?: number; modifiedSince?: number } = {}
+  opts: { limit?: number; fromTime?: number; modifiedSince?: number } & IncrementalRead = {}
 ): Promise<ConversationAlert[]> {
   const params: Record<string, unknown> = { streams: [collectorStreamId], types: [ET_ALERT] };
   if (opts.fromTime != null) params.fromTime = opts.fromTime;
   if (opts.modifiedSince != null) params.modifiedSince = opts.modifiedSince;
   const events = opts.limit != null
     ? await connection.apiOne('events.get', { ...params, limit: opts.limit } as any, 'events') as any[]
-    : await readAllPages(connection, params);
+    : await readAllPages(connection, params, { cache: opts.cache, whole: opts.whole });
   return parseConversationAlerts(events);
 }
 

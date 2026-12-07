@@ -53,6 +53,8 @@ import { matchLocale } from '../localizeText.ts';
 import { pryvErrorCode } from './appScope.ts';
 import { cmcText } from './cmcText.ts';
 import { ET_ALERT } from './dataExport.ts';
+import { readEvents } from './readCache.ts';
+import type { ReadCache } from './readCache.ts';
 import { provisionHdsNoop } from './formSpec.ts';
 import { changeSharedLevel, personPermissions, replaceSharedStream, shareStreamsAgain, stopSharingStream } from './scope.ts';
 import type { ScopeChangeOptions, ScopeChangeResult, ScopePermission, ScopeRelationship } from './scope.ts';
@@ -413,13 +415,25 @@ export async function postDocumentAlert (connection: pryv.Connection, collectorS
   return { alertEventId: event.id };
 }
 
-/** The document alerts on one collectors stream (either side), as `parseDocumentAlerts` returns them. */
-export async function listDocumentAlerts (connection: pryv.Connection, collectorStreamId: string, opts: { limit?: number } = {}): Promise<DocumentAlert[]> {
-  const events = await connection.apiOne('events.get', {
-    streams: [collectorStreamId],
-    types: [ET_ALERT],
-    limit: opts.limit ?? 500
-  }, 'events') as Array<{ id: string; type: string; time?: number; content?: Record<string, any> }>;
+/**
+ * The document alerts on one collectors stream (either side), as `parseDocumentAlerts` returns them: the newest 500 (`limit`).
+ * 2.120.0: `fromTime` / `modifiedSince` (seconds): only the alerts from that time / changed since. `cache` (`createReadCache`, kept
+ * by the caller): every alert, every page, the first read whole and the next ones only what changed since (one request when
+ * nothing changed), every hour or on `whole: true` whole again; one cache serves `listConversationAlerts` of the same stream
+ * with the same read. Not with `limit`, `fromTime` or `modifiedSince`.
+ */
+export async function listDocumentAlerts (
+  connection: pryv.Connection,
+  collectorStreamId: string,
+  opts: { limit?: number; fromTime?: number; modifiedSince?: number; cache?: ReadCache | null; whole?: boolean } = {}
+): Promise<DocumentAlert[]> {
+  const params: Record<string, unknown> = { streams: [collectorStreamId], types: [ET_ALERT] };
+  if (opts.fromTime != null) params.fromTime = opts.fromTime;
+  if (opts.modifiedSince != null) params.modifiedSince = opts.modifiedSince;
+  if (opts.cache != null && opts.limit == null && opts.fromTime == null && opts.modifiedSince == null) {
+    return parseDocumentAlerts(await readEvents(connection, params, { cache: opts.cache, whole: opts.whole }));
+  }
+  const events = await connection.apiOne('events.get', { ...params, limit: opts.limit ?? 500 } as any, 'events') as Array<{ id: string; type: string; time?: number; content?: Record<string, any> }>;
   return parseDocumentAlerts(events);
 }
 

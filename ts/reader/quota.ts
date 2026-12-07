@@ -20,6 +20,8 @@ import { listConversationAlerts } from '../cmc/conversation.ts';
 import { DOCUMENT_ALERT_KINDS, listDocumentAlerts } from '../cmc/documents.ts';
 import type { ConversationAlert } from '../cmc/conversation.ts';
 import type { DocumentAlert } from '../cmc/documents.ts';
+import { createReadCache } from '../cmc/readCache.ts';
+import type { ReadCache } from '../cmc/readCache.ts';
 import type { pryv } from '../patchedPryv.ts';
 
 export type QuotaStateName = 'available' | 'limited-soon' | 'limited' | 'paused' | 'unknown';
@@ -254,6 +256,9 @@ export interface ConversationOptions {
   gone?: (about: string) => boolean;
 }
 
+/** `fromRelationship`'s own reads, by connection (held as long as the connection is). */
+const RELATIONSHIP_CACHE: ReadCache = createReadCache();
+
 /** Taken back at or after that time; shared again since or not, the hold before it is over. */
 const takenBackSince = (documents: readonly DocumentAlert[] | undefined, about: string, time: number): boolean =>
   (documents ?? []).some(d => d.kind === DOCUMENT_ALERT_KINDS.UNSHARED && d.eventId === about && d.time >= time);
@@ -262,10 +267,22 @@ const takenBackSince = (documents: readonly DocumentAlert[] | undefined, about: 
  * What the Reader's relationship tells, read whole (2.115.0): its conversation alerts, what she took back, and whether the documents
  * that hold it still exist. `connection`: her account (or her delegate's, or a professional's own), `collectorStreamId` the
  * relationship's (`localCollectorStreamId`). Never throws: `unknown` when it cannot be read.
+ *
+ * 2.120.0: read incrementally. The first call on a connection reads the stream whole, the next ones only the alerts changed since
+ * (one request when nothing changed, `cmcConversation.listConversationAlerts` `cache`), whole again every hour; both reads are one.
+ * `cache`: a cache of the caller's (`cmcConversation.createReadCache`), null to read whole each time (as before); `whole`: read
+ * whole now. Before, each call read every page of the stream, and the newest 500 alerts again for what she took back.
  */
-export async function fromRelationship (connection: pryv.Connection, collectorStreamId: string, opts: { nowS?: number; isChart?: (about: string) => boolean } = {}): Promise<QuotaState> {
+export async function fromRelationship (
+  connection: pryv.Connection,
+  collectorStreamId: string,
+  opts: { nowS?: number; isChart?: (about: string) => boolean; cache?: ReadCache | null; whole?: boolean } = {}
+): Promise<QuotaState> {
   try {
-    const [alerts, documentAlerts] = await Promise.all([listConversationAlerts(connection, collectorStreamId), listDocumentAlerts(connection, collectorStreamId)]);
+    const read = { cache: opts.cache === undefined ? RELATIONSHIP_CACHE : opts.cache, whole: opts.whole };
+    const [alerts, documentAlerts] = read.cache == null
+      ? await Promise.all([listConversationAlerts(connection, collectorStreamId), listDocumentAlerts(connection, collectorStreamId)])
+      : await Promise.all([listConversationAlerts(connection, collectorStreamId, read), listDocumentAlerts(connection, collectorStreamId, read)]);
     const said = fromConversation(alerts, { ...opts, documentAlerts });
     if (said.derived !== true) return said;
     const held = [...new Set(alerts.filter(a => a.direction === 'received' && a.kind === 'task-status' && typeof a.hds?.about === 'string').map(a => a.hds.about as string))]
