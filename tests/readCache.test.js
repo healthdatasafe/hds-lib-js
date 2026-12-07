@@ -206,14 +206,16 @@ describe('[RCC] incremental reads of the alerts and items (2.120.0)', function (
     });
 
     it('[RCP1] modifiedSince, state all and includeDeletions: after creates, updates, trashes and deletes, equal to a whole read', async () => {
-      const create = (n, about) => connection.apiOne('events.create', { streamIds: ['rcc-coll'], type: ALERT, content: { hds: { kind: 'task-status', about, status: 'reading', attempt: n } } }, 'event');
+      const create = async (n, about) => ({ id: (await cv.postConversationAlert(connection, 'rcc-coll', { kind: 'task-status', about, status: 'reading', attempt: n })).alertEventId });
       const made = [];
       for (let i = 0; i < 5; i++) made.push(await create(1, 'doc' + i));
+      const done = await connection.apiOne('events.getOne', { id: made[0].id }, 'event');
+      done.content.hds.status = 'done';
       const cache = cv.createReadCache();
       const first = await cv.listConversationAlerts(connection, 'rcc-coll', { cache });
       assert.strictEqual(first.length, 5);
       await create(2, 'doc9');
-      await connection.apiOne('events.update', { id: made[0].id, update: { content: { hds: { kind: 'task-status', about: 'doc0', status: 'done', attempt: 1 } } } }, 'event');
+      await connection.apiOne('events.update', { id: made[0].id, update: { content: done.content } }, 'event');
       await connection.apiOne('events.delete', { id: made[1].id });
       await connection.apiOne('events.delete', { id: made[2].id });
       await connection.apiOne('events.delete', { id: made[2].id });
