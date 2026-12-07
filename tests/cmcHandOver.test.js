@@ -465,11 +465,24 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.deepStrictEqual(ho.existingValueMatches(c, [ev, { ...ev, id: 'e2' }], { about: DOC }), [{ candidateId: 'c1', eventId: 'e1' }]);
     const p = { shownAt: 1e9, engines: ENGINES };
     assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'a1', action: 'confirm' }, p), 'status');
-    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'a1', action: 'confirm', asked: true }, p), null);
-    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'd1', action: 'confirm', asked: true }, p), 'no-proposal');
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'a1', action: 'confirm' }, { ...p, ask: true }), null);
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'd1', action: 'confirm' }, { ...p, ask: true }), 'no-proposal');
     const bleeding = { itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5 };
     assert.strictEqual(ho.enteredRefusal(c, { candidateId: 'd1', value: bleeding, time: D }, { ...p, now: D }), null);
     assert.strictEqual(ho.enteredRefusal(c, { candidateId: 'a1', value: bleeding, time: D }, { ...p, now: D }), 'not-a-not-read-box', 'an ask with a proposal is confirmed or corrected, not typed');
+  });
+
+  it('[HOV5c] 2.121.0 (4.77.0): handOverProposedValues sends an ask alone with its box; mixed with another value it is refused and the rest sent', async () => {
+    const asked = ferritin('a1', 48, { status: 'ask', reason: 'marked-unsure', printed: { label: 'Ferritine', value: '48 ?' } });
+    const { pro, rel, her, contact } = await setup([ferritin('c1', 84), asked]);
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'other' };
+    const mixed = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'a1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to });
+    assert.deepStrictEqual([mixed.refused, mixed.sent.map(s => s.candidateId)], [[{ candidateId: 'a1', reason: 'ask-not-alone' }], ['c1']]);
+    const alone = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'a1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to });
+    assert.deepStrictEqual([alone.refused, alone.sent.map(s => s.candidateId)], [[], ['a1']]);
+    const add = her.events.get(alone.sent[0].correctionId);
+    assert.ok(!JSON.stringify(add).includes('?'), 'the mark is not sent');
   });
 
   it('[HOV6] the people a professional checks for: its inbox accepts, the latest per person, less those revoked', async () => {

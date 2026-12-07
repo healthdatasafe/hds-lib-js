@@ -2018,11 +2018,6 @@ export interface Decision {
   action: 'confirm' | 'correct';
   /** With `correct`: the value as she corrected it. */
   correction?: ValueCorrection;
-  /**
-   * 2.121.0 (4.77.0): an `ask` answered on its own card. `handOverProposedValues` hands an `ask` over only with it;
-   * `acceptProposedValues` needs no flag (it writes an `ask` only with the asks of its box, alone).
-   */
-  asked?: boolean;
 }
 
 export interface AnswerWritten {

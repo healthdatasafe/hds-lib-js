@@ -14,7 +14,7 @@
 - **`proposalRefusal(pv, engines, { ask })`**: an `ask` is `status` (not confirmable) unless `ask: true`, which only the card that
   asks its one box passes; with it an ask without `proposal` is `no-proposal`. `CONFIRMABLE_STATUSES` stays `clear`, `check`: no
   row, day or batch confirm, and no automatic answer, reaches an ask.
-- **`Decision.asked`**: an ask answered on its own card; `handOverProposedValues` hands an ask over only with it.
+- **`cmcHandOver.handOverRefusal(conv, decision, { ask })`**: as `proposalRefusal`; `HandOverRefusal` gains `ask-not-alone`.
 
 ### Changed
 
@@ -25,6 +25,8 @@
 - **`acceptProposedValues`**: writes an ask only when every decision is an ask of its one box (one answer, as any confirm;
   `correct` writes `hdsExtraction.corrected`); mixed with anything else each ask is refused `ask-not-alone` and the rest is written.
   The "?" is never written: the value is hers once confirmed.
+- **`cmcHandOver.handOverProposedValues`**: the same rule for a professional's check (D70): an ask is sent only when the call's
+  decisions are the asks of its one box, else refused `ask-not-alone` and the rest sent.
 - **`writeProposedValues`**: a box with an ask is asked whole in the batch (no `check`, `clear` or `not-read` beside it), and an ask
   without `proposal` is alone in its box.
 - **`cmcHandOver.enteredRefusal` / `sentCandidates`**: an ask without `proposal` is a box to type a value for, as a `not-read` one

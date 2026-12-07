@@ -26,7 +26,7 @@ import { ENTRY_CORRECTION, PROFESSIONAL_ROLES, buildCorrection, currentCorrectio
 import type { CorrectionLike, ProfessionalRole } from '../HDSModel/corrections.ts';
 import { isCorrectionStreamId } from './correctionIds.ts';
 import {
-  CONFIRMABLE_STATUSES, answerProposedValues, answeredDateOf, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows,
+  CONFIRMABLE_STATUSES, answerProposedValues, answeredDateOf, askCoverRefusal, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows,
   holdsProposedValue, isAsk, listConversationItems, onComparedDay, proposalRefusal
 } from './conversation.ts';
 import { CURATION_KEY } from './curation.ts';
@@ -155,22 +155,22 @@ export async function requestedRelationshipsOf (connection: pryv.Connection, cmc
 
 // ---- the values (pure) ---- //
 
-export type HandOverRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'no-date' | 'no-correction' | 'invalid-correction';
+export type HandOverRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'no-date' | 'no-correction' | 'invalid-correction' | 'ask-not-alone';
 
 const CORRECTED_CLIENT_DATA = ['hdsComparator', 'hdsBasis'];
 
 /**
  * Why a decision cannot be handed over, as her own app would refuse to write it (`acceptProposedValues`), less the
  * identity gate: the professional bound the picture to her before sharing it, and answers `is-this-yours` with `skip`.
- * Null when it can (pure). An `ask` (2.121.0, data-model 4.77.0) is handed over only with `decision.asked` (answered on its
- * own card), and only with its `proposal`; else `status` / `no-proposal`.
+ * Null when it can (pure). An `ask` (2.121.0, data-model 4.77.0) is `status` unless `params.ask` (the decisions of the call
+ * are the asks of its one box: `askCoverRefusal`, as `handOverProposedValues` checks), and `no-proposal` without one.
  */
-export function handOverRefusal (conv: DocumentConversation, decision: Decision, params: { shownAt: number; engines: readonly string[] }): HandOverRefusal | null {
+export function handOverRefusal (conv: DocumentConversation, decision: Decision, params: { shownAt: number; engines: readonly string[]; ask?: boolean }): HandOverRefusal | null {
   const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
   if (pv == null) return 'unknown-candidate';
   if (pv.item.modified > params.shownAt) return 'changed-since-shown';
   if (conv.identity === 'not-mine') return 'not-mine';
-  const refusal = proposalRefusal(pv, params.engines, { ask: decision.asked === true });
+  const refusal = proposalRefusal(pv, params.engines, { ask: params.ask === true });
   if (refusal != null) return refusal;
   if (decision.action === 'correct') {
     if (decision.correction == null) return 'no-correction';
@@ -619,8 +619,13 @@ export async function handOverProposedValues (
       refused.push({ candidateId: entry.candidateId, reason: 'invalid-correction' });
     }
   }
+  // 2.121.0 (4.77.0): an ask is handed over only with the asks of its own box, as her own app writes it
+  const decisionIds = (params.decisions ?? []).map(d => d.candidateId);
+  const askIds = new Set(decisionIds.filter(id => { const pv = conv.proposedValues.find(p => p.candidateId === id); return pv != null && isAsk(pv.item.content); }));
+  const asksAlone = askIds.size > 0 && askCoverRefusal(conv, decisionIds) !== 'ask-not-alone';
   for (const decision of params.decisions ?? []) {
-    const reason = handOverRefusal(conv, decision, params);
+    if (askIds.has(decision.candidateId) && !asksAlone) { refused.push({ candidateId: decision.candidateId, reason: 'ask-not-alone' }); continue; }
+    const reason = handOverRefusal(conv, decision, { ...params, ask: asksAlone });
     if (reason != null) { refused.push({ candidateId: decision.candidateId, reason }); continue; }
     const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId)!;
     try {
