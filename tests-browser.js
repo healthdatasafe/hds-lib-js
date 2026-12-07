@@ -28773,9 +28773,12 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
+exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_MARKED_UNSURE = exports.STATUS_ASK = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
 exports.progressOf = progressOf;
 exports.holdCodeOf = holdCodeOf;
+exports.isAsk = isAsk;
+exports.askBoxOf = askBoxOf;
+exports.askCoverRefusal = askCoverRefusal;
 exports.vouchedEnginesFor = vouchedEnginesFor;
 exports.delegateOfAccess = delegateOfAccess;
 exports.checkConversationAlertHds = checkConversationAlertHds;
@@ -28898,6 +28901,14 @@ exports.QUESTION_CODES = {
 };
 /** `proposed-value.reason` (4.36.0): the contact sees writing in this box of a dated grid and proposes nothing from it. */
 exports.REASON_NOT_READ = 'not-read';
+/**
+ * `proposed-value.status` (4.77.0, CONVERSATION.md § A value the document marks unsure): the contact read something the
+ * document itself marks unsure and asks her about that one item. Never in `CONFIRMABLE_STATUSES`: never in a row's, a day's
+ * or a batch's confirm, never answered by her app; her app asks it on its own card (`askBoxOf`, `proposalRefusal` with `ask`).
+ */
+exports.STATUS_ASK = 'ask';
+/** `proposed-value.reason` (4.77.0), with status `ask` only: the writer marked it unsure (a "?" in the box). */
+exports.REASON_MARKED_UNSURE = 'marked-unsure';
 /** The options of `which-specimen`, registered in CONVERSATION.md § Specimen codes (4.26.0), with their labels. */
 exports.SPECIMEN_CODES = {
     'serum-plasma': { en: 'Serum or plasma', fr: 'Sérum ou plasma', es: 'Suero o plasma', it: 'Siero o plasma', 'pt-BR': 'Soro ou plasma' },
@@ -28990,8 +29001,53 @@ function holdCodeOf(alert) {
 exports.SERVICE_STATES = ['available', 'limited', 'paused'];
 exports.SERVICE_WHATS = ['chart', 'picture'];
 exports.SERVICE_SCOPES = ['person', 'relationship', 'system'];
-/** `proposed-value.status` values her app may offer to confirm; any other (or unknown, R8) is shown, not confirmable. */
+/**
+ * `proposed-value.status` values her app may offer to confirm; any other (or unknown, R8) is shown, not confirmable. An `ask`
+ * (4.77.0) is not one of them: it is confirmed alone, on its own card (`isAsk`, `askBoxOf`).
+ */
 exports.CONFIRMABLE_STATUSES = ['clear', 'check'];
+/** 4.77.0: a proposed value the document marks unsure (status `ask`), whatever its `reason` (R8: an unknown one still asks). */
+function isAsk(content) {
+    return content?.status === exports.STATUS_ASK;
+}
+/** The box of a proposed value of a dated grid (attachment, page, row, column), or null outside a grid. */
+function boxKeyOf(content) {
+    const g = content?.grid;
+    if (g == null || !Number.isInteger(g.row) || !Number.isInteger(g.column))
+        return null;
+    return `${content?.anchor?.attachmentId ?? ''}|${content?.anchor?.page ?? ''}|${g.row}|${g.column}`;
+}
+/**
+ * 4.77.0: the `ask` items a `confirm` that covers `pv` may name together: the open or skipped `ask`s of its box (same
+ * attachment, page and `grid`, in the conversation's order), `pv` first; outside a grid, `pv` alone. Empty when `pv` is not
+ * an `ask`. Her app asks them on one card, beside the box's crop, never with another box.
+ */
+function askBoxOf(conv, pv) {
+    if (!isAsk(pv.item.content))
+        return [];
+    const key = boxKeyOf(pv.item.content);
+    if (key == null)
+        return [pv];
+    const others = conv.proposedValues.filter(p => p !== pv && isAsk(p.item.content) && boxKeyOf(p.item.content) === key && (p.state === 'open' || p.state === 'skipped'));
+    return [pv, ...others];
+}
+/**
+ * 4.77.0: whether `candidateIds` may be covered by one `confirm` or `correct` (`correct`: one candidate). With no `ask` among
+ * them: yes. With one: every candidate is an `ask` of that one box (outside a grid, exactly one), each with a `proposal`.
+ */
+function askCoverRefusal(conv, candidateIds) {
+    const pvs = candidateIds.map(id => conv.proposedValues.find(p => p.candidateId === id));
+    if (!pvs.some(p => p != null && isAsk(p.item.content)))
+        return null;
+    if (pvs.some(p => p == null || !isAsk(p.item.content)))
+        return 'ask-not-alone';
+    const key = boxKeyOf(pvs[0].item.content);
+    if (key == null ? pvs.length !== 1 : pvs.some(p => boxKeyOf(p.item.content) !== key))
+        return 'ask-not-alone';
+    if (pvs.some(p => p.item.content.proposal == null))
+        return 'no-proposal';
+    return null;
+}
 /**
  * R9, the engine bound to the relationship: the engines whose proposals a relationship's app is vouched for, by CMC
  * app code. In 4.22.0, `hds-reader` from the HDS Reader's relationship only.
@@ -29818,6 +29874,19 @@ function checkConversationItem(content) {
         }
         if (c.mismatch != null && c.reason !== exports.REASON_NOT_READ)
             issues.push('proposed-value: mismatch on a not-read box only (4.69.0)');
+        // 4.77.0: a value the document marks unsure
+        if (c.status === exports.STATUS_ASK) {
+            if (c.reason == null)
+                issues.push('proposed-value ask: reason is required');
+            if (typeof c.printed?.value !== 'string')
+                issues.push('proposed-value ask: printed.value, as written, is required');
+            if (c.requestKey != null)
+                issues.push('proposed-value ask: no requestKey');
+            if (c.grid != null && c.anchor?.bbox == null)
+                issues.push('proposed-value ask: on a dated grid, anchor with its bbox is required');
+        }
+        if (c.reason === exports.REASON_MARKED_UNSURE && c.status !== exports.STATUS_ASK)
+            issues.push('proposed-value marked-unsure: status is ask');
         const p = c.proposal;
         if (p?.time != null && p.clientData?.hdsTimePrecision == null)
             issues.push('proposed-value: proposal with time needs clientData.hdsTimePrecision');
@@ -29949,6 +30018,16 @@ function checkAnswerFor(content, target, conv) {
             }
             if (c.action === 'request-item' && (!['kept-aside', 'unmapped'].includes(pv.item.content.status) || pv.item.content.reason === exports.REASON_NOT_READ))
                 issues.push(`answer request-item: candidate ${id} is not kept-aside or unmapped`);
+            if (c.basis != null && isAsk(pv.item.content))
+                issues.push(`answer: candidate ${id} is an ask, never answered by her app (4.77.0)`);
+        }
+        // 4.77.0: a confirm or correct that covers an ask names the asks of one box only, each with a proposal
+        if (c.action === 'confirm' || c.action === 'correct') {
+            const refusal = askCoverRefusal(conv, ids);
+            if (refusal === 'ask-not-alone')
+                issues.push(`answer ${c.action}: an ask is answered with the asks of its own box only (4.77.0)`);
+            if (refusal === 'no-proposal')
+                issues.push(`answer ${c.action}: an ask without proposal is never confirmed or corrected (4.77.0)`);
         }
     }
     else {
@@ -29996,15 +30075,18 @@ function checkValueProposal(p) {
  * passes `checkValueProposal`, a known comparator, and an `extraction.engine` among `engines` (the ones vouched for
  * this relationship's app, `vouchedEnginesFor`). Null when confirmable; else why it is shown, not confirmable. Its
  * date is checked when it is written (`acceptProposedValues`).
+ *
+ * An `ask` (4.77.0) is `status` unless `opts.ask` is true: only the card that asks its one box passes it (never a row's, a
+ * day's or a batch's confirm, never an automatic answer); with it, an `ask` without `proposal` is `no-proposal`.
  */
-function proposalRefusal(pv, engines) {
+function proposalRefusal(pv, engines, opts = {}) {
     if (pv.state === 'replaced')
         return 'replaced';
     // a skip settles nothing, and a duplicate (automatic or tapped) may be added anyway: both may still be confirmed
     if (pv.state !== 'open' && pv.state !== 'skipped' && pv.state !== 'duplicate')
         return 'answered';
     const c = pv.item.content;
-    if (!exports.CONFIRMABLE_STATUSES.includes(c.status))
+    if (c.status === exports.STATUS_ASK ? opts?.ask !== true : !exports.CONFIRMABLE_STATUSES.includes(c.status))
         return 'status';
     const issue = checkValueProposal(c.proposal);
     if (issue != null)
@@ -30759,6 +30841,10 @@ function answeredDateOf(conv, candidateId) {
  * rest goes on, then it throws `alert-not-posted`, whose `innerObject` carries `answers`, `refused` and `notPosted` (the
  * answers to post again with `postConversationAlert`).
  *
+ * An `ask` (2.121.0, data-model 4.77.0) is written only when every decision is an `ask` of its one box (outside a grid,
+ * exactly one), with its `proposal`: her answer on its own card. Among other decisions each `ask` is refused
+ * `ask-not-alone` and the rest is written; without `proposal` it is refused `no-proposal`.
+ *
  * In a managed session (data-model 4.63.0, the connection is an account delegate's), `actingAs.role` is required: each
  * value is written `confirmedBy: 'delegate'` with `hdsCuration` `confirm` (the role, the delegate's access id); without
  * a role it throws `managed-session` and writes nothing. `actingAs` on her own access throws `not-delegated`: nobody
@@ -30777,15 +30863,29 @@ async function acceptProposedValues(connection, rel, params) {
         throw new errors_ts_1.HDSLibError(`acceptProposedValues: unknown role ${params.actingAs.role}`, { reason: 'invalid-role' });
     }
     const actingAs = delegated != null && params.actingAs != null ? { role: params.actingAs.role, accessId: delegated.accessId } : undefined;
-    const decisions = [...(params.decisions ?? [])];
+    let decisions = [...(params.decisions ?? [])];
     const read = async () => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
     let conv = await read();
+    const refused = [];
+    // 4.77.0: an `ask` is confirmed with the asks of its own box only, never in a batch: mixed with anything else, the asks
+    // are refused (`ask-not-alone`) and the rest is written
+    const asks = decisions.filter(d => { const pv = conv.proposedValues.find(p => p.candidateId === d.candidateId); return pv != null && isAsk(pv.item.content); });
+    const askAllowed = new Set();
+    if (asks.length > 0) {
+        if (askCoverRefusal(conv, decisions.map(d => d.candidateId)) === 'ask-not-alone') {
+            for (const d of asks)
+                refused.push({ candidateId: d.candidateId, reason: 'ask-not-alone' });
+            decisions = decisions.filter(d => !asks.includes(d));
+        }
+        else
+            for (const d of asks)
+                askAllowed.add(d.candidateId);
+    }
     // a candidate already skipped or marked a duplicate may be confirmed: first, because once the open ones are answered
     // the contact may settle the document and delete the rest between two batches (R10)
     const settled = new Set(conv.proposedValues.filter(p => p.state === 'skipped' || p.state === 'duplicate').map(p => p.candidateId));
     if (decisions.length > ACCEPT_BATCH)
         decisions.sort((a, b) => Number(settled.has(b.candidateId)) - Number(settled.has(a.candidateId)));
-    const refused = [];
     const answers = [];
     const written = new Map();
     const notPosted = [];
@@ -30807,7 +30907,7 @@ async function acceptProposedValues(connection, rel, params) {
         }
         const accepted = [];
         for (const decision of decisions.slice(start, start + ACCEPT_BATCH)) {
-            const reason = acceptRefusal(conv, decision, { ...params, actingAs });
+            const reason = acceptRefusal(conv, decision, { ...params, actingAs, ask: askAllowed.has(decision.candidateId) });
             if (typeof reason === 'string')
                 refused.push({ candidateId: decision.candidateId, reason });
             else
@@ -30880,7 +30980,7 @@ function acceptRefusal(conv, decision, params) {
         return 'not-mine';
     if (conv.identity === 'open')
         return 'identity-not-confirmed';
-    const refusal = proposalRefusal(pv, params.engines);
+    const refusal = proposalRefusal(pv, params.engines, { ask: params.ask === true });
     if (refusal != null)
         return refusal;
     if (decision.action === 'correct') {
@@ -31834,6 +31934,7 @@ function rowMismatchesOf(conv, questionId) {
  * answered a question about and that was not written); nothing is written when one fails. The contact then posts one
  * `proposed-values` alert for the batch (`count`: created + updated). A candidate her app wrote is never proposed
  * again, also once its proposed value was deleted (R5, from her answers); a document she answered `not-mine` is refused.
+ * 4.77.0: the items of one box in the batch are all `ask` when one is, and an `ask` without `proposal` is alone in its box.
  */
 async function writeProposedValues(personConnection, streams, about, contents) {
     const conv = conversationOf(await listConversationItems(personConnection, streams, { about }), about);
@@ -31910,6 +32011,23 @@ async function writeProposedValues(personConnection, streams, about, contents) {
             }
         }
         issues.push(...own.map(i => `${c?.candidateId ?? '?'}: ${i}`));
+    }
+    // 4.77.0: a box is asked whole (the batch's items of one box): every part an ask, no not-read beside it, and an ask
+    // without proposal alone in its box
+    const boxes = new Map();
+    for (const c of contents ?? []) {
+        const key = boxKeyOf(c);
+        if (key != null)
+            boxes.set(key, [...(boxes.get(key) ?? []), c]);
+    }
+    for (const parts of boxes.values()) {
+        if (!parts.some(isAsk))
+            continue;
+        const where = `box ${parts[0].grid.row}/${parts[0].grid.column}`;
+        if (!parts.every(isAsk))
+            issues.push(`${where}: a box with an ask is asked whole (no check, clear or not-read beside it)`);
+        if (parts.length > 1 && parts.some(p => isAsk(p) && p.proposal == null))
+            issues.push(`${where}: an ask without proposal is alone in its box`);
     }
     if (issues.length > 0)
         throw new errors_ts_1.HDSLibError('writeProposedValues: ' + issues.join('; '), { reason: 'invalid-item', issues });
@@ -34609,7 +34727,8 @@ const CORRECTED_CLIENT_DATA = ['hdsComparator', 'hdsBasis'];
 /**
  * Why a decision cannot be handed over, as her own app would refuse to write it (`acceptProposedValues`), less the
  * identity gate: the professional bound the picture to her before sharing it, and answers `is-this-yours` with `skip`.
- * Null when it can (pure).
+ * Null when it can (pure). An `ask` (2.121.0, data-model 4.77.0) is `status` unless `params.ask` (the decisions of the call
+ * are the asks of its one box: `askCoverRefusal`, as `handOverProposedValues` checks), and `no-proposal` without one.
  */
 function handOverRefusal(conv, decision, params) {
     const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
@@ -34619,7 +34738,7 @@ function handOverRefusal(conv, decision, params) {
         return 'changed-since-shown';
     if (conv.identity === 'not-mine')
         return 'not-mine';
-    const refusal = (0, conversation_ts_1.proposalRefusal)(pv, params.engines);
+    const refusal = (0, conversation_ts_1.proposalRefusal)(pv, params.engines, { ask: params.ask === true });
     if (refusal != null)
         return refusal;
     if (decision.action === 'correct') {
@@ -34713,6 +34832,10 @@ function gridOf(g) {
     return g != null && typeof g === 'object' && ok(g.row) && ok(g.column) ? { row: g.row, column: g.column } : null;
 }
 const DAY_S = 86400;
+/** A box nothing is proposed from, so a value is typed for it: a `not-read` one, or (4.77.0) an `ask` without `proposal`. */
+function enterable(c) {
+    return c.reason === 'not-read' || ((0, conversation_ts_1.isAsk)(c) && c.proposal == null);
+}
 /** Two proposed values of one box: same attachment, page, row and column */
 function sameBox(a, b) {
     return a?.grid != null && b?.grid != null && a.grid.row === b.grid.row && a.grid.column === b.grid.column &&
@@ -34725,7 +34848,8 @@ function sameBox(a, b) {
  * 12:00 UTC of a day, not after tomorrow; and when a read part of the same box has its day, it is that day. Since 2.101.0
  * (data-model 4.66.0) a box of an asked row needs her day, kept by the contact (`gridRows`: `checking` or `dated`), else
  * `row-not-dated`, and `time` is that day by the box's column, else `day-differs`; a row with no question keeps the
- * caller's day (2.103.1).
+ * caller's day (2.103.1). 2.121.0 (data-model 4.77.0): an `ask` without `proposal` (a box marked unsure whose readings
+ * disagree) is such a box too: what is typed for it is an entry, never a confirmed reading.
  */
 function enteredRefusal(conv, entry, params) {
     const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
@@ -34736,7 +34860,7 @@ function enteredRefusal(conv, entry, params) {
     if (conv.identity === 'not-mine')
         return 'not-mine';
     const c = pv.item.content;
-    if (c.reason !== 'not-read' || c.grid == null || c.anchor == null)
+    if (!enterable(c) || c.grid == null || c.anchor == null)
         return 'not-a-not-read-box';
     if (pv.state !== 'open' && pv.state !== 'skipped')
         return 'answered';
@@ -34906,8 +35030,9 @@ function sentCandidates(conv, corrections, streamId) {
         if (pv.state === 'open')
             continue;
         const p = pv.item.content.proposal;
-        // D77: a not-read box sent as a typed value: an add on its box (grid and page), when it was sent with her chart
-        if (p == null && pv.item.content.reason === 'not-read') {
+        // D77: a not-read box (4.77.0: or an ask without proposal) sent as a typed value: an add on its box (grid and page),
+        // when it was sent with her chart
+        if (p == null && enterable(pv.item.content)) {
             const c = pv.item.content;
             if (adds.some(a => a.clientData?.hdsSourceGrid?.row === c.grid?.row && a.clientData?.hdsSourceGrid?.column === c.grid?.column && a.clientData?.hdsSourceAnchor?.page === c.anchor?.page))
                 out.add(pv.candidateId);
@@ -34928,7 +35053,8 @@ function sentCandidates(conv, corrections, streamId) {
  * `events` already hold, one event per candidate. Her events: of the item's stream and one of its types, not trashed,
  * not written from document `about` (`sourceKey`), on the value's day (`onComparedDay`), holding the value. An event goes
  * to one candidate: its own UTC day first, then the nearest, then the first candidate. For her events read through a
- * contact's grant (a professional's check, D70); her own app keeps `autoMarkDuplicates`.
+ * contact's grant (a professional's check, D70); her own app keeps `autoMarkDuplicates`. Only values with a confirmable
+ * `status` (`clear`, `check`): 2.121.0, never an `ask` (data-model 4.77.0) or an unknown status (R8).
  */
 function existingValueMatches(conv, events, opts = {}) {
     const model = (0, HDSModelInitAndSingleton_ts_1.getModel)();
@@ -34936,7 +35062,7 @@ function existingValueMatches(conv, events, opts = {}) {
     const pairs = [];
     conv.proposedValues.forEach((pv, index) => {
         const proposal = pv.item.content.proposal;
-        if (pv.state !== 'open' || proposal == null)
+        if (pv.state !== 'open' || proposal == null || !conversation_ts_1.CONFIRMABLE_STATUSES.includes(pv.item.content.status))
             return;
         const time = typeof proposal.time === 'number' ? proposal.time : (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId)?.time;
         if (typeof time !== 'number')
@@ -35038,8 +35164,16 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
             refused.push({ candidateId: entry.candidateId, reason: 'invalid-correction' });
         }
     }
+    // 2.121.0 (4.77.0): an ask is handed over only with the asks of its own box, as her own app writes it
+    const decisionIds = (params.decisions ?? []).map(d => d.candidateId);
+    const askIds = new Set(decisionIds.filter(id => { const pv = conv.proposedValues.find(p => p.candidateId === id); return pv != null && (0, conversation_ts_1.isAsk)(pv.item.content); }));
+    const asksAlone = askIds.size > 0 && (0, conversation_ts_1.askCoverRefusal)(conv, decisionIds) !== 'ask-not-alone';
     for (const decision of params.decisions ?? []) {
-        const reason = handOverRefusal(conv, decision, params);
+        if (askIds.has(decision.candidateId) && !asksAlone) {
+            refused.push({ candidateId: decision.candidateId, reason: 'ask-not-alone' });
+            continue;
+        }
+        const reason = handOverRefusal(conv, decision, { ...params, ask: asksAlone });
         if (reason != null) {
             refused.push({ candidateId: decision.candidateId, reason });
             continue;
@@ -57682,6 +57816,125 @@ describe('[CNV] cmcConversation', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!person.calls.some(c => c.method === 'events.update' && c.params.id === older.id && c.params.update?.clientData?.hdsSourceGrid != null));
     });
   });
+
+  describe('[CNV-Q] a value the document marks unsure (4.77.0)', () => {
+    const X = { engine: 'hds-reader', engineVersion: '0.71.0', kbVersion: '0.4.0', backend: 'bedrock:sonnet' };
+    const box = (column, row = 2) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const DAY1 = Date.parse('2026-03-12T12:00:00Z') / 1000;
+    const peak = (column) => ({ itemKey: 'fertility-cycles-peak-day', type: 'activity/plain', content: null, time: DAY1 + (column - 1) * 86400, clientData: { hdsTimePrecision: 'day' } });
+    const bleed = (column) => ({ itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5, time: DAY1 + (column - 1) * 86400, clientData: { hdsTimePrecision: 'day' } });
+    const value = (column, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 'c-' + column, printed: { label: String(column), value: 'P' }, ...box(column), proposal: peak(column), status: 'check', extraction: X, ...over });
+    const ask = (column, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 'a-' + column, printed: { label: String(column), value: 'P ?' }, ...box(column), proposal: peak(column), status: 'ask', reason: 'marked-unsure', extraction: X, ...over });
+    const { proposal: _p, ...askNoProposal } = ask(0);
+    const disputed = (column) => ({ ...askNoProposal, candidateId: 'd-' + column, printed: { label: String(column), value: 'L ? AD' }, ...box(column) });
+    const notRead = (column) => ({ kind: 'proposed-value', about: DOC, candidateId: 'n-' + column, printed: { label: String(column) }, ...box(column), status: 'unmapped', reason: 'not-read', extraction: X });
+    const item = (id, content, created = 10) => ({ id, kind: content.kind, about: DOC, direction: content.kind === 'answer' ? 'sent' : 'received', content, created, modified: created, time: created });
+
+    it('[CNVQ1] an ask carries its reason and what is written; with or without a proposal; marked-unsure only on an ask', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.STATUS_ASK, 'ask');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.REASON_MARKED_UNSURE, 'marked-unsure');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.CONFIRMABLE_STATUSES.includes('ask'));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(ask(14)), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(disputed(15)), []);
+      const { reason: _r, ...noReason } = ask(14);
+      const bad = [
+        noReason, { ...ask(14), printed: { label: '14' } }, { ...ask(14), requestKey: 'x' },
+        { ...ask(14), anchor: { eventId: DOC, attachmentId: 'att1', page: 1 } }, { ...value(14), reason: 'marked-unsure' }
+      ];
+      for (const b of bad) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notDeepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(JSON.parse(JSON.stringify(b))), [], JSON.stringify(b));
+    });
+
+    it('[CNVQ2] never confirmable by default (row, day, batch, automatic); on its own card with its proposal only; its box', () => {
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([
+        item('v1', ask(14)), item('v2', ask(14, { candidateId: 'b-14', proposal: bleed(14), printed: { label: '14', value: 'H ?' } })),
+        item('v3', ask(15)), item('v4', disputed(16)), item('v5', value(17)), item('v6', { ...ask(0), candidateId: 'plain', grid: undefined, proposal: { ...peak(1) } })
+      ], DOC);
+      const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('a-14'), ENGINES), 'status');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('a-14'), ENGINES, { ask: true }), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('d-16'), ENGINES, { ask: true }), 'no-proposal');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('c-17'), ENGINES, { ask: true }), null, 'the flag changes nothing on another status');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isAsk(pv('a-14').item.content) && !_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isAsk(pv('c-17').item.content));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askBoxOf(conv, pv('a-14')).map(p => p.candidateId), ['a-14', 'b-14']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askBoxOf(conv, pv('b-14')).map(p => p.candidateId), ['b-14', 'a-14']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askBoxOf(conv, pv('plain')).map(p => p.candidateId), ['plain']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askBoxOf(conv, pv('c-17')), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ['a-14', 'b-14']), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ['c-17']), null);
+      for (const ids of [['a-14', 'a-15'], ['a-14', 'c-17'], ['c-17', 'a-14'], ['plain', 'a-14']]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ids), 'ask-not-alone', ids.join());
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ['d-16']), 'no-proposal');
+    });
+
+    it('[CNVQ3] answers: confirm and correct on one box\'s asks with a proposal; skip always; never request-item or a duplicate by basis', () => {
+      const items = [item('v1', ask(14)), item('v3', ask(15)), item('v4', disputed(16)), item('v5', value(17))];
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC);
+      const answer = (target, action, ids, over = {}) => ({ kind: 'answer', inReplyTo: target, about: DOC, action, candidateIds: ids, ...(action === 'confirm' || action === 'correct' ? { written: ids.map((c, i) => ({ candidateId: c, eventId: 'w' + i })) } : {}), ...over });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(answer('v1', 'confirm', ['a-14']), items[0], conv), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(answer('v1', 'correct', ['a-14']), items[0], conv), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(answer('v4', 'skip', ['d-16']), items[2], conv), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(answer('v5', 'confirm', ['c-17']), items[3], conv), []);
+      for (const [target, a] of [
+        [items[0], answer('v1', 'confirm', ['a-14', 'a-15'])], [items[3], answer('v5', 'confirm', ['c-17', 'a-14'])],
+        [items[2], answer('v4', 'confirm', ['d-16'])], [items[0], answer('v1', 'request-item', ['a-14'])],
+        [items[0], answer('v1', 'duplicate', ['a-14'], { basis: 'existing-value' })]
+      ]) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notDeepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(a, target, conv), [], JSON.stringify(a));
+    });
+
+    it('[CNVQ4] a box is asked whole: no check or not-read beside an ask; an ask without proposal alone', async () => {
+      const { person, streams } = await setup();
+      for (const batch of [[ask(14), value(14, { candidateId: 'c-14b' })], [ask(14), notRead(14)], [disputed(14), ask(14)]]) {
+        await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, batch), (e) => e.innerObject?.reason === 'invalid-item' && /box 2\/14/.test(e.message), JSON.stringify(batch.map(b => b.candidateId)));
+      }
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [ask(14), ask(14, { candidateId: 'b-14', proposal: bleed(14) }), disputed(15), value(16)]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(res.created.map(c => c.candidateId), ['a-14', 'b-14', 'd-15', 'c-16']);
+    });
+
+    it('[CNVQ5] her app writes an ask alone with its box, corrected as any value; mixed with another box it is refused and the rest written', async () => {
+      const { person, rel: r, streams } = await setup();
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [ask(14), ask(14, { candidateId: 'b-14', proposal: bleed(14) }), ask(15), disputed(16), value(17), ask(18)]);
+      const mixed = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'c-17', action: 'confirm' }, { candidateId: 'a-15', action: 'confirm' }] });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(mixed.refused, [{ candidateId: 'a-15', reason: 'ask-not-alone' }]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(mixed.answers.map(a => a.written.map(w => w.candidateId)), [['c-17']]);
+      const two = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'a-14', action: 'confirm' }, { candidateId: 'a-15', action: 'confirm' }] });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(two.refused.map(x => x.reason), ['ask-not-alone', 'ask-not-alone'], 'two boxes');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(two.answers, []);
+      const box14 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'a-14', action: 'confirm' }, { candidateId: 'b-14', action: 'confirm' }] });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(box14.refused, []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(box14.answers.map(a => [a.action, a.written.map(w => w.candidateId)]), [['confirm', ['a-14', 'b-14']]]);
+      const written = person.events.get(box14.answers[0].written[0].eventId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([written.clientData.hdsSourceGrid, written.clientData.hdsExtraction.confirmedBy], [{ row: 2, column: 14 }, 'person']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!JSON.stringify(written).includes('?'), 'the mark is not written');
+      const corrected = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'a-15', action: 'correct', correction: bleed(15) }] });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(person.events.get(corrected.answers[0].written[0].eventId).clientData.hdsExtraction.corrected, true);
+      const none = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'd-16', action: 'confirm' }] });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(none, { answers: [], refused: [{ candidateId: 'd-16', reason: 'no-proposal' }] });
+      // never answered by her app: no duplicate by basis, even when she holds the value
+      await person.apiOne('events.create', { streamIds: [(0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().itemsDefs.forKey('fertility-cycles-peak-day').data.streamId], type: 'activity/plain', content: null, time: DAY1 + 17 * 86400, clientData: { hdsTimePrecision: 'day' } }, 'event');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.autoMarkDuplicates(person, r, { about: DOC, engines: ENGINES }), null);
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ['a-18'], action: 'duplicate', basis: 'existing-value' }), (e) => e.innerObject?.reason === 'invalid-answer');
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ['a-18'], action: 'request-item' }), (e) => e.innerObject?.reason === 'invalid-answer');
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(person, r, { about: DOC, candidateIds: ['d-16'], action: 'skip' });
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: DOC }), DOC);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.state]), [['a-14', 'confirmed'], ['b-14', 'confirmed'], ['a-15', 'corrected'], ['d-16', 'skipped'], ['c-17', 'confirmed'], ['a-18', 'open']]);
+      // R10: written or skipped deleted at done; the open one stays
+      const kept = new Set(conv.proposedValues.map(p => p.item.id).filter(id => !_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.itemsToDeleteAtDone(conv).includes(id)));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.proposedValues.filter(p => kept.has(p.item.id)).map(p => p.candidateId), ['a-18']);
+    });
+
+    it('[CNVQ6] a dated grid: an ask is a part that was read; undated like any value with a proposal; one without, like a not-read box', () => {
+      const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
+      const q = item('q1', { kind: 'question', about: DOC, code: 'which-row-date', context: box(1) });
+      const rows = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([q, item('v1', undated(value(3))), item('v2', undated(ask(9)))], DOC));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([rows[0].lastColumn, rows[0].lastRead], [9, true]);
+      const asNotRead = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([q, item('v1', undated(value(3))), item('v2', notRead(9))], DOC));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([asNotRead[0].lastColumn, asNotRead[0].lastRead], [9, false]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isUndatedGridValue(undated(ask(9))), true);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isUndatedGridValue(disputed(9)), false);
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([q, item('v2', disputed(9)), item('v3', undated(ask(10)))], DOC);
+      const atDone = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.itemsToDeleteAtDone(conv);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!atDone.includes('v2') && atDone.includes('v3'), 'one without proposal stays until she answers it; an undated one goes with its row');
+    });
+  });
 });
 
 
@@ -61205,6 +61458,36 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.existingValueMatches(c, [ev('e1', 48)], { about: DOC }), [{ candidateId: 'c1', eventId: 'e1' }]);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.existingValueMatches(c, [ev('e1', 48, { hdsTimePrecision: 'day', sourceKey: `hds-reader:document:${DOC}:c9` })], { about: DOC }), []);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.existingValueMatches(c, [ev('e1', 48), ev('e2', 48), ev('e3', 84)], { about: DOC }).map(m => m.candidateId).sort(), ['c1', 'c2', 'c3']);
+  });
+
+  it('[HOV5b] 2.121.0 (4.77.0): an ask is never a value she already has; handed over only as asked on its card; without proposal, typed as a not-read box', async () => {
+    const box = (column) => ({ grid: { row: 2, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const asked = ferritin('a1', 48, { status: 'ask', reason: 'marked-unsure', printed: { label: 'Ferritine', value: '48 ?' } });
+    const { proposal: _p, ...disputed } = { ...ferritin('d1', 48), ...box(5), status: 'ask', reason: 'marked-unsure', printed: { label: '5', value: 'L ? AD' } };
+    const { conv } = await setup([ferritin('c1', 48), asked, disputed]);
+    const c = await conv();
+    const ev = { id: 'e1', type: 'concentration/ug-l', content: 48, time: D, streamIds: [streamOf('body-blood-serum-ferritin')], clientData: { hdsTimePrecision: 'day' } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.existingValueMatches(c, [ev, { ...ev, id: 'e2' }], { about: DOC }), [{ candidateId: 'c1', eventId: 'e1' }]);
+    const p = { shownAt: 1e9, engines: ENGINES };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'a1', action: 'confirm' }, p), 'status');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'a1', action: 'confirm' }, { ...p, ask: true }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 'd1', action: 'confirm' }, { ...p, ask: true }), 'no-proposal');
+    const bleeding = { itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5 };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(c, { candidateId: 'd1', value: bleeding, time: D }, { ...p, now: D }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(c, { candidateId: 'a1', value: bleeding, time: D }, { ...p, now: D }), 'not-a-not-read-box', 'an ask with a proposal is confirmed or corrected, not typed');
+  });
+
+  it('[HOV5c] 2.121.0 (4.77.0): handOverProposedValues sends an ask alone with its box; mixed with another value it is refused and the rest sent', async () => {
+    const asked = ferritin('a1', 48, { status: 'ask', reason: 'marked-unsure', printed: { label: 'Ferritine', value: '48 ?' } });
+    const { pro, rel, her, contact } = await setup([ferritin('c1', 84), asked]);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'other' };
+    const mixed = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'a1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([mixed.refused, mixed.sent.map(s => s.candidateId)], [[{ candidateId: 'a1', reason: 'ask-not-alone' }], ['c1']]);
+    const alone = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'a1', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([alone.refused, alone.sent.map(s => s.candidateId)], [[], ['a1']]);
+    const add = her.events.get(alone.sent[0].correctionId);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!JSON.stringify(add).includes('?'), 'the mark is not sent');
   });
 
   it('[HOV6] the people a professional checks for: its inbox accepts, the latest per person, less those revoked', async () => {
