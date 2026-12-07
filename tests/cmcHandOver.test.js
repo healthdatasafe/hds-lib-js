@@ -455,6 +455,23 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.deepStrictEqual(ho.existingValueMatches(c, [ev('e1', 48), ev('e2', 48), ev('e3', 84)], { about: DOC }).map(m => m.candidateId).sort(), ['c1', 'c2', 'c3']);
   });
 
+  it('[HOV5b] 2.121.0 (4.77.0): an ask is never a value she already has; handed over only as asked on its card; without proposal, typed as a not-read box', async () => {
+    const box = (column) => ({ grid: { row: 2, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const asked = ferritin('a1', 48, { status: 'ask', reason: 'marked-unsure', printed: { label: 'Ferritine', value: '48 ?' } });
+    const { proposal: _p, ...disputed } = { ...ferritin('d1', 48), ...box(5), status: 'ask', reason: 'marked-unsure', printed: { label: '5', value: 'L ? AD' } };
+    const { conv } = await setup([ferritin('c1', 48), asked, disputed]);
+    const c = await conv();
+    const ev = { id: 'e1', type: 'concentration/ug-l', content: 48, time: D, streamIds: [streamOf('body-blood-serum-ferritin')], clientData: { hdsTimePrecision: 'day' } };
+    assert.deepStrictEqual(ho.existingValueMatches(c, [ev, { ...ev, id: 'e2' }], { about: DOC }), [{ candidateId: 'c1', eventId: 'e1' }]);
+    const p = { shownAt: 1e9, engines: ENGINES };
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'a1', action: 'confirm' }, p), 'status');
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'a1', action: 'confirm', asked: true }, p), null);
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 'd1', action: 'confirm', asked: true }, p), 'no-proposal');
+    const bleeding = { itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5 };
+    assert.strictEqual(ho.enteredRefusal(c, { candidateId: 'd1', value: bleeding, time: D }, { ...p, now: D }), null);
+    assert.strictEqual(ho.enteredRefusal(c, { candidateId: 'a1', value: bleeding, time: D }, { ...p, now: D }), 'not-a-not-read-box', 'an ask with a proposal is confirmed or corrected, not typed');
+  });
+
   it('[HOV6] the people a professional checks for: its inbox accepts, the latest per person, less those revoked', async () => {
     const pro = account();
     pro.streams.push({ id: ':_cmc:inbox', name: 'inbox' });

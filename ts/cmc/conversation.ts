@@ -84,6 +84,14 @@ export const QUESTION_CODES = {
 
 /** `proposed-value.reason` (4.36.0): the contact sees writing in this box of a dated grid and proposes nothing from it. */
 export const REASON_NOT_READ = 'not-read';
+/**
+ * `proposed-value.status` (4.77.0, CONVERSATION.md § A value the document marks unsure): the contact read something the
+ * document itself marks unsure and asks her about that one item. Never in `CONFIRMABLE_STATUSES`: never in a row's, a day's
+ * or a batch's confirm, never answered by her app; her app asks it on its own card (`askBoxOf`, `proposalRefusal` with `ask`).
+ */
+export const STATUS_ASK = 'ask';
+/** `proposed-value.reason` (4.77.0), with status `ask` only: the writer marked it unsure (a "?" in the box). */
+export const REASON_MARKED_UNSURE = 'marked-unsure';
 
 /** The options of `which-specimen`, registered in CONVERSATION.md § Specimen codes (4.26.0), with their labels. */
 export const SPECIMEN_CODES: Readonly<Record<string, Record<'en' | 'fr' | 'es', string> & localizableText>> = {
@@ -187,8 +195,50 @@ export type ServiceState = typeof SERVICE_STATES[number];
 export const SERVICE_WHATS = ['chart', 'picture'] as const;
 export const SERVICE_SCOPES = ['person', 'relationship', 'system'] as const;
 
-/** `proposed-value.status` values her app may offer to confirm; any other (or unknown, R8) is shown, not confirmable. */
+/**
+ * `proposed-value.status` values her app may offer to confirm; any other (or unknown, R8) is shown, not confirmable. An `ask`
+ * (4.77.0) is not one of them: it is confirmed alone, on its own card (`isAsk`, `askBoxOf`).
+ */
 export const CONFIRMABLE_STATUSES: readonly string[] = ['clear', 'check'];
+
+/** 4.77.0: a proposed value the document marks unsure (status `ask`), whatever its `reason` (R8: an unknown one still asks). */
+export function isAsk (content: Record<string, any> | null | undefined): boolean {
+  return content?.status === STATUS_ASK;
+}
+
+/** The box of a proposed value of a dated grid (attachment, page, row, column), or null outside a grid. */
+function boxKeyOf (content: Record<string, any> | null | undefined): string | null {
+  const g = content?.grid;
+  if (g == null || !Number.isInteger(g.row) || !Number.isInteger(g.column)) return null;
+  return `${content?.anchor?.attachmentId ?? ''}|${content?.anchor?.page ?? ''}|${g.row}|${g.column}`;
+}
+
+/**
+ * 4.77.0: the `ask` items a `confirm` that covers `pv` may name together: the open or skipped `ask`s of its box (same
+ * attachment, page and `grid`, in the conversation's order), `pv` first; outside a grid, `pv` alone. Empty when `pv` is not
+ * an `ask`. Her app asks them on one card, beside the box's crop, never with another box.
+ */
+export function askBoxOf (conv: DocumentConversation, pv: ProposedValueView): ProposedValueView[] {
+  if (!isAsk(pv.item.content)) return [];
+  const key = boxKeyOf(pv.item.content);
+  if (key == null) return [pv];
+  const others = conv.proposedValues.filter(p => p !== pv && isAsk(p.item.content) && boxKeyOf(p.item.content) === key && (p.state === 'open' || p.state === 'skipped'));
+  return [pv, ...others];
+}
+
+/**
+ * 4.77.0: whether `candidateIds` may be covered by one `confirm` or `correct` (`correct`: one candidate). With no `ask` among
+ * them: yes. With one: every candidate is an `ask` of that one box (outside a grid, exactly one), each with a `proposal`.
+ */
+export function askCoverRefusal (conv: DocumentConversation, candidateIds: readonly string[]): 'ask-not-alone' | 'no-proposal' | null {
+  const pvs = candidateIds.map(id => conv.proposedValues.find(p => p.candidateId === id));
+  if (!pvs.some(p => p != null && isAsk(p.item.content))) return null;
+  if (pvs.some(p => p == null || !isAsk(p.item.content))) return 'ask-not-alone';
+  const key = boxKeyOf(pvs[0]!.item.content);
+  if (key == null ? pvs.length !== 1 : pvs.some(p => boxKeyOf(p!.item.content) !== key)) return 'ask-not-alone';
+  if (pvs.some(p => p!.item.content.proposal == null)) return 'no-proposal';
+  return null;
+}
 
 /**
  * R9, the engine bound to the relationship: the engines whose proposals a relationship's app is vouched for, by CMC
@@ -1058,6 +1108,14 @@ export function checkConversationItem (content: Record<string, any>): string[] {
       if (c.printed?.value != null || c.proposal != null || c.requestKey != null) issues.push('proposed-value not-read: no printed.value, no proposal, no requestKey');
     }
     if (c.mismatch != null && c.reason !== REASON_NOT_READ) issues.push('proposed-value: mismatch on a not-read box only (4.69.0)');
+    // 4.77.0: a value the document marks unsure
+    if (c.status === STATUS_ASK) {
+      if (c.reason == null) issues.push('proposed-value ask: reason is required');
+      if (typeof c.printed?.value !== 'string') issues.push('proposed-value ask: printed.value, as written, is required');
+      if (c.requestKey != null) issues.push('proposed-value ask: no requestKey');
+      if (c.grid != null && c.anchor?.bbox == null) issues.push('proposed-value ask: on a dated grid, anchor with its bbox is required');
+    }
+    if (c.reason === REASON_MARKED_UNSURE && c.status !== STATUS_ASK) issues.push('proposed-value marked-unsure: status is ask');
     const p = c.proposal;
     if (p?.time != null && p.clientData?.hdsTimePrecision == null) issues.push('proposed-value: proposal with time needs clientData.hdsTimePrecision');
     if (p?.clientData?.hdsTimePrecision === 'unknown' && c.replaces == null) issues.push('proposed-value: hdsTimePrecision unknown only on a re-proposal (replaces)');
@@ -1139,6 +1197,13 @@ export function checkAnswerFor (content: Record<string, any>, target: Conversati
       const pv = conv.proposedValues.find(p => p.candidateId === id);
       if (pv == null) { issues.push(`answer: candidate ${id} is not a proposed value of the document`); continue; }
       if (c.action === 'request-item' && (!['kept-aside', 'unmapped'].includes(pv.item.content.status) || pv.item.content.reason === REASON_NOT_READ)) issues.push(`answer request-item: candidate ${id} is not kept-aside or unmapped`);
+      if (c.basis != null && isAsk(pv.item.content)) issues.push(`answer: candidate ${id} is an ask, never answered by her app (4.77.0)`);
+    }
+    // 4.77.0: a confirm or correct that covers an ask names the asks of one box only, each with a proposal
+    if (c.action === 'confirm' || c.action === 'correct') {
+      const refusal = askCoverRefusal(conv, ids);
+      if (refusal === 'ask-not-alone') issues.push(`answer ${c.action}: an ask is answered with the asks of its own box only (4.77.0)`);
+      if (refusal === 'no-proposal') issues.push(`answer ${c.action}: an ask without proposal is never confirmed or corrected (4.77.0)`);
     }
   } else {
     issues.push('answer: the target is not a question, a proposed value or a proposed document');
@@ -1183,13 +1248,16 @@ export function checkValueProposal (p: { itemKey?: string; type?: string; conten
  * passes `checkValueProposal`, a known comparator, and an `extraction.engine` among `engines` (the ones vouched for
  * this relationship's app, `vouchedEnginesFor`). Null when confirmable; else why it is shown, not confirmable. Its
  * date is checked when it is written (`acceptProposedValues`).
+ *
+ * An `ask` (4.77.0) is `status` unless `opts.ask` is true: only the card that asks its one box passes it (never a row's, a
+ * day's or a batch's confirm, never an automatic answer); with it, an `ask` without `proposal` is `no-proposal`.
  */
-export function proposalRefusal (pv: ProposedValueView, engines: readonly string[]): ProposalRefusal | null {
+export function proposalRefusal (pv: ProposedValueView, engines: readonly string[], opts: { ask?: boolean } = {}): ProposalRefusal | null {
   if (pv.state === 'replaced') return 'replaced';
   // a skip settles nothing, and a duplicate (automatic or tapped) may be added anyway: both may still be confirmed
   if (pv.state !== 'open' && pv.state !== 'skipped' && pv.state !== 'duplicate') return 'answered';
   const c = pv.item.content;
-  if (!CONFIRMABLE_STATUSES.includes(c.status)) return 'status';
+  if (c.status === STATUS_ASK ? opts?.ask !== true : !CONFIRMABLE_STATUSES.includes(c.status)) return 'status';
   const issue = checkValueProposal(c.proposal);
   if (issue != null) return issue;
   const comparator = c.proposal.clientData?.hdsComparator;
@@ -1950,6 +2018,11 @@ export interface Decision {
   action: 'confirm' | 'correct';
   /** With `correct`: the value as she corrected it. */
   correction?: ValueCorrection;
+  /**
+   * 2.121.0 (4.77.0): an `ask` answered on its own card. `handOverProposedValues` hands an `ask` over only with it;
+   * `acceptProposedValues` needs no flag (it writes an `ask` only with the asks of its box, alone).
+   */
+  asked?: boolean;
 }
 
 export interface AnswerWritten {
@@ -1959,7 +2032,8 @@ export interface AnswerWritten {
   written: Array<{ candidateId: string; eventId: string }>;
 }
 
-export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'identity-not-confirmed' | 'no-date' | 'no-correction';
+/** `ask-not-alone` (2.121.0, data-model 4.77.0): an `ask` among decisions of another box or another kind. */
+export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'identity-not-confirmed' | 'no-date' | 'no-correction' | 'ask-not-alone';
 
 /**
  * Her app writes the values she confirmed or corrected (§ Writing a value, R3, R9), then the answers, then their
@@ -1973,6 +2047,10 @@ export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-sin
  * again finds them answered and writes the rest, none twice (`sourceKey`). A failed alert leaves its answer written: the
  * rest goes on, then it throws `alert-not-posted`, whose `innerObject` carries `answers`, `refused` and `notPosted` (the
  * answers to post again with `postConversationAlert`).
+ *
+ * An `ask` (2.121.0, data-model 4.77.0) is written only when every decision is an `ask` of its one box (outside a grid,
+ * exactly one), with its `proposal`: her answer on its own card. Among other decisions each `ask` is refused
+ * `ask-not-alone` and the rest is written; without `proposal` it is refused `no-proposal`.
  *
  * In a managed session (data-model 4.63.0, the connection is an account delegate's), `actingAs.role` is required: each
  * value is written `confirmedBy: 'delegate'` with `hdsCuration` `confirm` (the role, the delegate's access id); without
@@ -1993,14 +2071,24 @@ export async function acceptProposedValues (
     throw new HDSLibError(`acceptProposedValues: unknown role ${params.actingAs.role}`, { reason: 'invalid-role' });
   }
   const actingAs: ActingAs | undefined = delegated != null && params.actingAs != null ? { role: params.actingAs.role, accessId: delegated.accessId } : undefined;
-  const decisions = [...(params.decisions ?? [])];
+  let decisions = [...(params.decisions ?? [])];
   const read = async (): Promise<DocumentConversation> => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
   let conv = await read();
+  const refused: Array<{ candidateId: string; reason: AcceptRefusal }> = [];
+  // 4.77.0: an `ask` is confirmed with the asks of its own box only, never in a batch: mixed with anything else, the asks
+  // are refused (`ask-not-alone`) and the rest is written
+  const asks = decisions.filter(d => { const pv = conv.proposedValues.find(p => p.candidateId === d.candidateId); return pv != null && isAsk(pv.item.content); });
+  const askAllowed = new Set<string>();
+  if (asks.length > 0) {
+    if (askCoverRefusal(conv, decisions.map(d => d.candidateId)) === 'ask-not-alone') {
+      for (const d of asks) refused.push({ candidateId: d.candidateId, reason: 'ask-not-alone' });
+      decisions = decisions.filter(d => !asks.includes(d));
+    } else for (const d of asks) askAllowed.add(d.candidateId);
+  }
   // a candidate already skipped or marked a duplicate may be confirmed: first, because once the open ones are answered
   // the contact may settle the document and delete the rest between two batches (R10)
   const settled = new Set(conv.proposedValues.filter(p => p.state === 'skipped' || p.state === 'duplicate').map(p => p.candidateId));
   if (decisions.length > ACCEPT_BATCH) decisions.sort((a, b) => Number(settled.has(b.candidateId)) - Number(settled.has(a.candidateId)));
-  const refused: Array<{ candidateId: string; reason: AcceptRefusal }> = [];
   const answers: AnswerWritten[] = [];
   const written = new Map<string, string>();
   const notPosted: string[] = [];
@@ -2021,7 +2109,7 @@ export async function acceptProposedValues (
     }
     const accepted: AcceptedDecision[] = [];
     for (const decision of decisions.slice(start, start + ACCEPT_BATCH)) {
-      const reason = acceptRefusal(conv, decision, { ...params, actingAs });
+      const reason = acceptRefusal(conv, decision, { ...params, actingAs, ask: askAllowed.has(decision.candidateId) });
       if (typeof reason === 'string') refused.push({ candidateId: decision.candidateId, reason });
       else accepted.push(reason);
     }
@@ -2088,14 +2176,14 @@ function answerGroups (done: AcceptedDecision[]): Array<{ action: 'confirm' | 'c
 function acceptRefusal (
   conv: DocumentConversation,
   decision: Decision,
-  params: { shownAt: number; engines: readonly string[]; actingAs?: ActingAs }
+  params: { shownAt: number; engines: readonly string[]; actingAs?: ActingAs; ask?: boolean }
 ): AcceptRefusal | AcceptedDecision {
   const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
   if (pv == null) return 'unknown-candidate';
   if (pv.item.modified > params.shownAt) return 'changed-since-shown';
   if (conv.identity === 'not-mine') return 'not-mine';
   if (conv.identity === 'open') return 'identity-not-confirmed';
-  const refusal = proposalRefusal(pv, params.engines);
+  const refusal = proposalRefusal(pv, params.engines, { ask: params.ask === true });
   if (refusal != null) return refusal;
   if (decision.action === 'correct') {
     if (decision.correction == null) return 'no-correction';
@@ -3023,6 +3111,7 @@ export interface ProposedValuesWritten {
  * answered a question about and that was not written); nothing is written when one fails. The contact then posts one
  * `proposed-values` alert for the batch (`count`: created + updated). A candidate her app wrote is never proposed
  * again, also once its proposed value was deleted (R5, from her answers); a document she answered `not-mine` is refused.
+ * 4.77.0: the items of one box in the batch are all `ask` when one is, and an `ask` without `proposal` is alone in its box.
  */
 export async function writeProposedValues (personConnection: pryv.Connection, streams: ConversationStreams, about: string, contents: Array<Record<string, any>>): Promise<ProposedValuesWritten> {
   const conv = conversationOf(await listConversationItems(personConnection, streams, { about }), about);
@@ -3080,6 +3169,19 @@ export async function writeProposedValues (personConnection: pryv.Connection, st
       }
     }
     issues.push(...own.map(i => `${c?.candidateId ?? '?'}: ${i}`));
+  }
+  // 4.77.0: a box is asked whole (the batch's items of one box): every part an ask, no not-read beside it, and an ask
+  // without proposal alone in its box
+  const boxes = new Map<string, Array<Record<string, any>>>();
+  for (const c of contents ?? []) {
+    const key = boxKeyOf(c);
+    if (key != null) boxes.set(key, [...(boxes.get(key) ?? []), c]);
+  }
+  for (const parts of boxes.values()) {
+    if (!parts.some(isAsk)) continue;
+    const where = `box ${parts[0].grid.row}/${parts[0].grid.column}`;
+    if (!parts.every(isAsk)) issues.push(`${where}: a box with an ask is asked whole (no check, clear or not-read beside it)`);
+    if (parts.length > 1 && parts.some(p => isAsk(p) && p.proposal == null)) issues.push(`${where}: an ask without proposal is alone in its box`);
   }
   if (issues.length > 0) throw new HDSLibError('writeProposedValues: ' + issues.join('; '), { reason: 'invalid-item', issues });
   const out: ProposedValuesWritten = { created: [], updated: [], skipped: [] };

@@ -1398,4 +1398,123 @@ describe('[CNV] cmcConversation', function () {
       assert.ok(!person.calls.some(c => c.method === 'events.update' && c.params.id === older.id && c.params.update?.clientData?.hdsSourceGrid != null));
     });
   });
+
+  describe('[CNV-Q] a value the document marks unsure (4.77.0)', () => {
+    const X = { engine: 'hds-reader', engineVersion: '0.71.0', kbVersion: '0.4.0', backend: 'bedrock:sonnet' };
+    const box = (column, row = 2) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const DAY1 = Date.parse('2026-03-12T12:00:00Z') / 1000;
+    const peak = (column) => ({ itemKey: 'fertility-cycles-peak-day', type: 'activity/plain', content: null, time: DAY1 + (column - 1) * 86400, clientData: { hdsTimePrecision: 'day' } });
+    const bleed = (column) => ({ itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5, time: DAY1 + (column - 1) * 86400, clientData: { hdsTimePrecision: 'day' } });
+    const value = (column, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 'c-' + column, printed: { label: String(column), value: 'P' }, ...box(column), proposal: peak(column), status: 'check', extraction: X, ...over });
+    const ask = (column, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 'a-' + column, printed: { label: String(column), value: 'P ?' }, ...box(column), proposal: peak(column), status: 'ask', reason: 'marked-unsure', extraction: X, ...over });
+    const { proposal: _p, ...askNoProposal } = ask(0);
+    const disputed = (column) => ({ ...askNoProposal, candidateId: 'd-' + column, printed: { label: String(column), value: 'L ? AD' }, ...box(column) });
+    const notRead = (column) => ({ kind: 'proposed-value', about: DOC, candidateId: 'n-' + column, printed: { label: String(column) }, ...box(column), status: 'unmapped', reason: 'not-read', extraction: X });
+    const item = (id, content, created = 10) => ({ id, kind: content.kind, about: DOC, direction: content.kind === 'answer' ? 'sent' : 'received', content, created, modified: created, time: created });
+
+    it('[CNVQ1] an ask carries its reason and what is written; with or without a proposal; marked-unsure only on an ask', () => {
+      assert.strictEqual(cv.STATUS_ASK, 'ask');
+      assert.strictEqual(cv.REASON_MARKED_UNSURE, 'marked-unsure');
+      assert.ok(!cv.CONFIRMABLE_STATUSES.includes('ask'));
+      assert.deepStrictEqual(cv.checkConversationItem(ask(14)), []);
+      assert.deepStrictEqual(cv.checkConversationItem(disputed(15)), []);
+      const { reason: _r, ...noReason } = ask(14);
+      const bad = [
+        noReason, { ...ask(14), printed: { label: '14' } }, { ...ask(14), requestKey: 'x' },
+        { ...ask(14), anchor: { eventId: DOC, attachmentId: 'att1', page: 1 } }, { ...value(14), reason: 'marked-unsure' }
+      ];
+      for (const b of bad) assert.notDeepEqual(cv.checkConversationItem(JSON.parse(JSON.stringify(b))), [], JSON.stringify(b));
+    });
+
+    it('[CNVQ2] never confirmable by default (row, day, batch, automatic); on its own card with its proposal only; its box', () => {
+      const conv = cv.conversationOf([
+        item('v1', ask(14)), item('v2', ask(14, { candidateId: 'b-14', proposal: bleed(14), printed: { label: '14', value: 'H ?' } })),
+        item('v3', ask(15)), item('v4', disputed(16)), item('v5', value(17)), item('v6', { ...ask(0), candidateId: 'plain', grid: undefined, proposal: { ...peak(1) } })
+      ], DOC);
+      const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
+      assert.strictEqual(cv.proposalRefusal(pv('a-14'), ENGINES), 'status');
+      assert.strictEqual(cv.proposalRefusal(pv('a-14'), ENGINES, { ask: true }), null);
+      assert.strictEqual(cv.proposalRefusal(pv('d-16'), ENGINES, { ask: true }), 'no-proposal');
+      assert.strictEqual(cv.proposalRefusal(pv('c-17'), ENGINES, { ask: true }), null, 'the flag changes nothing on another status');
+      assert.ok(cv.isAsk(pv('a-14').item.content) && !cv.isAsk(pv('c-17').item.content));
+      assert.deepStrictEqual(cv.askBoxOf(conv, pv('a-14')).map(p => p.candidateId), ['a-14', 'b-14']);
+      assert.deepStrictEqual(cv.askBoxOf(conv, pv('b-14')).map(p => p.candidateId), ['b-14', 'a-14']);
+      assert.deepStrictEqual(cv.askBoxOf(conv, pv('plain')).map(p => p.candidateId), ['plain']);
+      assert.deepStrictEqual(cv.askBoxOf(conv, pv('c-17')), []);
+      assert.strictEqual(cv.askCoverRefusal(conv, ['a-14', 'b-14']), null);
+      assert.strictEqual(cv.askCoverRefusal(conv, ['c-17']), null);
+      for (const ids of [['a-14', 'a-15'], ['a-14', 'c-17'], ['c-17', 'a-14'], ['plain', 'a-14']]) assert.strictEqual(cv.askCoverRefusal(conv, ids), 'ask-not-alone', ids.join());
+      assert.strictEqual(cv.askCoverRefusal(conv, ['d-16']), 'no-proposal');
+    });
+
+    it('[CNVQ3] answers: confirm and correct on one box\'s asks with a proposal; skip always; never request-item or a duplicate by basis', () => {
+      const items = [item('v1', ask(14)), item('v3', ask(15)), item('v4', disputed(16)), item('v5', value(17))];
+      const conv = cv.conversationOf(items, DOC);
+      const answer = (target, action, ids, over = {}) => ({ kind: 'answer', inReplyTo: target, about: DOC, action, candidateIds: ids, ...(action === 'confirm' || action === 'correct' ? { written: ids.map((c, i) => ({ candidateId: c, eventId: 'w' + i })) } : {}), ...over });
+      assert.deepStrictEqual(cv.checkAnswerFor(answer('v1', 'confirm', ['a-14']), items[0], conv), []);
+      assert.deepStrictEqual(cv.checkAnswerFor(answer('v1', 'correct', ['a-14']), items[0], conv), []);
+      assert.deepStrictEqual(cv.checkAnswerFor(answer('v4', 'skip', ['d-16']), items[2], conv), []);
+      assert.deepStrictEqual(cv.checkAnswerFor(answer('v5', 'confirm', ['c-17']), items[3], conv), []);
+      for (const [target, a] of [
+        [items[0], answer('v1', 'confirm', ['a-14', 'a-15'])], [items[3], answer('v5', 'confirm', ['c-17', 'a-14'])],
+        [items[2], answer('v4', 'confirm', ['d-16'])], [items[0], answer('v1', 'request-item', ['a-14'])],
+        [items[0], answer('v1', 'duplicate', ['a-14'], { basis: 'existing-value' })]
+      ]) assert.notDeepEqual(cv.checkAnswerFor(a, target, conv), [], JSON.stringify(a));
+    });
+
+    it('[CNVQ4] a box is asked whole: no check or not-read beside an ask; an ask without proposal alone', async () => {
+      const { person, streams } = await setup();
+      for (const batch of [[ask(14), value(14, { candidateId: 'c-14b' })], [ask(14), notRead(14)], [disputed(14), ask(14)]]) {
+        await assert.rejects(cv.writeProposedValues(person, streams, DOC, batch), (e) => e.innerObject?.reason === 'invalid-item' && /box 2\/14/.test(e.message), JSON.stringify(batch.map(b => b.candidateId)));
+      }
+      const res = await cv.writeProposedValues(person, streams, DOC, [ask(14), ask(14, { candidateId: 'b-14', proposal: bleed(14) }), disputed(15), value(16)]);
+      assert.deepStrictEqual(res.created.map(c => c.candidateId), ['a-14', 'b-14', 'd-15', 'c-16']);
+    });
+
+    it('[CNVQ5] her app writes an ask alone with its box, corrected as any value; mixed with another box it is refused and the rest written', async () => {
+      const { person, rel: r, streams } = await setup();
+      await cv.writeProposedValues(person, streams, DOC, [ask(14), ask(14, { candidateId: 'b-14', proposal: bleed(14) }), ask(15), disputed(16), value(17), ask(18)]);
+      const mixed = await cv.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'c-17', action: 'confirm' }, { candidateId: 'a-15', action: 'confirm' }] });
+      assert.deepStrictEqual(mixed.refused, [{ candidateId: 'a-15', reason: 'ask-not-alone' }]);
+      assert.deepStrictEqual(mixed.answers.map(a => a.written.map(w => w.candidateId)), [['c-17']]);
+      const two = await cv.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'a-14', action: 'confirm' }, { candidateId: 'a-15', action: 'confirm' }] });
+      assert.deepStrictEqual(two.refused.map(x => x.reason), ['ask-not-alone', 'ask-not-alone'], 'two boxes');
+      assert.deepStrictEqual(two.answers, []);
+      const box14 = await cv.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'a-14', action: 'confirm' }, { candidateId: 'b-14', action: 'confirm' }] });
+      assert.deepStrictEqual(box14.refused, []);
+      assert.deepStrictEqual(box14.answers.map(a => [a.action, a.written.map(w => w.candidateId)]), [['confirm', ['a-14', 'b-14']]]);
+      const written = person.events.get(box14.answers[0].written[0].eventId);
+      assert.deepStrictEqual([written.clientData.hdsSourceGrid, written.clientData.hdsExtraction.confirmedBy], [{ row: 2, column: 14 }, 'person']);
+      assert.ok(!JSON.stringify(written).includes('?'), 'the mark is not written');
+      const corrected = await cv.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'a-15', action: 'correct', correction: bleed(15) }] });
+      assert.strictEqual(person.events.get(corrected.answers[0].written[0].eventId).clientData.hdsExtraction.corrected, true);
+      const none = await cv.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'd-16', action: 'confirm' }] });
+      assert.deepStrictEqual(none, { answers: [], refused: [{ candidateId: 'd-16', reason: 'no-proposal' }] });
+      // never answered by her app: no duplicate by basis, even when she holds the value
+      await person.apiOne('events.create', { streamIds: [getModel().itemsDefs.forKey('fertility-cycles-peak-day').data.streamId], type: 'activity/plain', content: null, time: DAY1 + 17 * 86400, clientData: { hdsTimePrecision: 'day' } }, 'event');
+      assert.strictEqual(await cv.autoMarkDuplicates(person, r, { about: DOC, engines: ENGINES }), null);
+      await assert.rejects(cv.answerProposedValues(person, r, { about: DOC, candidateIds: ['a-18'], action: 'duplicate', basis: 'existing-value' }), (e) => e.innerObject?.reason === 'invalid-answer');
+      await assert.rejects(cv.answerProposedValues(person, r, { about: DOC, candidateIds: ['a-18'], action: 'request-item' }), (e) => e.innerObject?.reason === 'invalid-answer');
+      await cv.answerProposedValues(person, r, { about: DOC, candidateIds: ['d-16'], action: 'skip' });
+      const conv = cv.conversationOf(await cv.listConversationItems(person, streams, { about: DOC }), DOC);
+      assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.state]), [['a-14', 'confirmed'], ['b-14', 'confirmed'], ['a-15', 'corrected'], ['d-16', 'skipped'], ['c-17', 'confirmed'], ['a-18', 'open']]);
+      // R10: written or skipped deleted at done; the open one stays
+      const kept = new Set(conv.proposedValues.map(p => p.item.id).filter(id => !cv.itemsToDeleteAtDone(conv).includes(id)));
+      assert.deepStrictEqual(conv.proposedValues.filter(p => kept.has(p.item.id)).map(p => p.candidateId), ['a-18']);
+    });
+
+    it('[CNVQ6] a dated grid: an ask is a part that was read; undated like any value with a proposal; one without, like a not-read box', () => {
+      const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
+      const q = item('q1', { kind: 'question', about: DOC, code: 'which-row-date', context: box(1) });
+      const rows = cv.gridRows(cv.conversationOf([q, item('v1', undated(value(3))), item('v2', undated(ask(9)))], DOC));
+      assert.deepStrictEqual([rows[0].lastColumn, rows[0].lastRead], [9, true]);
+      const asNotRead = cv.gridRows(cv.conversationOf([q, item('v1', undated(value(3))), item('v2', notRead(9))], DOC));
+      assert.deepStrictEqual([asNotRead[0].lastColumn, asNotRead[0].lastRead], [9, false]);
+      assert.strictEqual(cv.isUndatedGridValue(undated(ask(9))), true);
+      assert.strictEqual(cv.isUndatedGridValue(disputed(9)), false);
+      const conv = cv.conversationOf([q, item('v2', disputed(9)), item('v3', undated(ask(10)))], DOC);
+      const atDone = cv.itemsToDeleteAtDone(conv);
+      assert.ok(!atDone.includes('v2') && atDone.includes('v3'), 'one without proposal stays until she answers it; an undated one goes with its row');
+    });
+  });
 });
