@@ -1503,6 +1503,18 @@ describe('[CNV] cmcConversation', function () {
       assert.deepStrictEqual(conv.proposedValues.filter(p => kept.has(p.item.id)).map(p => p.candidateId), ['a-18']);
     });
 
+    it('[CNVQ7] 2.121.1: askBoxOf leaves out the undated twin of a box proposed on its day, the twin asked for too', () => {
+      const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
+      const conv = cv.conversationOf([
+        item('v1', undated(ask(14, { candidateId: 'u-14' }))), item('v2', ask(14)),
+        item('v3', undated(ask(15, { candidateId: 'u-15' })))
+      ], DOC);
+      const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
+      assert.deepStrictEqual(cv.askBoxOf(conv, pv('a-14')).map(p => p.candidateId), ['a-14']);
+      assert.deepStrictEqual(cv.askBoxOf(conv, pv('u-14')).map(p => p.candidateId), ['a-14']);
+      assert.deepStrictEqual(cv.askBoxOf(conv, pv('u-15')).map(p => p.candidateId), ['u-15'], 'not dated yet: as before');
+    });
+
     it('[CNVQ6] a dated grid: an ask is a part that was read; undated like any value with a proposal; one without, like a not-read box', () => {
       const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
       const q = item('q1', { kind: 'question', about: DOC, code: 'which-row-date', context: box(1) });

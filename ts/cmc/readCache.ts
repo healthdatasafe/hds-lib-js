@@ -6,9 +6,13 @@
  * whole read gives.
  *
  * A change that takes an event out of the query (moved to another stream, another type) is not seen until the next whole read:
- * every `wholeEveryS` (an hour by default), or on `whole: true`. So is an event trashed and deleted between two reads under an
- * access the platform gives no deletion records to (one that does not read the whole account): alerts and items are not
- * moved, alerts are not deleted, items are (`deleteConversationItems`, her notes) under her own access, which gets the records.
+ * every `wholeEveryS` (an hour by default), or on `whole: true`. Alerts and items are not moved, and alerts are not deleted.
+ *
+ * Items are deleted, by the contact too (one candidate per record, R10 at `done`), and the platform gives deletion records only
+ * to an access that reads the whole account (personal, or `*`): under any other (a partner's app, a delegate) an item trashed and
+ * deleted between two reads is never seen gone (2.121.1, B-2026-12-07). Every such deletion comes with an alert of the contact,
+ * so under such an access a read of the items (`deletable`) is whole once a read of the alerts (`signal`) through the same
+ * cache and connection has seen a change since its last read. A read with nothing changed stays one request per stream.
  */
 import type { pryv } from '../patchedPryv.ts';
 
@@ -34,6 +38,8 @@ interface Mirror {
   /** Local time (ms) of the last whole read. */
   wholeAt: number;
   inflight: Promise<any[]> | null;
+  /** The connection's `signals` when this query was last read */
+  signalsSeen: number;
 }
 
 class Cache implements ReadCache {
@@ -41,6 +47,10 @@ class Cache implements ReadCache {
   readonly overlapS: number;
   requests = 0;
   readonly byConnection = new WeakMap<object, Map<string, Mirror>>();
+  /** Per connection: how many reads of a `signal` query saw a change */
+  readonly signals = new WeakMap<object, number>();
+  /** Per connection: whether its access gets deletion records (reads the whole account), asked once */
+  readonly deletionsSeen = new WeakMap<object, Promise<boolean>>();
 
   constructor (opts: ReadCacheOptions) {
     this.wholeEveryS = nonNegative(opts.wholeEveryS, 3600);
@@ -51,8 +61,25 @@ class Cache implements ReadCache {
     let mirrors = this.byConnection.get(connection);
     if (mirrors == null) this.byConnection.set(connection, mirrors = new Map());
     let m = mirrors.get(key);
-    if (m == null) mirrors.set(key, m = { events: new Map(), since: null, wholeAt: 0, inflight: null });
+    if (m == null) mirrors.set(key, m = { events: new Map(), since: null, wholeAt: 0, inflight: null, signalsSeen: 0 });
     return m;
+  }
+
+  /** Whether the connection's access gets deletion records: personal, or reading `*` (asked once; unknown: no) */
+  seesDeletions (connection: pryv.Connection): Promise<boolean> {
+    let p = this.deletionsSeen.get(connection);
+    if (p == null) {
+      p = (async () => {
+        try {
+          const info = await connection.accessInfo() as { type?: string; permissions?: Array<{ streamId?: string; level?: string }> };
+          return info?.type === 'personal' || (info?.permissions ?? []).some(x => x.streamId === '*' && x.level != null && x.level !== 'none' && x.level !== 'create-only');
+        } catch {
+          return false;
+        }
+      })();
+      this.deletionsSeen.set(connection, p);
+    }
+    return p;
   }
 }
 
@@ -90,17 +117,27 @@ const FIXED = ['fromTime', 'toTime', 'limit', 'skip', 'state', 'modifiedSince', 
 
 /**
  * The events of a query (`events.get` params without paging), every page. With `cache`: read whole the first time, then what
- * changed since, merged; `whole`: read whole now. Without: read whole, as before.
+ * changed since, merged; `whole`: read whole now. Without: read whole, as before. 2.121.1, `role` (internal): a `signal` query
+ * (the conversation alerts) that sees a change makes the next read of a `deletable` query (the items) whole, under an access
+ * that gets no deletion records.
  */
-export async function readEvents (connection: pryv.Connection, params: Record<string, unknown>, opts: { cache?: ReadCache | null; whole?: boolean } = {}): Promise<any[]> {
+export async function readEvents (connection: pryv.Connection, params: Record<string, unknown>, opts: { cache?: ReadCache | null; whole?: boolean; role?: 'signal' | 'deletable' } = {}): Promise<any[]> {
   const cache = opts.cache instanceof Cache ? opts.cache : null;
   if (cache == null || FIXED.some(k => params[k] != null)) {
     return await readAllPages(connection, params, () => { if (cache != null) cache.requests++; });
   }
   const m = cache.mirror(connection, JSON.stringify(params));
   if (m.inflight != null) return await m.inflight;
-  const whole = opts.whole === true || m.since == null || cache.wholeEveryS === 0 || Date.now() - m.wholeAt >= cache.wholeEveryS * 1000;
-  const run = (whole ? readWhole(connection, params, cache, m) : readChanges(connection, params, cache, m)).finally(() => { m.inflight = null; });
+  const run = (async () => {
+    let whole = opts.whole === true || m.since == null || cache.wholeEveryS === 0 || Date.now() - m.wholeAt >= cache.wholeEveryS * 1000;
+    const signals = cache.signals.get(connection) ?? 0;
+    if (!whole && opts.role === 'deletable' && signals !== m.signalsSeen) whole = !(await cache.seesDeletions(connection));
+    m.signalsSeen = signals;
+    if (whole) return await readWhole(connection, params, cache, m);
+    const { events, changed } = await readChanges(connection, params, cache, m);
+    if (changed && opts.role === 'signal') cache.signals.set(connection, (cache.signals.get(connection) ?? 0) + 1);
+    return events;
+  })().finally(() => { m.inflight = null; });
   m.inflight = run;
   return await run;
 }
@@ -132,7 +169,7 @@ async function readWhole (connection: pryv.Connection, params: Record<string, un
   return current(m);
 }
 
-async function readChanges (connection: pryv.Connection, params: Record<string, unknown>, cache: Cache, m: Mirror): Promise<any[]> {
+async function readChanges (connection: pryv.Connection, params: Record<string, unknown>, cache: Cache, m: Mirror): Promise<{ events: any[]; changed: boolean }> {
   const startedS = Date.now() / 1000;
   const query = { ...params, modifiedSince: m.since! - cache.overlapS, state: 'all', includeDeletions: true };
   const changed: any[] = [];
@@ -152,14 +189,16 @@ async function readChanges (connection: pryv.Connection, params: Record<string, 
     m.since = null;
     throw e;
   }
+  // new to this mirror: what the overlap reads again is not a change
+  let news = false;
   for (const e of changed) {
     if (e?.id == null) continue;
-    if (e.trashed === true) m.events.delete(e.id);
-    else m.events.set(e.id, e);
+    const had = m.events.get(e.id);
+    if (e.trashed === true) { news ||= had != null; m.events.delete(e.id); } else { news ||= had == null || had.modified !== e.modified; m.events.set(e.id, e); }
   }
-  for (const d of deleted) if (d?.id != null) m.events.delete(d.id);
+  for (const d of deleted) if (d?.id != null) { news ||= m.events.has(d.id); m.events.delete(d.id); }
   m.since = serverNow(connection, startedS) ?? Math.max(m.since!, latestChange(changed) ?? -Infinity);
-  return current(m);
+  return { events: current(m), changed: news };
 }
 
 /** The events kept, newest first as the platform returns them (then by id: one order whatever the reads). */

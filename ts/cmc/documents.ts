@@ -431,7 +431,8 @@ export async function listDocumentAlerts (
   if (opts.fromTime != null) params.fromTime = opts.fromTime;
   if (opts.modifiedSince != null) params.modifiedSince = opts.modifiedSince;
   if (opts.cache != null && opts.limit == null && opts.fromTime == null && opts.modifiedSince == null) {
-    return parseDocumentAlerts(await readEvents(connection, params, { cache: opts.cache, whole: opts.whole }));
+    // the same read as the conversation alerts: a change it sees is a signal too (2.121.1)
+    return parseDocumentAlerts(await readEvents(connection, params, { cache: opts.cache, whole: opts.whole, role: 'signal' }));
   }
   const events = await connection.apiOne('events.get', { ...params, limit: opts.limit ?? 500 } as any, 'events') as Array<{ id: string; type: string; time?: number; content?: Record<string, any> }>;
   return parseDocumentAlerts(events);

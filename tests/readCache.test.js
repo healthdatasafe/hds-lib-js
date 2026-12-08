@@ -60,7 +60,8 @@ describe('[RCC] incremental reads of the alerts and items (2.120.0)', function (
     assert.strictEqual(s.requests.length, 1, 'idle: one request');
     assert.strictEqual(s.requests[0].state, 'all');
     assert.strictEqual(s.requests[0].includeDeletions, true);
-    assert.ok(s.requests[0].modifiedSince <= s.clock - 60, 'a minute of overlap');
+    // the server's now is the store's clock plus the time since `sync`: a second of slack (it failed when a millisecond ticked)
+    assert.ok(s.requests[0].modifiedSince <= s.clock - 59, 'a minute of overlap');
     assert.deepStrictEqual(again, first);
   });
 
@@ -194,6 +195,51 @@ describe('[RCC] incremental reads of the alerts and items (2.120.0)', function (
     s.requests.length = 0;
     await rq.fromRelationship(s.connection, 'coll', { nowS: t, cache: null });
     assert.strictEqual(s.requests.length, 2, 'without a cache: as before');
+  });
+
+  it('[RCC8] 2.121.1: an access with no deletion records reads the items whole once an alert changed; idle, still one request per stream', async () => {
+    const narrow = (s, info) => {
+      // as open-pryv.io: deletion records only to an access that reads the whole account
+      const apiOne = s.connection.apiOne;
+      s.connection.apiOne = async (method, p, key) => {
+        const res = await apiOne(method, p);
+        const wholeAccount = info.type === 'personal' || (info.permissions ?? []).some(x => x.streamId === '*');
+        if (!wholeAccount && res.eventDeletions != null) res.eventDeletions = [];
+        return key != null ? res[key] : res;
+      };
+      s.connection.accessInfo = async () => { s.infos = (s.infos ?? 0) + 1; return info; };
+    };
+    const refresh = async (s, cache) => {
+      s.requests.length = 0;
+      await cv.listConversationAlerts(s.connection, 'coll', { cache });
+      const items = await cv.listConversationItems(s.connection, STREAMS, { cache });
+      return { items: items.map(i => i.id).sort(), requests: s.requests.map(p => (p.modifiedSince == null ? 'whole' : 'changes')) };
+    };
+    for (const [info, wholeAfter] of [[{ type: 'app', permissions: [{ streamId: 'conv-received', level: 'contribute' }] }, true], [{ type: 'personal' }, false], [{ type: 'shared', permissions: [{ streamId: '*', level: 'read' }] }, false]]) {
+      const s = store();
+      narrow(s, info);
+      s.put(alert('a1', 1000, 'doc'));
+      s.put(item('u1', 1000, 'doc'));
+      s.put(item('m1', 1001, 'doc', 'conv-sent'));
+      sync(s);
+      const cache = cv.createReadCache();
+      await refresh(s, cache);
+      // idle: one request per stream, access-info never asked
+      assert.deepStrictEqual(await refresh(s, cache), { items: ['m1', 'u1'], requests: ['changes', 'changes'] });
+      assert.strictEqual(s.infos ?? 0, 0);
+      // the contact re-proposes the box (deletes the undated candidate, writes the dated one) and posts its alert
+      s.trash('u1'); s.delete('u1');
+      s.put(item('k1', 1002, 'doc'));
+      s.put(alert('a2', 1002, 'doc'));
+      sync(s);
+      const after = await refresh(s, cache);
+      assert.deepStrictEqual(after.items, ['k1', 'm1'], `${info.type}: the deleted item is gone`);
+      assert.deepStrictEqual(after.requests, wholeAfter ? ['changes', 'whole'] : ['changes', 'changes'], info.type);
+      // idle again: one request per stream, access-info asked once in all
+      assert.deepStrictEqual(await refresh(s, cache), { items: ['k1', 'm1'], requests: ['changes', 'changes'] });
+      assert.strictEqual(s.infos, 1);
+      assert.deepStrictEqual((await refresh(s, cache)).items, (await cv.listConversationItems(s.connection, STREAMS)).map(i => i.id).sort());
+    }
   });
 
   describe('[RCP] on the platform', function () {
