@@ -29020,7 +29020,8 @@ function boxKeyOf(content) {
 /**
  * 4.77.0: the `ask` items a `confirm` that covers `pv` may name together: the open or skipped `ask`s of its box (same
  * attachment, page and `grid`, in the conversation's order), `pv` first; outside a grid, `pv` alone. Empty when `pv` is not
- * an `ask`. Her app asks them on one card, beside the box's crop, never with another box.
+ * an `ask`. Her app asks them on one card, beside the box's crop, never with another box. 2.121.1: once the box is proposed on
+ * its day, its undated asks (the first read's, there until the contact deletes them) are left out, `pv` too when it is one.
  */
 function askBoxOf(conv, pv) {
     if (!isAsk(pv.item.content))
@@ -29029,7 +29030,8 @@ function askBoxOf(conv, pv) {
     if (key == null)
         return [pv];
     const others = conv.proposedValues.filter(p => p !== pv && isAsk(p.item.content) && boxKeyOf(p.item.content) === key && (p.state === 'open' || p.state === 'skipped'));
-    return [pv, ...others];
+    const box = [pv, ...others];
+    return box.some(p => typeof p.item.content.proposal?.time === 'number') ? box.filter(p => !isUndatedGridValue(p.item.content)) : box;
 }
 /**
  * 4.77.0: whether `candidateIds` may be covered by one `confirm` or `correct` (`correct`: one candidate). With no `ask` among
@@ -29463,7 +29465,8 @@ function parseConversationItems(events, streams) {
  */
 async function listConversationItems(connection, streams, opts = {}) {
     const base = { streams: [streams.received, streams.sent], types: [exports.ET_CONVERSATION] };
-    const read = { cache: opts.cache, whole: opts.whole };
+    // 2.121.1: items the contact deletes, unseen by an access with no deletion records: read whole after an alert changed
+    const read = { cache: opts.cache, whole: opts.whole, role: 'deletable' };
     const wanted = opts.about == null && opts.abouts == null ? null : [...new Set([...(opts.about != null ? [opts.about] : []), ...(opts.abouts ?? [])])];
     if (wanted == null)
         return parseConversationItems(await readAllPages(connection, base, read), streams);
@@ -31795,7 +31798,7 @@ async function listConversationAlerts(connection, collectorStreamId, opts = {}) 
         params.modifiedSince = opts.modifiedSince;
     const events = opts.limit != null
         ? await connection.apiOne('events.get', { ...params, limit: opts.limit }, 'events')
-        : await readAllPages(connection, params, { cache: opts.cache, whole: opts.whole });
+        : await readAllPages(connection, params, { cache: opts.cache, whole: opts.whole, role: 'signal' });
     return parseConversationAlerts(events);
 }
 // ---- the contact's side (through its grant on the person's children) ---- //
@@ -33511,7 +33514,8 @@ async function listDocumentAlerts(connection, collectorStreamId, opts = {}) {
     if (opts.modifiedSince != null)
         params.modifiedSince = opts.modifiedSince;
     if (opts.cache != null && opts.limit == null && opts.fromTime == null && opts.modifiedSince == null) {
-        return parseDocumentAlerts(await (0, readCache_ts_1.readEvents)(connection, params, { cache: opts.cache, whole: opts.whole }));
+        // the same read as the conversation alerts: a change it sees is a signal too (2.121.1)
+        return parseDocumentAlerts(await (0, readCache_ts_1.readEvents)(connection, params, { cache: opts.cache, whole: opts.whole, role: 'signal' }));
     }
     const events = await connection.apiOne('events.get', { ...params, limit: opts.limit ?? 500 }, 'events');
     return parseDocumentAlerts(events);
@@ -35440,6 +35444,10 @@ class Cache {
     overlapS;
     requests = 0;
     byConnection = new WeakMap();
+    /** Per connection: how many reads of a `signal` query saw a change */
+    signals = new WeakMap();
+    /** Per connection: whether its access gets deletion records (reads the whole account), asked once */
+    deletionsSeen = new WeakMap();
     constructor(opts) {
         this.wholeEveryS = nonNegative(opts.wholeEveryS, 3600);
         this.overlapS = nonNegative(opts.overlapS, 60);
@@ -35450,8 +35458,25 @@ class Cache {
             this.byConnection.set(connection, mirrors = new Map());
         let m = mirrors.get(key);
         if (m == null)
-            mirrors.set(key, m = { events: new Map(), since: null, wholeAt: 0, inflight: null });
+            mirrors.set(key, m = { events: new Map(), since: null, wholeAt: 0, inflight: null, signalsSeen: 0 });
         return m;
+    }
+    /** Whether the connection's access gets deletion records: personal, or reading `*` (asked once; unknown: no) */
+    seesDeletions(connection) {
+        let p = this.deletionsSeen.get(connection);
+        if (p == null) {
+            p = (async () => {
+                try {
+                    const info = await connection.accessInfo();
+                    return info?.type === 'personal' || (info?.permissions ?? []).some(x => x.streamId === '*' && x.level != null && x.level !== 'none' && x.level !== 'create-only');
+                }
+                catch {
+                    return false;
+                }
+            })();
+            this.deletionsSeen.set(connection, p);
+        }
+        return p;
     }
 }
 const nonNegative = (x, fallback) => typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : fallback;
@@ -35485,7 +35510,9 @@ async function readAllPages(connection, params, count) {
 const FIXED = ['fromTime', 'toTime', 'limit', 'skip', 'state', 'modifiedSince', 'includeDeletions', 'sortAscending', 'running'];
 /**
  * The events of a query (`events.get` params without paging), every page. With `cache`: read whole the first time, then what
- * changed since, merged; `whole`: read whole now. Without: read whole, as before.
+ * changed since, merged; `whole`: read whole now. Without: read whole, as before. 2.121.1, `role` (internal): a `signal` query
+ * (the conversation alerts) that sees a change makes the next read of a `deletable` query (the items) whole, under an access
+ * that gets no deletion records.
  */
 async function readEvents(connection, params, opts = {}) {
     const cache = opts.cache instanceof Cache ? opts.cache : null;
@@ -35496,8 +35523,19 @@ async function readEvents(connection, params, opts = {}) {
     const m = cache.mirror(connection, JSON.stringify(params));
     if (m.inflight != null)
         return await m.inflight;
-    const whole = opts.whole === true || m.since == null || cache.wholeEveryS === 0 || Date.now() - m.wholeAt >= cache.wholeEveryS * 1000;
-    const run = (whole ? readWhole(connection, params, cache, m) : readChanges(connection, params, cache, m)).finally(() => { m.inflight = null; });
+    const run = (async () => {
+        let whole = opts.whole === true || m.since == null || cache.wholeEveryS === 0 || Date.now() - m.wholeAt >= cache.wholeEveryS * 1000;
+        const signals = cache.signals.get(connection) ?? 0;
+        if (!whole && opts.role === 'deletable' && signals !== m.signalsSeen)
+            whole = !(await cache.seesDeletions(connection));
+        m.signalsSeen = signals;
+        if (whole)
+            return await readWhole(connection, params, cache, m);
+        const { events, changed } = await readChanges(connection, params, cache, m);
+        if (changed && opts.role === 'signal')
+            cache.signals.set(connection, (cache.signals.get(connection) ?? 0) + 1);
+        return events;
+    })().finally(() => { m.inflight = null; });
     m.inflight = run;
     return await run;
 }
@@ -35550,19 +35588,28 @@ async function readChanges(connection, params, cache, m) {
         m.since = null;
         throw e;
     }
+    // new to this mirror: what the overlap reads again is not a change
+    let news = false;
     for (const e of changed) {
         if (e?.id == null)
             continue;
-        if (e.trashed === true)
+        const had = m.events.get(e.id);
+        if (e.trashed === true) {
+            news ||= had != null;
             m.events.delete(e.id);
-        else
+        }
+        else {
+            news ||= had == null || had.modified !== e.modified;
             m.events.set(e.id, e);
+        }
     }
     for (const d of deleted)
-        if (d?.id != null)
+        if (d?.id != null) {
+            news ||= m.events.has(d.id);
             m.events.delete(d.id);
+        }
     m.since = serverNow(connection, startedS) ?? Math.max(m.since, latestChange(changed) ?? -Infinity);
-    return current(m);
+    return { events: current(m), changed: news };
 }
 /** The events kept, newest first as the platform returns them (then by id: one order whatever the reads). */
 function current(m) {
@@ -57921,6 +57968,18 @@ describe('[CNV] cmcConversation', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.proposedValues.filter(p => kept.has(p.item.id)).map(p => p.candidateId), ['a-18']);
     });
 
+    it('[CNVQ7] 2.121.1: askBoxOf leaves out the undated twin of a box proposed on its day, the twin asked for too', () => {
+      const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([
+        item('v1', undated(ask(14, { candidateId: 'u-14' }))), item('v2', ask(14)),
+        item('v3', undated(ask(15, { candidateId: 'u-15' })))
+      ], DOC);
+      const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askBoxOf(conv, pv('a-14')).map(p => p.candidateId), ['a-14']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askBoxOf(conv, pv('u-14')).map(p => p.candidateId), ['a-14']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askBoxOf(conv, pv('u-15')).map(p => p.candidateId), ['u-15'], 'not dated yet: as before');
+    });
+
     it('[CNVQ6] a dated grid: an ask is a part that was read; undated like any value with a proposal; one without, like a not-read box', () => {
       const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
       const q = item('q1', { kind: 'question', about: DOC, code: 'which-row-date', context: box(1) });
@@ -71392,7 +71451,8 @@ describe('[RCC] incremental reads of the alerts and items (2.120.0)', function (
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 1, 'idle: one request');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests[0].state, 'all');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests[0].includeDeletions, true);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(s.requests[0].modifiedSince <= s.clock - 60, 'a minute of overlap');
+    // the server's now is the store's clock plus the time since `sync`: a second of slack (it failed when a millisecond ticked)
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(s.requests[0].modifiedSince <= s.clock - 59, 'a minute of overlap');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(again, first);
   });
 
@@ -71526,6 +71586,51 @@ describe('[RCC] incremental reads of the alerts and items (2.120.0)', function (
     s.requests.length = 0;
     await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.readerQuota.fromRelationship(s.connection, 'coll', { nowS: t, cache: null });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.requests.length, 2, 'without a cache: as before');
+  });
+
+  it('[RCC8] 2.121.1: an access with no deletion records reads the items whole once an alert changed; idle, still one request per stream', async () => {
+    const narrow = (s, info) => {
+      // as open-pryv.io: deletion records only to an access that reads the whole account
+      const apiOne = s.connection.apiOne;
+      s.connection.apiOne = async (method, p, key) => {
+        const res = await apiOne(method, p);
+        const wholeAccount = info.type === 'personal' || (info.permissions ?? []).some(x => x.streamId === '*');
+        if (!wholeAccount && res.eventDeletions != null) res.eventDeletions = [];
+        return key != null ? res[key] : res;
+      };
+      s.connection.accessInfo = async () => { s.infos = (s.infos ?? 0) + 1; return info; };
+    };
+    const refresh = async (s, cache) => {
+      s.requests.length = 0;
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationAlerts(s.connection, 'coll', { cache });
+      const items = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(s.connection, STREAMS, { cache });
+      return { items: items.map(i => i.id).sort(), requests: s.requests.map(p => (p.modifiedSince == null ? 'whole' : 'changes')) };
+    };
+    for (const [info, wholeAfter] of [[{ type: 'app', permissions: [{ streamId: 'conv-received', level: 'contribute' }] }, true], [{ type: 'personal' }, false], [{ type: 'shared', permissions: [{ streamId: '*', level: 'read' }] }, false]]) {
+      const s = store();
+      narrow(s, info);
+      s.put(alert('a1', 1000, 'doc'));
+      s.put(item('u1', 1000, 'doc'));
+      s.put(item('m1', 1001, 'doc', 'conv-sent'));
+      sync(s);
+      const cache = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.createReadCache();
+      await refresh(s, cache);
+      // idle: one request per stream, access-info never asked
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await refresh(s, cache), { items: ['m1', 'u1'], requests: ['changes', 'changes'] });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.infos ?? 0, 0);
+      // the contact re-proposes the box (deletes the undated candidate, writes the dated one) and posts its alert
+      s.trash('u1'); s.delete('u1');
+      s.put(item('k1', 1002, 'doc'));
+      s.put(alert('a2', 1002, 'doc'));
+      sync(s);
+      const after = await refresh(s, cache);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(after.items, ['k1', 'm1'], `${info.type}: the deleted item is gone`);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(after.requests, wholeAfter ? ['changes', 'whole'] : ['changes', 'changes'], info.type);
+      // idle again: one request per stream, access-info asked once in all
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(await refresh(s, cache), { items: ['k1', 'm1'], requests: ['changes', 'changes'] });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(s.infos, 1);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((await refresh(s, cache)).items, (await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(s.connection, STREAMS)).map(i => i.id).sort());
+    }
   });
 
   describe('[RCP] on the platform', function () {
