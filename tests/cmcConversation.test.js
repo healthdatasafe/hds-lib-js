@@ -1543,18 +1543,23 @@ describe('[CNV] cmcConversation', function () {
     const notRead = (column) => ({ kind: 'proposed-value', about: DOC, candidateId: 'n-' + column, printed: { label: String(column) }, ...box(column), status: 'unmapped', reason: 'not-read', extraction: X });
     const item = (id, content, created = 10) => ({ id, kind: content.kind, about: DOC, direction: content.kind === 'answer' ? 'sent' : 'received', content, created, modified: created, time: created });
 
-    it('[CNVST1] a stamp: check or ask stamp-differs, never clear, its id as written, never yellow; stamp-differs on an ask with its proposal and box', () => {
+    it('[CNVST1] a stamp: check or ask stamp-differs, never clear, its id as written, yellow as any other (4.79.0); stamp-differs on an ask with its proposal and box', () => {
       assert.strictEqual(cv.REASON_STAMP_DIFFERS, 'stamp-differs');
       assert.strictEqual(cv.STAMP_ITEM_KEY, 'fertility-cycles-chart-stamp');
+      assert.deepStrictEqual(cv.STAMPS_PER_RELATIONSHIP, ['yellow', 'yellow-baby']);
+      assert.strictEqual(cv.STAMPS_NEVER_PROPOSED, cv.STAMPS_PER_RELATIONSHIP, 'deprecated alias');
       assert.ok(cv.isStamp(stamp(14)) && !cv.isStamp(value(14)) && !cv.isStamp(null));
       assert.deepStrictEqual(cv.checkConversationItem(stamp(14)), []);
       assert.deepStrictEqual(cv.checkConversationItem(stamp(14, 'white-baby')), []);
+      assert.deepStrictEqual(cv.checkConversationItem(stamp(14, 'yellow')), [], '4.79.0: a yellow stamp as any other');
+      assert.deepStrictEqual(cv.checkConversationItem(stamp(14, 'yellow-baby')), []);
+      assert.deepStrictEqual(cv.checkConversationItem(differs(stamp(14, 'yellow'))), []);
       assert.deepStrictEqual(cv.checkConversationItem(differs(stamp(14))), []);
       assert.deepStrictEqual(cv.checkConversationItem(differs(value(14))), []);
       const { grid: _g, ...noGrid } = stamp(14);
       const { proposal: _p, ...noProposal } = differs(value(14));
       const bad = [
-        stamp(14, 'green', { status: 'clear' }), stamp(14, 'yellow'), stamp(14, 'yellow-baby'), stamp(14, 'green', { printed: { label: '14', value: 'red' } }),
+        stamp(14, 'green', { status: 'clear' }), stamp(14, 'yellow', { status: 'clear' }), stamp(14, 'green', { printed: { label: '14', value: 'red' } }),
         stamp(14, 'green', { printed: { label: '14' } }), noGrid, stamp(14, 'green', { anchor: { eventId: DOC, attachmentId: 'att1', page: 1 } }),
         stamp(14, 'green', { status: 'ask', reason: 'marked-unsure' }), stamp(14, 'green', { status: 'unmapped', reason: 'not-read' }),
         { ...value(14), reason: 'stamp-differs' }, noProposal
@@ -1578,7 +1583,19 @@ describe('[CNV] cmcConversation', function () {
       assert.deepStrictEqual(res.created.map(c => c.candidateId), ['c-14', 's-14', 'c-15', 's-15', 's-16', 'n-17', 's-17']);
     });
 
-    it('[CNVST3] confirmable alone only once shown; never clear, never yellow; a stamp-differs box confirmed whole, corrected one part at a time', () => {
+    it('[CNVST2Y] (4.79.0) a yellow stamp is written only with the relationship\'s stampsYellow; refused naming no box and no colour', async () => {
+      const { person, streams } = await setup();
+      for (const batch of [[stamp(14, 'yellow')], [value(15), differs(stamp(15, 'yellow-baby'))]]) {
+        await assert.rejects(cv.writeProposedValues(person, streams, DOC, batch), (e) => e.innerObject?.reason === 'stamp-not-on' && !/yellow|\b1[45]\b|box/.test(e.message), JSON.stringify(batch.map(b => b.candidateId)));
+        await assert.rejects(cv.writeProposedValues(person, streams, DOC, batch, { stampsYellow: false }), (e) => e.innerObject?.reason === 'stamp-not-on');
+      }
+      const res = await cv.writeProposedValues(person, streams, DOC, [stamp(14, 'yellow'), differs(value(15)), differs(stamp(15, 'yellow-baby')), stamp(16)], { stampsYellow: true });
+      assert.deepStrictEqual(res.created.map(c => c.candidateId), ['s-14', 'c-15', 's-15', 's-16']);
+      const other = await cv.writeProposedValues(person, streams, DOC, [stamp(17, 'red')]);
+      assert.deepStrictEqual(other.created.map(c => c.candidateId), ['s-17'], 'other stamps need no setting');
+    });
+
+    it('[CNVST3] confirmable alone only once shown; never clear, yellow as any other (4.79.0); a stamp-differs box confirmed whole, corrected one part at a time', () => {
       const conv = cv.conversationOf([
         item('v1', value(14)), item('v2', stamp(14)), item('v3', differs(value(15))), item('v4', differs(stamp(15, 'red'))),
         item('v5', stamp(16, 'green', { status: 'clear' })), item('v6', stamp(17, 'yellow'))
@@ -1586,7 +1603,8 @@ describe('[CNV] cmcConversation', function () {
       const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
       assert.strictEqual(cv.proposalRefusal(pv('s-14'), ENGINES), null);
       assert.strictEqual(cv.proposalRefusal(pv('s-16'), ENGINES), 'status', 'a stamp is never clear');
-      assert.strictEqual(cv.proposalRefusal(pv('s-17'), ENGINES), 'status', 'a contact never proposes yellow');
+      assert.strictEqual(cv.proposalRefusal(pv('s-17'), ENGINES), null, '4.79.0: a yellow stamp is confirmable as any other');
+      assert.deepStrictEqual(cv.stampsNotShown(conv, ['s-17'], []), ['s-17'], 'and confirmed only once shown, as any stamp');
       assert.strictEqual(cv.proposalRefusal(pv('s-15'), ENGINES), 'status');
       assert.strictEqual(cv.proposalRefusal(pv('s-15'), ENGINES, { ask: true }), null);
       assert.deepStrictEqual(cv.stampsNotShown(conv, ['c-14', 's-14', 's-15'], ['s-15']), ['s-14']);

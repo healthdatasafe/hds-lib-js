@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [2.123.0] - 2026-12-08
+
+### Changed (plan 128 D116, data-model 4.79.0: a yellow stamp proposed as any other, per relationship)
+
+- **A `yellow` or `yellow-baby` stamp is confirmable as any other.** `proposalRefusal` no longer returns `status` for it, and
+  `checkConversationItem` no longer refuses it: it is shown, and confirmed only once shown (`stampsShown`), as any stamp. Her
+  app reads no setting. Reverses 2.122.0's refusal.
+- **The per-relationship switch, on the writer's side: `writeProposedValues(conn, streams, about, contents, { stampsYellow })`.**
+  A contact proposes them only in a relationship where it turned them on (data-model 4.79.0, a setting of the contact, not on
+  the wire). Without `stampsYellow: true`, a batch holding one is refused `stamp-not-on`, with an error that names no box and
+  no colour (a log of it never tells a day); the writer leaves such stamps out before it calls. Other stamps need no setting.
+- **`STAMPS_PER_RELATIONSHIP`** (`yellow`, `yellow-baby`). `STAMPS_NEVER_PROPOSED` stays as a deprecated alias of it.
+
 ## [2.122.0] - 2026-12-08
 
 ### Added (plan 128 D97, data-model 4.78.0: a box's stamp, proposed by a contact; reason `stamp-differs`)
