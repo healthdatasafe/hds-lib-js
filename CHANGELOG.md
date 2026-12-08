@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [2.122.0] - 2026-12-08
+
+### Added (plan 128 D97, data-model 4.78.0: a box's stamp, proposed by a contact; reason `stamp-differs`)
+
+- **`cmcConversation.REASON_STAMP_DIFFERS`** (`stamp-differs`), **`STAMP_ITEM_KEY`** (`fertility-cycles-chart-stamp`),
+  **`STAMPS_NEVER_PROPOSED`** (`yellow`, `yellow-baby`), **`isStamp(content)`**, **`stampsNotShown(conv, ids, stampsShown)`**.
+- **`acceptProposedValues(…, { stampsShown })`**: her app never confirms a stamp it does not show. A stamp is written (confirm
+  or correct) only when the caller names it in `stampsShown` (shown with its colour and its box's crop in the act answered);
+  otherwise refused `stamp-not-shown` and the rest written, so a row's or a day's confirm of the codes never covers one.
+  **`handOverProposedValues`** and **`handOverRefusal`** take `stampsShown` the same way (a professional's chart check).
+- **A box asked `stamp-differs` is confirmed whole**: `askCoverRefusal(conv, ids, { action: 'confirm' })` returns
+  `not-whole-box` unless the ids name every open part of the box; a `correct` covers one part, the others stay asked.
+  `acceptProposedValues` and `handOverProposedValues` refuse such a confirm (or a confirm mixed with a correct of the same
+  box) `not-whole-box`; `checkAnswerFor` refuses the answer. Without `action`, `askCoverRefusal` is as in 2.121.x.
+- **Writer checks** (`checkConversationItem`, `writeProposedValues`): a stamp is on a dated grid with its box, `printed.value`
+  its id, never `yellow` or `yellow-baby`, status `check` or `ask` with `stamp-differs` (never `clear`); `stamp-differs` on an
+  `ask` with its `proposal` and box; one stamp per box; `stamp-differs` on every part of a box that holds a stamp; no stamp in a
+  box asked `marked-unsure`.
+- **`proposalRefusal`**: a stamp proposed `clear`, or a yellow one, is `status` (not confirmable).
+- `gridRows`: a proposed stamp is a part that was read (`lastColumn`, `lastRead`, so the row's pre-filled day counts it), as
+  4.78.0 says; no code change, tested.
+
 ## [2.121.1] - 2026-12-08
 
 ### Fixed (plan 128: items the contact deleted stayed on partner and delegate pages)
