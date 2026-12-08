@@ -485,6 +485,36 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.ok(!JSON.stringify(add).includes('?'), 'the mark is not sent');
   });
 
+  it('[HOV5d] 2.122.0 (4.78.0): a box\'s stamp is handed over only from a screen that showed it, as an add; a stamp-differs box whole', async () => {
+    const box = (column) => ({ grid: { row: 2, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const proposal = (id) => ({ itemKey: 'fertility-cycles-chart-stamp', type: 'fertility/chart-stamp-v1', content: { method: 'creighton', stamp: id }, time: D, clientData: { hdsTimePrecision: 'day' } });
+    const stampOf = (candidateId, column, id, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId, printed: { label: String(column), value: id }, ...box(column), proposal: proposal(id), status: 'check', extraction: { ...extraction, backend: 'pixels' }, ...over });
+    const differs = { status: 'ask', reason: 'stamp-differs' };
+    const { pro, rel, her, contact, conv } = await setup([
+      ferritin('c1', 84), stampOf('s1', 3, 'green'),
+      ferritin('c2', 48, { ...box(4), printed: { label: '4', value: '48' }, ...differs }), stampOf('s2', 4, 'red', differs)
+    ]);
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const c = await conv();
+    const p = { shownAt: 1e9, engines: ENGINES };
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 's1', action: 'confirm' }, p), 'stamp-not-shown');
+    assert.strictEqual(ho.handOverRefusal(c, { candidateId: 's1', action: 'confirm' }, { ...p, stampsShown: ['s1'] }), null);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const send = (decisions, stampsShown) => ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, ...(stampsShown ? { stampsShown } : {}) });
+    const confirm = (...ids) => ids.map(candidateId => ({ candidateId, action: 'confirm' }));
+    const unseen = await send(confirm('c1', 's1'));
+    assert.deepStrictEqual([unseen.refused, unseen.sent.map(s => s.candidateId)], [[{ candidateId: 's1', reason: 'stamp-not-shown' }], ['c1']]);
+    const part = await send(confirm('c2'));
+    assert.deepStrictEqual([part.refused, part.sent], [[{ candidateId: 'c2', reason: 'not-whole-box' }], []]);
+    const shown = await send(confirm('s1'), ['s1']);
+    assert.deepStrictEqual([shown.refused, shown.sent.map(s => s.candidateId)], [[], ['s1']]);
+    const add = her.events.get(shown.sent[0].correctionId);
+    assert.deepStrictEqual([add.content.kind, add.content.itemKey, add.content.corrected.content], ['add', 'fertility-cycles-chart-stamp', { method: 'creighton', stamp: 'green' }]);
+    assert.deepStrictEqual(corrections.checkCorrection(add, { writer: true }), []);
+    const whole = await send(confirm('c2', 's2'), ['s2']);
+    assert.deepStrictEqual([whole.refused, whole.sent.map(s => s.candidateId)], [[], ['c2', 's2']]);
+  });
+
   it('[HOV6] the people a professional checks for: its inbox accepts, the latest per person, less those revoked', async () => {
     const pro = account();
     pro.streams.push({ id: ':_cmc:inbox', name: 'inbox' });

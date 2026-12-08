@@ -1529,4 +1529,127 @@ describe('[CNV] cmcConversation', function () {
       assert.ok(!atDone.includes('v2') && atDone.includes('v3'), 'one without proposal stays until she answers it; an undated one goes with its row');
     });
   });
+
+  describe('[CNV-ST] a box\'s stamp, proposed by a contact (4.78.0)', () => {
+    const X = { engine: 'hds-reader', engineVersion: '0.72.0', kbVersion: '0.4.0', backend: 'pixels' };
+    const box = (column, row = 2) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const DAY1 = Date.parse('2026-03-12T12:00:00Z') / 1000;
+    const on = (column) => ({ time: DAY1 + (column - 1) * 86400, clientData: { hdsTimePrecision: 'day' } });
+    const peakProposal = (column) => ({ itemKey: 'fertility-cycles-peak-day', type: 'activity/plain', content: null, ...on(column) });
+    const stampProposal = (column, stamp) => ({ itemKey: 'fertility-cycles-chart-stamp', type: 'fertility/chart-stamp-v1', content: { method: 'creighton', stamp }, ...on(column) });
+    const value = (column, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 'c-' + column, printed: { label: String(column), value: 'P' }, ...box(column), proposal: peakProposal(column), status: 'check', extraction: X, ...over });
+    const stamp = (column, id = 'green', over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 's-' + column, printed: { label: String(column), value: id }, ...box(column), proposal: stampProposal(column, id), status: 'check', extraction: X, ...over });
+    const differs = (part) => ({ ...part, status: 'ask', reason: 'stamp-differs' });
+    const notRead = (column) => ({ kind: 'proposed-value', about: DOC, candidateId: 'n-' + column, printed: { label: String(column) }, ...box(column), status: 'unmapped', reason: 'not-read', extraction: X });
+    const item = (id, content, created = 10) => ({ id, kind: content.kind, about: DOC, direction: content.kind === 'answer' ? 'sent' : 'received', content, created, modified: created, time: created });
+
+    it('[CNVST1] a stamp: check or ask stamp-differs, never clear, its id as written, never yellow; stamp-differs on an ask with its proposal and box', () => {
+      assert.strictEqual(cv.REASON_STAMP_DIFFERS, 'stamp-differs');
+      assert.strictEqual(cv.STAMP_ITEM_KEY, 'fertility-cycles-chart-stamp');
+      assert.ok(cv.isStamp(stamp(14)) && !cv.isStamp(value(14)) && !cv.isStamp(null));
+      assert.deepStrictEqual(cv.checkConversationItem(stamp(14)), []);
+      assert.deepStrictEqual(cv.checkConversationItem(stamp(14, 'white-baby')), []);
+      assert.deepStrictEqual(cv.checkConversationItem(differs(stamp(14))), []);
+      assert.deepStrictEqual(cv.checkConversationItem(differs(value(14))), []);
+      const { grid: _g, ...noGrid } = stamp(14);
+      const { proposal: _p, ...noProposal } = differs(value(14));
+      const bad = [
+        stamp(14, 'green', { status: 'clear' }), stamp(14, 'yellow'), stamp(14, 'yellow-baby'), stamp(14, 'green', { printed: { label: '14', value: 'red' } }),
+        stamp(14, 'green', { printed: { label: '14' } }), noGrid, stamp(14, 'green', { anchor: { eventId: DOC, attachmentId: 'att1', page: 1 } }),
+        stamp(14, 'green', { status: 'ask', reason: 'marked-unsure' }), stamp(14, 'green', { status: 'unmapped', reason: 'not-read' }),
+        { ...value(14), reason: 'stamp-differs' }, noProposal
+      ];
+      for (const b of bad) assert.notDeepEqual(cv.checkConversationItem(JSON.parse(JSON.stringify(b))), [], JSON.stringify(b));
+    });
+
+    it('[CNVST2] the batch: one stamp per box; stamp-differs on every part of a box with a stamp; none in a box marked unsure; alone or beside a not-read', async () => {
+      const { person, streams } = await setup();
+      const unsure = (part) => ({ ...part, status: 'ask', reason: 'marked-unsure', printed: { ...part.printed, value: part.printed.value + ' ?' } });
+      for (const batch of [
+        [stamp(14), stamp(14, 'red', { candidateId: 's-14b' })],
+        [differs(stamp(14)), value(14)],
+        [differs(value(14)), stamp(14)],
+        [differs(value(14))],
+        [unsure(value(14)), differs(stamp(14))]
+      ]) {
+        await assert.rejects(cv.writeProposedValues(person, streams, DOC, batch), (e) => e.innerObject?.reason === 'invalid-item' && /box 2\/14/.test(e.message), JSON.stringify(batch.map(b => [b.candidateId, b.status, b.reason])));
+      }
+      const res = await cv.writeProposedValues(person, streams, DOC, [value(14), stamp(14), differs(value(15)), differs(stamp(15, 'red')), stamp(16, 'red'), notRead(17), stamp(17, 'red')]);
+      assert.deepStrictEqual(res.created.map(c => c.candidateId), ['c-14', 's-14', 'c-15', 's-15', 's-16', 'n-17', 's-17']);
+    });
+
+    it('[CNVST3] confirmable alone only once shown; never clear, never yellow; a stamp-differs box confirmed whole, corrected one part at a time', () => {
+      const conv = cv.conversationOf([
+        item('v1', value(14)), item('v2', stamp(14)), item('v3', differs(value(15))), item('v4', differs(stamp(15, 'red'))),
+        item('v5', stamp(16, 'green', { status: 'clear' })), item('v6', stamp(17, 'yellow'))
+      ], DOC);
+      const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
+      assert.strictEqual(cv.proposalRefusal(pv('s-14'), ENGINES), null);
+      assert.strictEqual(cv.proposalRefusal(pv('s-16'), ENGINES), 'status', 'a stamp is never clear');
+      assert.strictEqual(cv.proposalRefusal(pv('s-17'), ENGINES), 'status', 'a contact never proposes yellow');
+      assert.strictEqual(cv.proposalRefusal(pv('s-15'), ENGINES), 'status');
+      assert.strictEqual(cv.proposalRefusal(pv('s-15'), ENGINES, { ask: true }), null);
+      assert.deepStrictEqual(cv.stampsNotShown(conv, ['c-14', 's-14', 's-15'], ['s-15']), ['s-14']);
+      assert.deepStrictEqual(cv.stampsNotShown(conv, ['c-14', 's-14'], undefined), ['s-14']);
+      assert.deepStrictEqual(cv.askBoxOf(conv, pv('c-15')).map(p => p.candidateId), ['c-15', 's-15']);
+      assert.strictEqual(cv.askCoverRefusal(conv, ['c-15', 's-15'], { action: 'confirm' }), null);
+      assert.strictEqual(cv.askCoverRefusal(conv, ['s-15'], { action: 'confirm' }), 'not-whole-box');
+      assert.strictEqual(cv.askCoverRefusal(conv, ['c-15'], { action: 'confirm' }), 'not-whole-box');
+      assert.strictEqual(cv.askCoverRefusal(conv, ['s-15'], { action: 'correct' }), null);
+      assert.strictEqual(cv.askCoverRefusal(conv, ['s-15']), null, 'without the action: as 2.121.x');
+      // after a correct of one part, the other stays asked: confirmed alone
+      const after = cv.conversationOf([
+        item('v3', differs(value(15))), item('v4', differs(stamp(15, 'red'))),
+        item('a1', { kind: 'answer', inReplyTo: 'v4', about: DOC, action: 'correct', candidateIds: ['s-15'], written: [{ candidateId: 's-15', eventId: 'w1' }] }, 20)
+      ], DOC);
+      assert.strictEqual(cv.askCoverRefusal(after, ['c-15'], { action: 'confirm' }), null);
+      // answers: a confirm of part of the box is refused
+      const answer = (target, ids) => ({ kind: 'answer', inReplyTo: target, about: DOC, action: 'confirm', candidateIds: ids, written: ids.map((c, i) => ({ candidateId: c, eventId: 'w' + i })) });
+      const items = conv.proposedValues.map(p => p.item);
+      assert.deepStrictEqual(cv.checkAnswerFor(answer('v3', ['c-15', 's-15']), items[2], conv), []);
+      assert.notDeepEqual(cv.checkAnswerFor(answer('v3', ['c-15']), items[2], conv), []);
+    });
+
+    it('[CNVST4] her app writes a stamp only when the caller shows it; a row\'s confirm of the codes never covers one; a stamp-differs box whole', async () => {
+      const { person, rel: r, streams } = await setup();
+      await cv.writeProposedValues(person, streams, DOC, [value(14), stamp(14), value(15), stamp(15, 'red'), differs(value(16)), differs(stamp(16, 'red')), differs(value(17)), differs(stamp(17, 'white-baby'))]);
+      const accept = (decisions, stampsShown) => cv.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions, ...(stampsShown ? { stampsShown } : {}) });
+      const confirm = (...ids) => ids.map(candidateId => ({ candidateId, action: 'confirm' }));
+      // a row's confirm of everything, no stamp shown: the codes written, the stamps refused
+      const row = await accept(confirm('c-14', 's-14'));
+      assert.deepStrictEqual(row.refused, [{ candidateId: 's-14', reason: 'stamp-not-shown' }]);
+      assert.deepStrictEqual(row.answers.flatMap(a => a.written.map(w => w.candidateId)), ['c-14']);
+      // the strip: the stamps shown, confirmed in one act
+      const strip = await accept(confirm('s-14', 's-15'), ['s-14', 's-15']);
+      assert.deepStrictEqual(strip.refused, []);
+      const written = person.events.get(strip.answers[0].written[0].eventId);
+      assert.deepStrictEqual([written.type, written.content, written.clientData.hdsSourceGrid], ['fertility/chart-stamp-v1', { method: 'creighton', stamp: 'green' }, { row: 2, column: 14 }]);
+      // a stamp-differs box: part of it refused, whole written; its stamp shown or refused with the rest
+      assert.deepStrictEqual((await accept(confirm('c-16'))).refused, [{ candidateId: 'c-16', reason: 'not-whole-box' }]);
+      const unseen = await accept(confirm('c-16', 's-16'));
+      assert.deepStrictEqual(unseen.refused, [{ candidateId: 's-16', reason: 'stamp-not-shown' }, { candidateId: 'c-16', reason: 'not-whole-box' }]);
+      const whole = await accept(confirm('c-16', 's-16'), ['s-16']);
+      assert.deepStrictEqual([whole.refused, whole.answers.map(a => a.written.map(w => w.candidateId))], [[], [['c-16', 's-16']]]);
+      // correct the stamp, then confirm the writing alone; a confirm with a correct of the same box is refused
+      const mixed = await accept([{ candidateId: 'c-17', action: 'confirm' }, { candidateId: 's-17', action: 'correct', correction: stampProposal(17, 'green') }], ['s-17']);
+      assert.deepStrictEqual(mixed.refused.map(x => x.reason), ['not-whole-box', 'not-whole-box']);
+      const corrected = await accept([{ candidateId: 's-17', action: 'correct', correction: stampProposal(17, 'green') }], ['s-17']);
+      const fixed = person.events.get(corrected.answers[0].written[0].eventId);
+      assert.deepStrictEqual([fixed.content.stamp, fixed.clientData.hdsExtraction.corrected], ['green', true]);
+      assert.deepStrictEqual((await accept(confirm('c-17'))).refused, []);
+      const conv = cv.conversationOf(await cv.listConversationItems(person, streams, { about: DOC }), DOC);
+      assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.state]), [
+        ['c-14', 'confirmed'], ['s-14', 'confirmed'], ['c-15', 'open'], ['s-15', 'confirmed'], ['c-16', 'confirmed'], ['s-16', 'confirmed'], ['c-17', 'confirmed'], ['s-17', 'corrected']
+      ]);
+    });
+
+    it('[CNVST5] a stamp is a part that was read: the row\'s last column and its pre-filled day count it', () => {
+      const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
+      const q = item('q1', { kind: 'question', about: DOC, code: 'which-row-date', context: box(1) });
+      const rows = cv.gridRows(cv.conversationOf([q, item('v1', undated(value(3))), item('v2', undated(stamp(9)))], DOC));
+      assert.deepStrictEqual([rows[0].lastColumn, rows[0].lastRead], [9, true]);
+      const beside = cv.gridRows(cv.conversationOf([q, item('v1', undated(value(3))), item('v2', notRead(9)), item('v3', undated(stamp(9)))], DOC));
+      assert.deepStrictEqual([beside[0].lastColumn, beside[0].lastRead], [9, true]);
+    });
+  });
 });

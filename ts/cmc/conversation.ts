@@ -92,6 +92,26 @@ export const REASON_NOT_READ = 'not-read';
 export const STATUS_ASK = 'ask';
 /** `proposed-value.reason` (4.77.0), with status `ask` only: the writer marked it unsure (a "?" in the box). */
 export const REASON_MARKED_UNSURE = 'marked-unsure';
+/**
+ * `proposed-value.reason` (4.78.0), with status `ask` only: the stamp the contact saw in a box of a dated grid and the box's
+ * writing differ. Every part of the box, the stamp included, is an `ask` with this reason and its `proposal`; a `confirm`
+ * names every open part of the box (`askCoverRefusal` with `action: 'confirm'`), a `correct` one part, the others stay asked.
+ */
+export const REASON_STAMP_DIFFERS = 'stamp-differs';
+/**
+ * 4.78.0: the item of a box's stamp (sticker) a contact may propose on a dated grid (CONVERSATION.md § A dated grid, A box's
+ * stamp; MENSTRUAL-CYCLE.md § Charted stamp). Status `check` (never `clear`) or `ask` with `stamp-differs`. Her app never
+ * confirms or corrects one it did not show her (its colour and the box's crop): `acceptProposedValues` and
+ * `handOverProposedValues` refuse it (`stamp-not-shown`) unless the caller names it in `stampsShown`.
+ */
+export const STAMP_ITEM_KEY = 'fertility-cycles-chart-stamp';
+/** 4.78.0: the stamps a contact never proposes (on the instructor's instruction only). */
+export const STAMPS_NEVER_PROPOSED: readonly string[] = ['yellow', 'yellow-baby'];
+
+/** 4.78.0: a proposed value (its content) that proposes a box's stamp. */
+export function isStamp (content: Record<string, any> | null | undefined): boolean {
+  return content?.proposal?.itemKey === STAMP_ITEM_KEY;
+}
 
 /** The options of `which-specimen`, registered in CONVERSATION.md § Specimen codes (4.26.0), with their labels. */
 export const SPECIMEN_CODES: Readonly<Record<string, Record<'en' | 'fr' | 'es', string> & localizableText>> = {
@@ -231,15 +251,32 @@ export function askBoxOf (conv: DocumentConversation, pv: ProposedValueView): Pr
 /**
  * 4.77.0: whether `candidateIds` may be covered by one `confirm` or `correct` (`correct`: one candidate). With no `ask` among
  * them: yes. With one: every candidate is an `ask` of that one box (outside a grid, exactly one), each with a `proposal`.
+ *
+ * 2.122.0 (4.78.0): with `opts.action` `confirm`, a box asked `stamp-differs` is confirmed whole: `not-whole-box` unless
+ * `candidateIds` name every open part of it (`askBoxOf`); a `correct` covers one part, the others stay asked. Without
+ * `opts.action`, as before (the caller checks the confirm apart).
  */
-export function askCoverRefusal (conv: DocumentConversation, candidateIds: readonly string[]): 'ask-not-alone' | 'no-proposal' | null {
+export function askCoverRefusal (conv: DocumentConversation, candidateIds: readonly string[], opts: { action?: string } = {}): 'ask-not-alone' | 'no-proposal' | 'not-whole-box' | null {
   const pvs = candidateIds.map(id => conv.proposedValues.find(p => p.candidateId === id));
   if (!pvs.some(p => p != null && isAsk(p.item.content))) return null;
   if (pvs.some(p => p == null || !isAsk(p.item.content))) return 'ask-not-alone';
   const key = boxKeyOf(pvs[0]!.item.content);
   if (key == null ? pvs.length !== 1 : pvs.some(p => boxKeyOf(p!.item.content) !== key)) return 'ask-not-alone';
   if (pvs.some(p => p!.item.content.proposal == null)) return 'no-proposal';
+  if (opts?.action === 'confirm' && pvs.some(p => p!.item.content.reason === REASON_STAMP_DIFFERS)) {
+    const named = new Set(candidateIds);
+    if (askBoxOf(conv, pvs[0]!).some(p => p.state === 'open' && !named.has(p.candidateId))) return 'not-whole-box';
+  }
   return null;
+}
+
+/**
+ * 2.122.0 (4.78.0): the candidates among `candidateIds` that propose a stamp and are not in `stampsShown` (the stamps her app
+ * showed her, each with its colour and its box's crop): a `confirm` or `correct` never covers them. In the order given.
+ */
+export function stampsNotShown (conv: DocumentConversation, candidateIds: readonly string[], stampsShown: readonly string[] | null | undefined): string[] {
+  const shown = new Set(stampsShown ?? []);
+  return candidateIds.filter(id => !shown.has(id) && isStamp(conv.proposedValues.find(p => p.candidateId === id)?.item.content));
 }
 
 /**
@@ -1119,6 +1156,19 @@ export function checkConversationItem (content: Record<string, any>): string[] {
       if (c.grid != null && c.anchor?.bbox == null) issues.push('proposed-value ask: on a dated grid, anchor with its bbox is required');
     }
     if (c.reason === REASON_MARKED_UNSURE && c.status !== STATUS_ASK) issues.push('proposed-value marked-unsure: status is ask');
+    // 4.78.0: a box whose stamp and writing differ, and a box's stamp
+    if (c.reason === REASON_STAMP_DIFFERS) {
+      if (c.status !== STATUS_ASK) issues.push('proposed-value stamp-differs: status is ask');
+      if (c.grid == null || c.anchor?.bbox == null) issues.push('proposed-value stamp-differs: grid and anchor with its bbox are required');
+      if (c.proposal == null) issues.push('proposed-value stamp-differs: proposal is required');
+    }
+    if (isStamp(c)) {
+      const stamp = c.proposal?.content?.stamp;
+      if (c.grid == null || c.anchor?.bbox == null) issues.push('proposed-value stamp: on a dated grid, grid and anchor with its bbox are required');
+      if (typeof stamp !== 'string' || c.printed?.value !== stamp) issues.push('proposed-value stamp: printed.value is the stamp\'s id (proposal.content.stamp)');
+      if (STAMPS_NEVER_PROPOSED.includes(stamp)) issues.push(`proposed-value stamp: ${stamp} is never proposed (on the instructor's instruction only)`);
+      if (!(c.status === 'check' || (c.status === STATUS_ASK && c.reason === REASON_STAMP_DIFFERS))) issues.push('proposed-value stamp: status check, or ask with stamp-differs (never clear)');
+    }
     const p = c.proposal;
     if (p?.time != null && p.clientData?.hdsTimePrecision == null) issues.push('proposed-value: proposal with time needs clientData.hdsTimePrecision');
     if (p?.clientData?.hdsTimePrecision === 'unknown' && c.replaces == null) issues.push('proposed-value: hdsTimePrecision unknown only on a re-proposal (replaces)');
@@ -1204,9 +1254,10 @@ export function checkAnswerFor (content: Record<string, any>, target: Conversati
     }
     // 4.77.0: a confirm or correct that covers an ask names the asks of one box only, each with a proposal
     if (c.action === 'confirm' || c.action === 'correct') {
-      const refusal = askCoverRefusal(conv, ids);
+      const refusal = askCoverRefusal(conv, ids, { action: c.action });
       if (refusal === 'ask-not-alone') issues.push(`answer ${c.action}: an ask is answered with the asks of its own box only (4.77.0)`);
       if (refusal === 'no-proposal') issues.push(`answer ${c.action}: an ask without proposal is never confirmed or corrected (4.77.0)`);
+      if (refusal === 'not-whole-box') issues.push(`answer ${c.action}: a box whose stamp and writing differ is confirmed whole, every open part named (4.78.0)`);
     }
   } else {
     issues.push('answer: the target is not a question, a proposed value or a proposed document');
@@ -1254,6 +1305,9 @@ export function checkValueProposal (p: { itemKey?: string; type?: string; conten
  *
  * An `ask` (4.77.0) is `status` unless `opts.ask` is true: only the card that asks its one box passes it (never a row's, a
  * day's or a batch's confirm, never an automatic answer); with it, an `ask` without `proposal` is `no-proposal`.
+ *
+ * A box's stamp (2.122.0, 4.78.0) proposed `clear`, or `yellow` / `yellow-baby`, is `status`. A stamp that passes is still
+ * confirmed only from an act that showed it (`stampsShown` of `acceptProposedValues`).
  */
 export function proposalRefusal (pv: ProposedValueView, engines: readonly string[], opts: { ask?: boolean } = {}): ProposalRefusal | null {
   if (pv.state === 'replaced') return 'replaced';
@@ -1261,6 +1315,8 @@ export function proposalRefusal (pv: ProposedValueView, engines: readonly string
   if (pv.state !== 'open' && pv.state !== 'skipped' && pv.state !== 'duplicate') return 'answered';
   const c = pv.item.content;
   if (c.status === STATUS_ASK ? opts?.ask !== true : !CONFIRMABLE_STATUSES.includes(c.status)) return 'status';
+  // 4.78.0: a stamp is never `clear` (never confirmed with the written values), and never a yellow one
+  if (isStamp(c) && (c.status === 'clear' || STAMPS_NEVER_PROPOSED.includes(c.proposal?.content?.stamp))) return 'status';
   const issue = checkValueProposal(c.proposal);
   if (issue != null) return issue;
   const comparator = c.proposal.clientData?.hdsComparator;
@@ -1790,7 +1846,10 @@ export interface GridRow {
   state: GridRowState;
   /** The column of the box her day is asked for. */
   askedColumn: number | null;
-  /** The highest column among the row's proposed values (not replaced), any state; and whether a part of that box was read. */
+  /**
+   * The highest column among the row's proposed values (not replaced), any state; and whether a part of that box was read (an
+   * `ask` is one, 4.77.0, and so is a stamp the contact proposed, 4.78.0; a stamp it does not propose is not on the wire).
+   */
   lastColumn: number | null;
   lastRead: boolean;
   /** Her day for the asked box (`YYYY-MM-DD`), from her latest `confirm` that counts. */
@@ -2030,8 +2089,12 @@ export interface AnswerWritten {
   written: Array<{ candidateId: string; eventId: string }>;
 }
 
-/** `ask-not-alone` (2.121.0, data-model 4.77.0): an `ask` among decisions of another box or another kind. */
-export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'identity-not-confirmed' | 'no-date' | 'no-correction' | 'ask-not-alone';
+/**
+ * `ask-not-alone` (2.121.0, data-model 4.77.0): an `ask` among decisions of another box or another kind. 2.122.0 (4.78.0):
+ * `stamp-not-shown`, a stamp the caller did not name in `stampsShown`; `not-whole-box`, a confirm of a box asked
+ * `stamp-differs` that does not name every open part of it.
+ */
+export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'identity-not-confirmed' | 'no-date' | 'no-correction' | 'ask-not-alone' | 'stamp-not-shown' | 'not-whole-box';
 
 /**
  * Her app writes the values she confirmed or corrected (§ Writing a value, R3, R9), then the answers, then their
@@ -2050,6 +2113,11 @@ export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-sin
  * exactly one), with its `proposal`: her answer on its own card. Among other decisions each `ask` is refused
  * `ask-not-alone` and the rest is written; without `proposal` it is refused `no-proposal`.
  *
+ * A box's stamp (2.122.0, data-model 4.78.0) is written only when the caller names it in `stampsShown`: the stamps her app
+ * showed her, each with its colour and its box's crop, in the act this call answers. Any other is refused `stamp-not-shown`
+ * (a row's or a day's confirm of the codes never covers one) and the rest is written. A box asked `stamp-differs` is
+ * confirmed whole: confirm decisions that leave one of its open parts out are refused `not-whole-box` (all its decisions).
+ *
  * In a managed session (data-model 4.63.0, the connection is an account delegate's), `actingAs.role` is required: each
  * value is written `confirmedBy: 'delegate'` with `hdsCuration` `confirm` (the role, the delegate's access id); without
  * a role it throws `managed-session` and writes nothing. `actingAs` on her own access throws `not-delegated`: nobody
@@ -2058,7 +2126,7 @@ export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-sin
 export async function acceptProposedValues (
   connection: pryv.Connection,
   rel: ConversationRelationship,
-  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; note?: string; actingAs?: { role: ProfessionalRole } }
+  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; note?: string; actingAs?: { role: ProfessionalRole }; stampsShown?: readonly string[] }
 ): Promise<{ answers: AnswerWritten[]; refused: Array<{ candidateId: string; reason: AcceptRefusal }> }> {
   const { streams, collectorStreamId } = await personSide(connection, rel, 'acceptProposedValues');
   if (typeof params?.shownAt !== 'number') throw new HDSLibError('acceptProposedValues: shownAt is required');
@@ -2073,13 +2141,21 @@ export async function acceptProposedValues (
   const read = async (): Promise<DocumentConversation> => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
   let conv = await read();
   const refused: Array<{ candidateId: string; reason: AcceptRefusal }> = [];
+  // 4.78.0: a stamp is confirmed or corrected only from an act that showed it
+  const unseen = new Set(stampsNotShown(conv, decisions.map(d => d.candidateId), params.stampsShown));
+  for (const d of decisions) if (unseen.has(d.candidateId)) refused.push({ candidateId: d.candidateId, reason: 'stamp-not-shown' });
+  decisions = decisions.filter(d => !unseen.has(d.candidateId));
   // 4.77.0: an `ask` is confirmed with the asks of its own box only, never in a batch: mixed with anything else, the asks
   // are refused (`ask-not-alone`) and the rest is written
   const asks = decisions.filter(d => { const pv = conv.proposedValues.find(p => p.candidateId === d.candidateId); return pv != null && isAsk(pv.item.content); });
   const askAllowed = new Set<string>();
   if (asks.length > 0) {
-    if (askCoverRefusal(conv, decisions.map(d => d.candidateId)) === 'ask-not-alone') {
-      for (const d of asks) refused.push({ candidateId: d.candidateId, reason: 'ask-not-alone' });
+    const confirms = decisions.filter(d => d.action === 'confirm').map(d => d.candidateId);
+    const alone = askCoverRefusal(conv, decisions.map(d => d.candidateId)) === 'ask-not-alone';
+    // 4.78.0: a box asked stamp-differs is confirmed whole
+    const whole = alone || confirms.length === 0 || askCoverRefusal(conv, confirms, { action: 'confirm' }) !== 'not-whole-box';
+    if (alone || !whole) {
+      for (const d of asks) refused.push({ candidateId: d.candidateId, reason: alone ? 'ask-not-alone' : 'not-whole-box' });
       decisions = decisions.filter(d => !asks.includes(d));
     } else for (const d of asks) askAllowed.add(d.candidateId);
   }
@@ -3110,6 +3186,8 @@ export interface ProposedValuesWritten {
  * `proposed-values` alert for the batch (`count`: created + updated). A candidate her app wrote is never proposed
  * again, also once its proposed value was deleted (R5, from her answers); a document she answered `not-mine` is refused.
  * 4.77.0: the items of one box in the batch are all `ask` when one is, and an `ask` without `proposal` is alone in its box.
+ * 4.78.0: one stamp per box of the batch; `stamp-differs` only in a box with a stamp, on every part of it; no stamp in a box
+ * asked `marked-unsure`.
  */
 export async function writeProposedValues (personConnection: pryv.Connection, streams: ConversationStreams, about: string, contents: Array<Record<string, any>>): Promise<ProposedValuesWritten> {
   const conv = conversationOf(await listConversationItems(personConnection, streams, { about }), about);
@@ -3176,8 +3254,15 @@ export async function writeProposedValues (personConnection: pryv.Connection, st
     if (key != null) boxes.set(key, [...(boxes.get(key) ?? []), c]);
   }
   for (const parts of boxes.values()) {
-    if (!parts.some(isAsk)) continue;
     const where = `box ${parts[0].grid.row}/${parts[0].grid.column}`;
+    // 4.78.0: one stamp per box; stamp-differs only in a box that holds one, every part of it; none in a box marked unsure
+    const stamps = parts.filter(isStamp);
+    if (stamps.length > 1) issues.push(`${where}: one stamp per box`);
+    if (parts.some(p => p.reason === REASON_STAMP_DIFFERS) && (stamps.length === 0 || !parts.every(p => isAsk(p) && p.reason === REASON_STAMP_DIFFERS))) {
+      issues.push(`${where}: stamp-differs only in a box with a stamp, every part of it asked stamp-differs`);
+    }
+    if (stamps.length > 0 && parts.some(p => p.reason === REASON_MARKED_UNSURE)) issues.push(`${where}: a box asked marked-unsure carries no stamp`);
+    if (!parts.some(isAsk)) continue;
     if (!parts.every(isAsk)) issues.push(`${where}: a box with an ask is asked whole (no check, clear or not-read beside it)`);
     if (parts.length > 1 && parts.some(p => isAsk(p) && p.proposal == null)) issues.push(`${where}: an ask without proposal is alone in its box`);
   }

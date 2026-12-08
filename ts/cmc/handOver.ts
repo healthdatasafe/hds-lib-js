@@ -27,7 +27,7 @@ import type { CorrectionLike, ProfessionalRole } from '../HDSModel/corrections.t
 import { isCorrectionStreamId } from './correctionIds.ts';
 import {
   CONFIRMABLE_STATUSES, answerProposedValues, answeredDateOf, askCoverRefusal, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows,
-  holdsProposedValue, isAsk, listConversationItems, onComparedDay, proposalRefusal
+  holdsProposedValue, isAsk, isStamp, listConversationItems, onComparedDay, proposalRefusal, stampsNotShown
 } from './conversation.ts';
 import { CURATION_KEY } from './curation.ts';
 import type { Curation } from './curation.ts';
@@ -155,7 +155,8 @@ export async function requestedRelationshipsOf (connection: pryv.Connection, cmc
 
 // ---- the values (pure) ---- //
 
-export type HandOverRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'no-date' | 'no-correction' | 'invalid-correction' | 'ask-not-alone';
+/** 2.122.0 (data-model 4.78.0): `stamp-not-shown` and `not-whole-box`, as `acceptProposedValues`. */
+export type HandOverRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'no-date' | 'no-correction' | 'invalid-correction' | 'ask-not-alone' | 'stamp-not-shown' | 'not-whole-box';
 
 const CORRECTED_CLIENT_DATA = ['hdsComparator', 'hdsBasis'];
 
@@ -164,11 +165,14 @@ const CORRECTED_CLIENT_DATA = ['hdsComparator', 'hdsBasis'];
  * identity gate: the professional bound the picture to her before sharing it, and answers `is-this-yours` with `skip`.
  * Null when it can (pure). An `ask` (2.121.0, data-model 4.77.0) is `status` unless `params.ask` (the decisions of the call
  * are the asks of its one box: `askCoverRefusal`, as `handOverProposedValues` checks), and `no-proposal` without one.
+ * A box's stamp (2.122.0, 4.78.0) is `stamp-not-shown` unless `params.stampsShown` names it: the professional's screen showed
+ * that stamp (its colour) with its box's crop.
  */
-export function handOverRefusal (conv: DocumentConversation, decision: Decision, params: { shownAt: number; engines: readonly string[]; ask?: boolean }): HandOverRefusal | null {
+export function handOverRefusal (conv: DocumentConversation, decision: Decision, params: { shownAt: number; engines: readonly string[]; ask?: boolean; stampsShown?: readonly string[] }): HandOverRefusal | null {
   const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
   if (pv == null) return 'unknown-candidate';
   if (pv.item.modified > params.shownAt) return 'changed-since-shown';
+  if (isStamp(pv.item.content) && !(params.stampsShown ?? []).includes(pv.candidateId)) return 'stamp-not-shown';
   if (conv.identity === 'not-mine') return 'not-mine';
   const refusal = proposalRefusal(pv, params.engines, { ask: params.ask === true });
   if (refusal != null) return refusal;
@@ -580,7 +584,7 @@ export interface HandOverTarget {
 export async function handOverProposedValues (
   readerConnection: pryv.Connection | null,
   readerRel: ConversationRelationship | null,
-  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget; source?: HandOverSource | null; entries?: EnteredValue[]; conversation?: DocumentConversation | null }
+  params: { about: string; decisions: Decision[]; shownAt: number; engines: readonly string[]; to: HandOverTarget; source?: HandOverSource | null; entries?: EnteredValue[]; conversation?: DocumentConversation | null; stampsShown?: readonly string[] }
 ): Promise<{ answer: AnswerWritten | null; refused: Array<{ candidateId: string; reason: HandOverRefusal | EnteredRefusal }>; sent: Array<{ candidateId: string; correctionId: string }> }> {
   const given = params?.conversation ?? null;
   if (given != null && given.about !== params.about) throw new HDSLibError('handOverProposedValues: the conversation is not about this document', { reason: 'bad-request' });
@@ -619,12 +623,22 @@ export async function handOverProposedValues (
       refused.push({ candidateId: entry.candidateId, reason: 'invalid-correction' });
     }
   }
-  // 2.121.0 (4.77.0): an ask is handed over only with the asks of its own box, as her own app writes it
-  const decisionIds = (params.decisions ?? []).map(d => d.candidateId);
+  // 2.122.0 (4.78.0): a stamp only from a screen that showed it
+  const unseen = new Set(stampsNotShown(conv, (params.decisions ?? []).map(d => d.candidateId), params.stampsShown));
+  const decisions = (params.decisions ?? []).filter(d => {
+    if (unseen.has(d.candidateId)) refused.push({ candidateId: d.candidateId, reason: 'stamp-not-shown' });
+    return !unseen.has(d.candidateId);
+  });
+  // 2.121.0 (4.77.0): an ask is handed over only with the asks of its own box, as her own app writes it; 2.122.0 (4.78.0):
+  // a box asked stamp-differs, whole
+  const decisionIds = decisions.map(d => d.candidateId);
   const askIds = new Set(decisionIds.filter(id => { const pv = conv.proposedValues.find(p => p.candidateId === id); return pv != null && isAsk(pv.item.content); }));
-  const asksAlone = askIds.size > 0 && askCoverRefusal(conv, decisionIds) !== 'ask-not-alone';
-  for (const decision of params.decisions ?? []) {
-    if (askIds.has(decision.candidateId) && !asksAlone) { refused.push({ candidateId: decision.candidateId, reason: 'ask-not-alone' }); continue; }
+  const confirms = decisions.filter(d => d.action === 'confirm').map(d => d.candidateId);
+  const askAlone = askIds.size > 0 && askCoverRefusal(conv, decisionIds) !== 'ask-not-alone';
+  const askWhole = confirms.length === 0 || askCoverRefusal(conv, confirms, { action: 'confirm' }) !== 'not-whole-box';
+  const asksAlone = askAlone && askWhole;
+  for (const decision of decisions) {
+    if (askIds.has(decision.candidateId) && !asksAlone) { refused.push({ candidateId: decision.candidateId, reason: askAlone ? 'not-whole-box' : 'ask-not-alone' }); continue; }
     const reason = handOverRefusal(conv, decision, { ...params, ask: asksAlone });
     if (reason != null) { refused.push({ candidateId: decision.candidateId, reason }); continue; }
     const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId)!;
