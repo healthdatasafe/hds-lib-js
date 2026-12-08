@@ -60,7 +60,8 @@ describe('[RCC] incremental reads of the alerts and items (2.120.0)', function (
     assert.strictEqual(s.requests.length, 1, 'idle: one request');
     assert.strictEqual(s.requests[0].state, 'all');
     assert.strictEqual(s.requests[0].includeDeletions, true);
-    assert.ok(s.requests[0].modifiedSince <= s.clock - 60, 'a minute of overlap');
+    // the server's now is the store's clock plus the time since `sync`: a second of slack (it failed when a millisecond ticked)
+    assert.ok(s.requests[0].modifiedSince <= s.clock - 59, 'a minute of overlap');
     assert.deepStrictEqual(again, first);
   });
 
