@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [2.121.1] - 2026-12-08
+
+### Fixed (plan 128: items the contact deleted stayed on partner and delegate pages)
+
+- **Incremental reads (`createReadCache`) under an access that reads only part of the account.** The platform sends deletion
+  records only to an access that reads the whole account (personal, or `*`); 2.120.0 assumed items were deleted only by her own
+  access, but the contact deletes them too (the undated candidate when a row is dated, the superseded ones, R10 at `done`). Under a
+  partner's app or a delegate, those items stayed until the hourly whole read or a reload. Now a read of the items is whole once a
+  read of the conversation alerts through the same cache (`listConversationAlerts`, `listDocumentAlerts`) saw a new or changed
+  alert since, when the access gets no deletion records (`access-info`, asked once per connection, only once an alert changed).
+  Every such deletion comes with an alert of the contact. A read with nothing changed stays one request per stream; a personal
+  access reads as before. Read the alerts before the items (as `useDocumentConversations` does), or the items catch up on the
+  next read.
+- **`askBoxOf`**: once a box is proposed on its day, its undated asks (the first read's) are left out, the asked one too when it is
+  one of them.
+
 ## [2.121.0] - 2026-12-07
 
 ### Added (plan 128 D110, data-model 4.77.0: a value the document marks unsure, status `ask`)

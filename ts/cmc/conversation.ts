@@ -216,14 +216,16 @@ function boxKeyOf (content: Record<string, any> | null | undefined): string | nu
 /**
  * 4.77.0: the `ask` items a `confirm` that covers `pv` may name together: the open or skipped `ask`s of its box (same
  * attachment, page and `grid`, in the conversation's order), `pv` first; outside a grid, `pv` alone. Empty when `pv` is not
- * an `ask`. Her app asks them on one card, beside the box's crop, never with another box.
+ * an `ask`. Her app asks them on one card, beside the box's crop, never with another box. 2.121.1: once the box is proposed on
+ * its day, its undated asks (the first read's, there until the contact deletes them) are left out, `pv` too when it is one.
  */
 export function askBoxOf (conv: DocumentConversation, pv: ProposedValueView): ProposedValueView[] {
   if (!isAsk(pv.item.content)) return [];
   const key = boxKeyOf(pv.item.content);
   if (key == null) return [pv];
   const others = conv.proposedValues.filter(p => p !== pv && isAsk(p.item.content) && boxKeyOf(p.item.content) === key && (p.state === 'open' || p.state === 'skipped'));
-  return [pv, ...others];
+  const box = [pv, ...others];
+  return box.some(p => typeof p.item.content.proposal?.time === 'number') ? box.filter(p => !isUndatedGridValue(p.item.content)) : box;
 }
 
 /**
@@ -693,7 +695,8 @@ export async function listConversationItems (
   opts: { about?: string; abouts?: readonly string[] } & IncrementalRead = {}
 ): Promise<ConversationItem[]> {
   const base = { streams: [streams.received, streams.sent], types: [ET_CONVERSATION] };
-  const read: IncrementalRead = { cache: opts.cache, whole: opts.whole };
+  // 2.121.1: items the contact deletes, unseen by an access with no deletion records: read whole after an alert changed
+  const read: IncrementalRead & { role: 'deletable' } = { cache: opts.cache, whole: opts.whole, role: 'deletable' };
   const wanted = opts.about == null && opts.abouts == null ? null : [...new Set([...(opts.about != null ? [opts.about] : []), ...(opts.abouts ?? [])])];
   if (wanted == null) return parseConversationItems(await readAllPages(connection, base, read), streams);
   if (wanted.length === 0) return [];
@@ -726,7 +729,7 @@ async function inBatches<T, R> (list: readonly T[], size: number, fn: (x: T) => 
 }
 
 /** Every page of an `events.get` (`readEvents`); with `cache`, only what changed since the last read. */
-async function readAllPages (connection: pryv.Connection, params: Record<string, unknown>, opts: IncrementalRead = {}): Promise<any[]> {
+async function readAllPages (connection: pryv.Connection, params: Record<string, unknown>, opts: IncrementalRead & { role?: 'signal' | 'deletable' } = {}): Promise<any[]> {
   return await readEvents(connection, params, opts);
 }
 
@@ -2973,7 +2976,7 @@ export async function listConversationAlerts (
   if (opts.modifiedSince != null) params.modifiedSince = opts.modifiedSince;
   const events = opts.limit != null
     ? await connection.apiOne('events.get', { ...params, limit: opts.limit } as any, 'events') as any[]
-    : await readAllPages(connection, params, { cache: opts.cache, whole: opts.whole });
+    : await readAllPages(connection, params, { cache: opts.cache, whole: opts.whole, role: 'signal' });
   return parseConversationAlerts(events);
 }
 
