@@ -28773,12 +28773,14 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.REASON_MARKED_UNSURE = exports.STATUS_ASK = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
+exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.STAMPS_NEVER_PROPOSED = exports.STAMP_ITEM_KEY = exports.REASON_STAMP_DIFFERS = exports.REASON_MARKED_UNSURE = exports.STATUS_ASK = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
+exports.isStamp = isStamp;
 exports.progressOf = progressOf;
 exports.holdCodeOf = holdCodeOf;
 exports.isAsk = isAsk;
 exports.askBoxOf = askBoxOf;
 exports.askCoverRefusal = askCoverRefusal;
+exports.stampsNotShown = stampsNotShown;
 exports.vouchedEnginesFor = vouchedEnginesFor;
 exports.delegateOfAccess = delegateOfAccess;
 exports.checkConversationAlertHds = checkConversationAlertHds;
@@ -28909,6 +28911,25 @@ exports.REASON_NOT_READ = 'not-read';
 exports.STATUS_ASK = 'ask';
 /** `proposed-value.reason` (4.77.0), with status `ask` only: the writer marked it unsure (a "?" in the box). */
 exports.REASON_MARKED_UNSURE = 'marked-unsure';
+/**
+ * `proposed-value.reason` (4.78.0), with status `ask` only: the stamp the contact saw in a box of a dated grid and the box's
+ * writing differ. Every part of the box, the stamp included, is an `ask` with this reason and its `proposal`; a `confirm`
+ * names every open part of the box (`askCoverRefusal` with `action: 'confirm'`), a `correct` one part, the others stay asked.
+ */
+exports.REASON_STAMP_DIFFERS = 'stamp-differs';
+/**
+ * 4.78.0: the item of a box's stamp (sticker) a contact may propose on a dated grid (CONVERSATION.md § A dated grid, A box's
+ * stamp; MENSTRUAL-CYCLE.md § Charted stamp). Status `check` (never `clear`) or `ask` with `stamp-differs`. Her app never
+ * confirms or corrects one it did not show her (its colour and the box's crop): `acceptProposedValues` and
+ * `handOverProposedValues` refuse it (`stamp-not-shown`) unless the caller names it in `stampsShown`.
+ */
+exports.STAMP_ITEM_KEY = 'fertility-cycles-chart-stamp';
+/** 4.78.0: the stamps a contact never proposes (on the instructor's instruction only). */
+exports.STAMPS_NEVER_PROPOSED = ['yellow', 'yellow-baby'];
+/** 4.78.0: a proposed value (its content) that proposes a box's stamp. */
+function isStamp(content) {
+    return content?.proposal?.itemKey === exports.STAMP_ITEM_KEY;
+}
 /** The options of `which-specimen`, registered in CONVERSATION.md § Specimen codes (4.26.0), with their labels. */
 exports.SPECIMEN_CODES = {
     'serum-plasma': { en: 'Serum or plasma', fr: 'Sérum ou plasma', es: 'Suero o plasma', it: 'Siero o plasma', 'pt-BR': 'Soro ou plasma' },
@@ -29036,8 +29057,12 @@ function askBoxOf(conv, pv) {
 /**
  * 4.77.0: whether `candidateIds` may be covered by one `confirm` or `correct` (`correct`: one candidate). With no `ask` among
  * them: yes. With one: every candidate is an `ask` of that one box (outside a grid, exactly one), each with a `proposal`.
+ *
+ * 2.122.0 (4.78.0): with `opts.action` `confirm`, a box asked `stamp-differs` is confirmed whole: `not-whole-box` unless
+ * `candidateIds` name every open part of it (`askBoxOf`); a `correct` covers one part, the others stay asked. Without
+ * `opts.action`, as before (the caller checks the confirm apart).
  */
-function askCoverRefusal(conv, candidateIds) {
+function askCoverRefusal(conv, candidateIds, opts = {}) {
     const pvs = candidateIds.map(id => conv.proposedValues.find(p => p.candidateId === id));
     if (!pvs.some(p => p != null && isAsk(p.item.content)))
         return null;
@@ -29048,7 +29073,20 @@ function askCoverRefusal(conv, candidateIds) {
         return 'ask-not-alone';
     if (pvs.some(p => p.item.content.proposal == null))
         return 'no-proposal';
+    if (opts?.action === 'confirm' && pvs.some(p => p.item.content.reason === exports.REASON_STAMP_DIFFERS)) {
+        const named = new Set(candidateIds);
+        if (askBoxOf(conv, pvs[0]).some(p => p.state === 'open' && !named.has(p.candidateId)))
+            return 'not-whole-box';
+    }
     return null;
+}
+/**
+ * 2.122.0 (4.78.0): the candidates among `candidateIds` that propose a stamp and are not in `stampsShown` (the stamps her app
+ * showed her, each with its colour and its box's crop): a `confirm` or `correct` never covers them. In the order given.
+ */
+function stampsNotShown(conv, candidateIds, stampsShown) {
+    const shown = new Set(stampsShown ?? []);
+    return candidateIds.filter(id => !shown.has(id) && isStamp(conv.proposedValues.find(p => p.candidateId === id)?.item.content));
 }
 /**
  * R9, the engine bound to the relationship: the engines whose proposals a relationship's app is vouched for, by CMC
@@ -29890,6 +29928,26 @@ function checkConversationItem(content) {
         }
         if (c.reason === exports.REASON_MARKED_UNSURE && c.status !== exports.STATUS_ASK)
             issues.push('proposed-value marked-unsure: status is ask');
+        // 4.78.0: a box whose stamp and writing differ, and a box's stamp
+        if (c.reason === exports.REASON_STAMP_DIFFERS) {
+            if (c.status !== exports.STATUS_ASK)
+                issues.push('proposed-value stamp-differs: status is ask');
+            if (c.grid == null || c.anchor?.bbox == null)
+                issues.push('proposed-value stamp-differs: grid and anchor with its bbox are required');
+            if (c.proposal == null)
+                issues.push('proposed-value stamp-differs: proposal is required');
+        }
+        if (isStamp(c)) {
+            const stamp = c.proposal?.content?.stamp;
+            if (c.grid == null || c.anchor?.bbox == null)
+                issues.push('proposed-value stamp: on a dated grid, grid and anchor with its bbox are required');
+            if (typeof stamp !== 'string' || c.printed?.value !== stamp)
+                issues.push('proposed-value stamp: printed.value is the stamp\'s id (proposal.content.stamp)');
+            if (exports.STAMPS_NEVER_PROPOSED.includes(stamp))
+                issues.push(`proposed-value stamp: ${stamp} is never proposed (on the instructor's instruction only)`);
+            if (!(c.status === 'check' || (c.status === exports.STATUS_ASK && c.reason === exports.REASON_STAMP_DIFFERS)))
+                issues.push('proposed-value stamp: status check, or ask with stamp-differs (never clear)');
+        }
         const p = c.proposal;
         if (p?.time != null && p.clientData?.hdsTimePrecision == null)
             issues.push('proposed-value: proposal with time needs clientData.hdsTimePrecision');
@@ -30026,11 +30084,13 @@ function checkAnswerFor(content, target, conv) {
         }
         // 4.77.0: a confirm or correct that covers an ask names the asks of one box only, each with a proposal
         if (c.action === 'confirm' || c.action === 'correct') {
-            const refusal = askCoverRefusal(conv, ids);
+            const refusal = askCoverRefusal(conv, ids, { action: c.action });
             if (refusal === 'ask-not-alone')
                 issues.push(`answer ${c.action}: an ask is answered with the asks of its own box only (4.77.0)`);
             if (refusal === 'no-proposal')
                 issues.push(`answer ${c.action}: an ask without proposal is never confirmed or corrected (4.77.0)`);
+            if (refusal === 'not-whole-box')
+                issues.push(`answer ${c.action}: a box whose stamp and writing differ is confirmed whole, every open part named (4.78.0)`);
         }
     }
     else {
@@ -30081,6 +30141,9 @@ function checkValueProposal(p) {
  *
  * An `ask` (4.77.0) is `status` unless `opts.ask` is true: only the card that asks its one box passes it (never a row's, a
  * day's or a batch's confirm, never an automatic answer); with it, an `ask` without `proposal` is `no-proposal`.
+ *
+ * A box's stamp (2.122.0, 4.78.0) proposed `clear`, or `yellow` / `yellow-baby`, is `status`. A stamp that passes is still
+ * confirmed only from an act that showed it (`stampsShown` of `acceptProposedValues`).
  */
 function proposalRefusal(pv, engines, opts = {}) {
     if (pv.state === 'replaced')
@@ -30090,6 +30153,9 @@ function proposalRefusal(pv, engines, opts = {}) {
         return 'answered';
     const c = pv.item.content;
     if (c.status === exports.STATUS_ASK ? opts?.ask !== true : !exports.CONFIRMABLE_STATUSES.includes(c.status))
+        return 'status';
+    // 4.78.0: a stamp is never `clear` (never confirmed with the written values), and never a yellow one
+    if (isStamp(c) && (c.status === 'clear' || exports.STAMPS_NEVER_PROPOSED.includes(c.proposal?.content?.stamp)))
         return 'status';
     const issue = checkValueProposal(c.proposal);
     if (issue != null)
@@ -30848,6 +30914,11 @@ function answeredDateOf(conv, candidateId) {
  * exactly one), with its `proposal`: her answer on its own card. Among other decisions each `ask` is refused
  * `ask-not-alone` and the rest is written; without `proposal` it is refused `no-proposal`.
  *
+ * A box's stamp (2.122.0, data-model 4.78.0) is written only when the caller names it in `stampsShown`: the stamps her app
+ * showed her, each with its colour and its box's crop, in the act this call answers. Any other is refused `stamp-not-shown`
+ * (a row's or a day's confirm of the codes never covers one) and the rest is written. A box asked `stamp-differs` is
+ * confirmed whole: confirm decisions that leave one of its open parts out are refused `not-whole-box` (all its decisions).
+ *
  * In a managed session (data-model 4.63.0, the connection is an account delegate's), `actingAs.role` is required: each
  * value is written `confirmedBy: 'delegate'` with `hdsCuration` `confirm` (the role, the delegate's access id); without
  * a role it throws `managed-session` and writes nothing. `actingAs` on her own access throws `not-delegated`: nobody
@@ -30870,14 +30941,24 @@ async function acceptProposedValues(connection, rel, params) {
     const read = async () => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
     let conv = await read();
     const refused = [];
+    // 4.78.0: a stamp is confirmed or corrected only from an act that showed it
+    const unseen = new Set(stampsNotShown(conv, decisions.map(d => d.candidateId), params.stampsShown));
+    for (const d of decisions)
+        if (unseen.has(d.candidateId))
+            refused.push({ candidateId: d.candidateId, reason: 'stamp-not-shown' });
+    decisions = decisions.filter(d => !unseen.has(d.candidateId));
     // 4.77.0: an `ask` is confirmed with the asks of its own box only, never in a batch: mixed with anything else, the asks
     // are refused (`ask-not-alone`) and the rest is written
     const asks = decisions.filter(d => { const pv = conv.proposedValues.find(p => p.candidateId === d.candidateId); return pv != null && isAsk(pv.item.content); });
     const askAllowed = new Set();
     if (asks.length > 0) {
-        if (askCoverRefusal(conv, decisions.map(d => d.candidateId)) === 'ask-not-alone') {
+        const confirms = decisions.filter(d => d.action === 'confirm').map(d => d.candidateId);
+        const alone = askCoverRefusal(conv, decisions.map(d => d.candidateId)) === 'ask-not-alone';
+        // 4.78.0: a box asked stamp-differs is confirmed whole
+        const whole = alone || confirms.length === 0 || askCoverRefusal(conv, confirms, { action: 'confirm' }) !== 'not-whole-box';
+        if (alone || !whole) {
             for (const d of asks)
-                refused.push({ candidateId: d.candidateId, reason: 'ask-not-alone' });
+                refused.push({ candidateId: d.candidateId, reason: alone ? 'ask-not-alone' : 'not-whole-box' });
             decisions = decisions.filter(d => !asks.includes(d));
         }
         else
@@ -31938,6 +32019,8 @@ function rowMismatchesOf(conv, questionId) {
  * `proposed-values` alert for the batch (`count`: created + updated). A candidate her app wrote is never proposed
  * again, also once its proposed value was deleted (R5, from her answers); a document she answered `not-mine` is refused.
  * 4.77.0: the items of one box in the batch are all `ask` when one is, and an `ask` without `proposal` is alone in its box.
+ * 4.78.0: one stamp per box of the batch; `stamp-differs` only in a box with a stamp, on every part of it; no stamp in a box
+ * asked `marked-unsure`.
  */
 async function writeProposedValues(personConnection, streams, about, contents) {
     const conv = conversationOf(await listConversationItems(personConnection, streams, { about }), about);
@@ -32024,9 +32107,18 @@ async function writeProposedValues(personConnection, streams, about, contents) {
             boxes.set(key, [...(boxes.get(key) ?? []), c]);
     }
     for (const parts of boxes.values()) {
+        const where = `box ${parts[0].grid.row}/${parts[0].grid.column}`;
+        // 4.78.0: one stamp per box; stamp-differs only in a box that holds one, every part of it; none in a box marked unsure
+        const stamps = parts.filter(isStamp);
+        if (stamps.length > 1)
+            issues.push(`${where}: one stamp per box`);
+        if (parts.some(p => p.reason === exports.REASON_STAMP_DIFFERS) && (stamps.length === 0 || !parts.every(p => isAsk(p) && p.reason === exports.REASON_STAMP_DIFFERS))) {
+            issues.push(`${where}: stamp-differs only in a box with a stamp, every part of it asked stamp-differs`);
+        }
+        if (stamps.length > 0 && parts.some(p => p.reason === exports.REASON_MARKED_UNSURE))
+            issues.push(`${where}: a box asked marked-unsure carries no stamp`);
         if (!parts.some(isAsk))
             continue;
-        const where = `box ${parts[0].grid.row}/${parts[0].grid.column}`;
         if (!parts.every(isAsk))
             issues.push(`${where}: a box with an ask is asked whole (no check, clear or not-read beside it)`);
         if (parts.length > 1 && parts.some(p => isAsk(p) && p.proposal == null))
@@ -34733,6 +34825,8 @@ const CORRECTED_CLIENT_DATA = ['hdsComparator', 'hdsBasis'];
  * identity gate: the professional bound the picture to her before sharing it, and answers `is-this-yours` with `skip`.
  * Null when it can (pure). An `ask` (2.121.0, data-model 4.77.0) is `status` unless `params.ask` (the decisions of the call
  * are the asks of its one box: `askCoverRefusal`, as `handOverProposedValues` checks), and `no-proposal` without one.
+ * A box's stamp (2.122.0, 4.78.0) is `stamp-not-shown` unless `params.stampsShown` names it: the professional's screen showed
+ * that stamp (its colour) with its box's crop.
  */
 function handOverRefusal(conv, decision, params) {
     const pv = conv.proposedValues.find(p => p.candidateId === decision.candidateId);
@@ -34740,6 +34834,8 @@ function handOverRefusal(conv, decision, params) {
         return 'unknown-candidate';
     if (pv.item.modified > params.shownAt)
         return 'changed-since-shown';
+    if ((0, conversation_ts_1.isStamp)(pv.item.content) && !(params.stampsShown ?? []).includes(pv.candidateId))
+        return 'stamp-not-shown';
     if (conv.identity === 'not-mine')
         return 'not-mine';
     const refusal = (0, conversation_ts_1.proposalRefusal)(pv, params.engines, { ask: params.ask === true });
@@ -35168,13 +35264,24 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
             refused.push({ candidateId: entry.candidateId, reason: 'invalid-correction' });
         }
     }
-    // 2.121.0 (4.77.0): an ask is handed over only with the asks of its own box, as her own app writes it
-    const decisionIds = (params.decisions ?? []).map(d => d.candidateId);
+    // 2.122.0 (4.78.0): a stamp only from a screen that showed it
+    const unseen = new Set((0, conversation_ts_1.stampsNotShown)(conv, (params.decisions ?? []).map(d => d.candidateId), params.stampsShown));
+    const decisions = (params.decisions ?? []).filter(d => {
+        if (unseen.has(d.candidateId))
+            refused.push({ candidateId: d.candidateId, reason: 'stamp-not-shown' });
+        return !unseen.has(d.candidateId);
+    });
+    // 2.121.0 (4.77.0): an ask is handed over only with the asks of its own box, as her own app writes it; 2.122.0 (4.78.0):
+    // a box asked stamp-differs, whole
+    const decisionIds = decisions.map(d => d.candidateId);
     const askIds = new Set(decisionIds.filter(id => { const pv = conv.proposedValues.find(p => p.candidateId === id); return pv != null && (0, conversation_ts_1.isAsk)(pv.item.content); }));
-    const asksAlone = askIds.size > 0 && (0, conversation_ts_1.askCoverRefusal)(conv, decisionIds) !== 'ask-not-alone';
-    for (const decision of params.decisions ?? []) {
+    const confirms = decisions.filter(d => d.action === 'confirm').map(d => d.candidateId);
+    const askAlone = askIds.size > 0 && (0, conversation_ts_1.askCoverRefusal)(conv, decisionIds) !== 'ask-not-alone';
+    const askWhole = confirms.length === 0 || (0, conversation_ts_1.askCoverRefusal)(conv, confirms, { action: 'confirm' }) !== 'not-whole-box';
+    const asksAlone = askAlone && askWhole;
+    for (const decision of decisions) {
         if (askIds.has(decision.candidateId) && !asksAlone) {
-            refused.push({ candidateId: decision.candidateId, reason: 'ask-not-alone' });
+            refused.push({ candidateId: decision.candidateId, reason: askAlone ? 'not-whole-box' : 'ask-not-alone' });
             continue;
         }
         const reason = handOverRefusal(conv, decision, { ...params, ask: asksAlone });
@@ -57994,6 +58101,129 @@ describe('[CNV] cmcConversation', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!atDone.includes('v2') && atDone.includes('v3'), 'one without proposal stays until she answers it; an undated one goes with its row');
     });
   });
+
+  describe('[CNV-ST] a box\'s stamp, proposed by a contact (4.78.0)', () => {
+    const X = { engine: 'hds-reader', engineVersion: '0.72.0', kbVersion: '0.4.0', backend: 'pixels' };
+    const box = (column, row = 2) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const DAY1 = Date.parse('2026-03-12T12:00:00Z') / 1000;
+    const on = (column) => ({ time: DAY1 + (column - 1) * 86400, clientData: { hdsTimePrecision: 'day' } });
+    const peakProposal = (column) => ({ itemKey: 'fertility-cycles-peak-day', type: 'activity/plain', content: null, ...on(column) });
+    const stampProposal = (column, stamp) => ({ itemKey: 'fertility-cycles-chart-stamp', type: 'fertility/chart-stamp-v1', content: { method: 'creighton', stamp }, ...on(column) });
+    const value = (column, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 'c-' + column, printed: { label: String(column), value: 'P' }, ...box(column), proposal: peakProposal(column), status: 'check', extraction: X, ...over });
+    const stamp = (column, id = 'green', over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 's-' + column, printed: { label: String(column), value: id }, ...box(column), proposal: stampProposal(column, id), status: 'check', extraction: X, ...over });
+    const differs = (part) => ({ ...part, status: 'ask', reason: 'stamp-differs' });
+    const notRead = (column) => ({ kind: 'proposed-value', about: DOC, candidateId: 'n-' + column, printed: { label: String(column) }, ...box(column), status: 'unmapped', reason: 'not-read', extraction: X });
+    const item = (id, content, created = 10) => ({ id, kind: content.kind, about: DOC, direction: content.kind === 'answer' ? 'sent' : 'received', content, created, modified: created, time: created });
+
+    it('[CNVST1] a stamp: check or ask stamp-differs, never clear, its id as written, never yellow; stamp-differs on an ask with its proposal and box', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.REASON_STAMP_DIFFERS, 'stamp-differs');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.STAMP_ITEM_KEY, 'fertility-cycles-chart-stamp');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isStamp(stamp(14)) && !_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isStamp(value(14)) && !_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isStamp(null));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(stamp(14)), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(stamp(14, 'white-baby')), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(differs(stamp(14))), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(differs(value(14))), []);
+      const { grid: _g, ...noGrid } = stamp(14);
+      const { proposal: _p, ...noProposal } = differs(value(14));
+      const bad = [
+        stamp(14, 'green', { status: 'clear' }), stamp(14, 'yellow'), stamp(14, 'yellow-baby'), stamp(14, 'green', { printed: { label: '14', value: 'red' } }),
+        stamp(14, 'green', { printed: { label: '14' } }), noGrid, stamp(14, 'green', { anchor: { eventId: DOC, attachmentId: 'att1', page: 1 } }),
+        stamp(14, 'green', { status: 'ask', reason: 'marked-unsure' }), stamp(14, 'green', { status: 'unmapped', reason: 'not-read' }),
+        { ...value(14), reason: 'stamp-differs' }, noProposal
+      ];
+      for (const b of bad) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notDeepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(JSON.parse(JSON.stringify(b))), [], JSON.stringify(b));
+    });
+
+    it('[CNVST2] the batch: one stamp per box; stamp-differs on every part of a box with a stamp; none in a box marked unsure; alone or beside a not-read', async () => {
+      const { person, streams } = await setup();
+      const unsure = (part) => ({ ...part, status: 'ask', reason: 'marked-unsure', printed: { ...part.printed, value: part.printed.value + ' ?' } });
+      for (const batch of [
+        [stamp(14), stamp(14, 'red', { candidateId: 's-14b' })],
+        [differs(stamp(14)), value(14)],
+        [differs(value(14)), stamp(14)],
+        [differs(value(14))],
+        [unsure(value(14)), differs(stamp(14))]
+      ]) {
+        await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, batch), (e) => e.innerObject?.reason === 'invalid-item' && /box 2\/14/.test(e.message), JSON.stringify(batch.map(b => [b.candidateId, b.status, b.reason])));
+      }
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(14), stamp(14), differs(value(15)), differs(stamp(15, 'red')), stamp(16, 'red'), notRead(17), stamp(17, 'red')]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(res.created.map(c => c.candidateId), ['c-14', 's-14', 'c-15', 's-15', 's-16', 'n-17', 's-17']);
+    });
+
+    it('[CNVST3] confirmable alone only once shown; never clear, never yellow; a stamp-differs box confirmed whole, corrected one part at a time', () => {
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([
+        item('v1', value(14)), item('v2', stamp(14)), item('v3', differs(value(15))), item('v4', differs(stamp(15, 'red'))),
+        item('v5', stamp(16, 'green', { status: 'clear' })), item('v6', stamp(17, 'yellow'))
+      ], DOC);
+      const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-14'), ENGINES), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-16'), ENGINES), 'status', 'a stamp is never clear');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-17'), ENGINES), 'status', 'a contact never proposes yellow');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-15'), ENGINES), 'status');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-15'), ENGINES, { ask: true }), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.stampsNotShown(conv, ['c-14', 's-14', 's-15'], ['s-15']), ['s-14']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.stampsNotShown(conv, ['c-14', 's-14'], undefined), ['s-14']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askBoxOf(conv, pv('c-15')).map(p => p.candidateId), ['c-15', 's-15']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ['c-15', 's-15'], { action: 'confirm' }), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ['s-15'], { action: 'confirm' }), 'not-whole-box');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ['c-15'], { action: 'confirm' }), 'not-whole-box');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ['s-15'], { action: 'correct' }), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(conv, ['s-15']), null, 'without the action: as 2.121.x');
+      // after a correct of one part, the other stays asked: confirmed alone
+      const after = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([
+        item('v3', differs(value(15))), item('v4', differs(stamp(15, 'red'))),
+        item('a1', { kind: 'answer', inReplyTo: 'v4', about: DOC, action: 'correct', candidateIds: ['s-15'], written: [{ candidateId: 's-15', eventId: 'w1' }] }, 20)
+      ], DOC);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.askCoverRefusal(after, ['c-15'], { action: 'confirm' }), null);
+      // answers: a confirm of part of the box is refused
+      const answer = (target, ids) => ({ kind: 'answer', inReplyTo: target, about: DOC, action: 'confirm', candidateIds: ids, written: ids.map((c, i) => ({ candidateId: c, eventId: 'w' + i })) });
+      const items = conv.proposedValues.map(p => p.item);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(answer('v3', ['c-15', 's-15']), items[2], conv), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notDeepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(answer('v3', ['c-15']), items[2], conv), []);
+    });
+
+    it('[CNVST4] her app writes a stamp only when the caller shows it; a row\'s confirm of the codes never covers one; a stamp-differs box whole', async () => {
+      const { person, rel: r, streams } = await setup();
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [value(14), stamp(14), value(15), stamp(15, 'red'), differs(value(16)), differs(stamp(16, 'red')), differs(value(17)), differs(stamp(17, 'white-baby'))]);
+      const accept = (decisions, stampsShown) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions, ...(stampsShown ? { stampsShown } : {}) });
+      const confirm = (...ids) => ids.map(candidateId => ({ candidateId, action: 'confirm' }));
+      // a row's confirm of everything, no stamp shown: the codes written, the stamps refused
+      const row = await accept(confirm('c-14', 's-14'));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(row.refused, [{ candidateId: 's-14', reason: 'stamp-not-shown' }]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(row.answers.flatMap(a => a.written.map(w => w.candidateId)), ['c-14']);
+      // the strip: the stamps shown, confirmed in one act
+      const strip = await accept(confirm('s-14', 's-15'), ['s-14', 's-15']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(strip.refused, []);
+      const written = person.events.get(strip.answers[0].written[0].eventId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([written.type, written.content, written.clientData.hdsSourceGrid], ['fertility/chart-stamp-v1', { method: 'creighton', stamp: 'green' }, { row: 2, column: 14 }]);
+      // a stamp-differs box: part of it refused, whole written; its stamp shown or refused with the rest
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((await accept(confirm('c-16'))).refused, [{ candidateId: 'c-16', reason: 'not-whole-box' }]);
+      const unseen = await accept(confirm('c-16', 's-16'));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(unseen.refused, [{ candidateId: 's-16', reason: 'stamp-not-shown' }, { candidateId: 'c-16', reason: 'not-whole-box' }]);
+      const whole = await accept(confirm('c-16', 's-16'), ['s-16']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([whole.refused, whole.answers.map(a => a.written.map(w => w.candidateId))], [[], [['c-16', 's-16']]]);
+      // correct the stamp, then confirm the writing alone; a confirm with a correct of the same box is refused
+      const mixed = await accept([{ candidateId: 'c-17', action: 'confirm' }, { candidateId: 's-17', action: 'correct', correction: stampProposal(17, 'green') }], ['s-17']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(mixed.refused.map(x => x.reason), ['not-whole-box', 'not-whole-box']);
+      const corrected = await accept([{ candidateId: 's-17', action: 'correct', correction: stampProposal(17, 'green') }], ['s-17']);
+      const fixed = person.events.get(corrected.answers[0].written[0].eventId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([fixed.content.stamp, fixed.clientData.hdsExtraction.corrected], ['green', true]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual((await accept(confirm('c-17'))).refused, []);
+      const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, streams, { about: DOC }), DOC);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(conv.proposedValues.map(p => [p.candidateId, p.state]), [
+        ['c-14', 'confirmed'], ['s-14', 'confirmed'], ['c-15', 'open'], ['s-15', 'confirmed'], ['c-16', 'confirmed'], ['s-16', 'confirmed'], ['c-17', 'confirmed'], ['s-17', 'corrected']
+      ]);
+    });
+
+    it('[CNVST5] a stamp is a part that was read: the row\'s last column and its pre-filled day count it', () => {
+      const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
+      const q = item('q1', { kind: 'question', about: DOC, code: 'which-row-date', context: box(1) });
+      const rows = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([q, item('v1', undated(value(3))), item('v2', undated(stamp(9)))], DOC));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([rows[0].lastColumn, rows[0].lastRead], [9, true]);
+      const beside = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([q, item('v1', undated(value(3))), item('v2', notRead(9)), item('v3', undated(stamp(9)))], DOC));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([beside[0].lastColumn, beside[0].lastRead], [9, true]);
+    });
+  });
 });
 
 
@@ -61547,6 +61777,36 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([alone.refused, alone.sent.map(s => s.candidateId)], [[], ['a1']]);
     const add = her.events.get(alone.sent[0].correctionId);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!JSON.stringify(add).includes('?'), 'the mark is not sent');
+  });
+
+  it('[HOV5d] 2.122.0 (4.78.0): a box\'s stamp is handed over only from a screen that showed it, as an add; a stamp-differs box whole', async () => {
+    const box = (column) => ({ grid: { row: 2, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const proposal = (id) => ({ itemKey: 'fertility-cycles-chart-stamp', type: 'fertility/chart-stamp-v1', content: { method: 'creighton', stamp: id }, time: D, clientData: { hdsTimePrecision: 'day' } });
+    const stampOf = (candidateId, column, id, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId, printed: { label: String(column), value: id }, ...box(column), proposal: proposal(id), status: 'check', extraction: { ...extraction, backend: 'pixels' }, ...over });
+    const differs = { status: 'ask', reason: 'stamp-differs' };
+    const { pro, rel, her, contact, conv } = await setup([
+      ferritin('c1', 84), stampOf('s1', 3, 'green'),
+      ferritin('c2', 48, { ...box(4), printed: { label: '4', value: '48' }, ...differs }), stampOf('s2', 4, 'red', differs)
+    ]);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    const c = await conv();
+    const p = { shownAt: 1e9, engines: ENGINES };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 's1', action: 'confirm' }, p), 'stamp-not-shown');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(c, { candidateId: 's1', action: 'confirm' }, { ...p, stampsShown: ['s1'] }), null);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const send = (decisions, stampsShown) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to, ...(stampsShown ? { stampsShown } : {}) });
+    const confirm = (...ids) => ids.map(candidateId => ({ candidateId, action: 'confirm' }));
+    const unseen = await send(confirm('c1', 's1'));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([unseen.refused, unseen.sent.map(s => s.candidateId)], [[{ candidateId: 's1', reason: 'stamp-not-shown' }], ['c1']]);
+    const part = await send(confirm('c2'));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([part.refused, part.sent], [[{ candidateId: 'c2', reason: 'not-whole-box' }], []]);
+    const shown = await send(confirm('s1'), ['s1']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([shown.refused, shown.sent.map(s => s.candidateId)], [[], ['s1']]);
+    const add = her.events.get(shown.sent[0].correctionId);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([add.content.kind, add.content.itemKey, add.content.corrected.content], ['add', 'fertility-cycles-chart-stamp', { method: 'creighton', stamp: 'green' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(add, { writer: true }), []);
+    const whole = await send(confirm('c2', 's2'), ['s2']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([whole.refused, whole.sent.map(s => s.candidateId)], [[], ['c2', 's2']]);
   });
 
   it('[HOV6] the people a professional checks for: its inbox accepts, the latest per person, less those revoked', async () => {
