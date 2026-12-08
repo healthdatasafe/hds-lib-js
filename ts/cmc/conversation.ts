@@ -105,8 +105,14 @@ export const REASON_STAMP_DIFFERS = 'stamp-differs';
  * `handOverProposedValues` refuse it (`stamp-not-shown`) unless the caller names it in `stampsShown`.
  */
 export const STAMP_ITEM_KEY = 'fertility-cycles-chart-stamp';
-/** 4.78.0: the stamps a contact never proposes (on the instructor's instruction only). */
-export const STAMPS_NEVER_PROPOSED: readonly string[] = ['yellow', 'yellow-baby'];
+/**
+ * 4.79.0 (plan 128 D116): the stamps a contact proposes only in a relationship where it turned them on (a setting of the
+ * contact, not on the wire): `writeProposedValues` writes one only with `{ stampsYellow: true }`. Her app reads no setting:
+ * it shows and confirms them as any other stamp.
+ */
+export const STAMPS_PER_RELATIONSHIP: readonly string[] = ['yellow', 'yellow-baby'];
+/** @deprecated 2.123.0 (data-model 4.79.0): a contact may propose them, per relationship. Use `STAMPS_PER_RELATIONSHIP`. */
+export const STAMPS_NEVER_PROPOSED: readonly string[] = STAMPS_PER_RELATIONSHIP;
 
 /** 4.78.0: a proposed value (its content) that proposes a box's stamp. */
 export function isStamp (content: Record<string, any> | null | undefined): boolean {
@@ -1166,7 +1172,6 @@ export function checkConversationItem (content: Record<string, any>): string[] {
       const stamp = c.proposal?.content?.stamp;
       if (c.grid == null || c.anchor?.bbox == null) issues.push('proposed-value stamp: on a dated grid, grid and anchor with its bbox are required');
       if (typeof stamp !== 'string' || c.printed?.value !== stamp) issues.push('proposed-value stamp: printed.value is the stamp\'s id (proposal.content.stamp)');
-      if (STAMPS_NEVER_PROPOSED.includes(stamp)) issues.push(`proposed-value stamp: ${stamp} is never proposed (on the instructor's instruction only)`);
       if (!(c.status === 'check' || (c.status === STATUS_ASK && c.reason === REASON_STAMP_DIFFERS))) issues.push('proposed-value stamp: status check, or ask with stamp-differs (never clear)');
     }
     const p = c.proposal;
@@ -1306,8 +1311,9 @@ export function checkValueProposal (p: { itemKey?: string; type?: string; conten
  * An `ask` (4.77.0) is `status` unless `opts.ask` is true: only the card that asks its one box passes it (never a row's, a
  * day's or a batch's confirm, never an automatic answer); with it, an `ask` without `proposal` is `no-proposal`.
  *
- * A box's stamp (2.122.0, 4.78.0) proposed `clear`, or `yellow` / `yellow-baby`, is `status`. A stamp that passes is still
- * confirmed only from an act that showed it (`stampsShown` of `acceptProposedValues`).
+ * A box's stamp (2.122.0, 4.78.0) proposed `clear` is `status`. A stamp that passes is still confirmed only from an act
+ * that showed it (`stampsShown` of `acceptProposedValues`). 2.123.0 (4.79.0): a `yellow` or `yellow-baby` stamp passes as
+ * any other.
  */
 export function proposalRefusal (pv: ProposedValueView, engines: readonly string[], opts: { ask?: boolean } = {}): ProposalRefusal | null {
   if (pv.state === 'replaced') return 'replaced';
@@ -1315,8 +1321,8 @@ export function proposalRefusal (pv: ProposedValueView, engines: readonly string
   if (pv.state !== 'open' && pv.state !== 'skipped' && pv.state !== 'duplicate') return 'answered';
   const c = pv.item.content;
   if (c.status === STATUS_ASK ? opts?.ask !== true : !CONFIRMABLE_STATUSES.includes(c.status)) return 'status';
-  // 4.78.0: a stamp is never `clear` (never confirmed with the written values), and never a yellow one
-  if (isStamp(c) && (c.status === 'clear' || STAMPS_NEVER_PROPOSED.includes(c.proposal?.content?.stamp))) return 'status';
+  // 4.78.0: a stamp is never `clear` (never confirmed with the written values); 4.79.0: a yellow one as any other
+  if (isStamp(c) && c.status === 'clear') return 'status';
   const issue = checkValueProposal(c.proposal);
   if (issue != null) return issue;
   const comparator = c.proposal.clientData?.hdsComparator;
@@ -3188,8 +3194,14 @@ export interface ProposedValuesWritten {
  * 4.77.0: the items of one box in the batch are all `ask` when one is, and an `ask` without `proposal` is alone in its box.
  * 4.78.0: one stamp per box of the batch; `stamp-differs` only in a box with a stamp, on every part of it; no stamp in a box
  * asked `marked-unsure`.
+ * 4.79.0 (2.123.0): a `yellow` or `yellow-baby` stamp (`STAMPS_PER_RELATIONSHIP`) only with `opts.stampsYellow: true`, the
+ * writer's setting for this relationship (off unless set); otherwise the batch is refused `stamp-not-on`, with an error
+ * that names no box and no colour (a log of it never tells a day). A writer leaves such a stamp out before it calls.
  */
-export async function writeProposedValues (personConnection: pryv.Connection, streams: ConversationStreams, about: string, contents: Array<Record<string, any>>): Promise<ProposedValuesWritten> {
+export async function writeProposedValues (personConnection: pryv.Connection, streams: ConversationStreams, about: string, contents: Array<Record<string, any>>, opts: { stampsYellow?: boolean } = {}): Promise<ProposedValuesWritten> {
+  if (opts?.stampsYellow !== true && (contents ?? []).some(c => isStamp(c) && STAMPS_PER_RELATIONSHIP.includes(c.proposal?.content?.stamp))) {
+    throw new HDSLibError('writeProposedValues: a stamp this relationship has not turned on', { reason: 'stamp-not-on' });
+  }
   const conv = conversationOf(await listConversationItems(personConnection, streams, { about }), about);
   if (conv.identity === 'not-mine') notMine('writeProposedValues');
   const issues: string[] = [];
