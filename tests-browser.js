@@ -28773,7 +28773,7 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.STAMPS_NEVER_PROPOSED = exports.STAMP_ITEM_KEY = exports.REASON_STAMP_DIFFERS = exports.REASON_MARKED_UNSURE = exports.STATUS_ASK = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
+exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.STAMPS_NEVER_PROPOSED = exports.STAMPS_PER_RELATIONSHIP = exports.STAMP_ITEM_KEY = exports.REASON_STAMP_DIFFERS = exports.REASON_MARKED_UNSURE = exports.STATUS_ASK = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
 exports.isStamp = isStamp;
 exports.progressOf = progressOf;
 exports.holdCodeOf = holdCodeOf;
@@ -28924,8 +28924,14 @@ exports.REASON_STAMP_DIFFERS = 'stamp-differs';
  * `handOverProposedValues` refuse it (`stamp-not-shown`) unless the caller names it in `stampsShown`.
  */
 exports.STAMP_ITEM_KEY = 'fertility-cycles-chart-stamp';
-/** 4.78.0: the stamps a contact never proposes (on the instructor's instruction only). */
-exports.STAMPS_NEVER_PROPOSED = ['yellow', 'yellow-baby'];
+/**
+ * 4.79.0 (plan 128 D116): the stamps a contact proposes only in a relationship where it turned them on (a setting of the
+ * contact, not on the wire): `writeProposedValues` writes one only with `{ stampsYellow: true }`. Her app reads no setting:
+ * it shows and confirms them as any other stamp.
+ */
+exports.STAMPS_PER_RELATIONSHIP = ['yellow', 'yellow-baby'];
+/** @deprecated 2.123.0 (data-model 4.79.0): a contact may propose them, per relationship. Use `STAMPS_PER_RELATIONSHIP`. */
+exports.STAMPS_NEVER_PROPOSED = exports.STAMPS_PER_RELATIONSHIP;
 /** 4.78.0: a proposed value (its content) that proposes a box's stamp. */
 function isStamp(content) {
     return content?.proposal?.itemKey === exports.STAMP_ITEM_KEY;
@@ -29943,8 +29949,6 @@ function checkConversationItem(content) {
                 issues.push('proposed-value stamp: on a dated grid, grid and anchor with its bbox are required');
             if (typeof stamp !== 'string' || c.printed?.value !== stamp)
                 issues.push('proposed-value stamp: printed.value is the stamp\'s id (proposal.content.stamp)');
-            if (exports.STAMPS_NEVER_PROPOSED.includes(stamp))
-                issues.push(`proposed-value stamp: ${stamp} is never proposed (on the instructor's instruction only)`);
             if (!(c.status === 'check' || (c.status === exports.STATUS_ASK && c.reason === exports.REASON_STAMP_DIFFERS)))
                 issues.push('proposed-value stamp: status check, or ask with stamp-differs (never clear)');
         }
@@ -30142,8 +30146,9 @@ function checkValueProposal(p) {
  * An `ask` (4.77.0) is `status` unless `opts.ask` is true: only the card that asks its one box passes it (never a row's, a
  * day's or a batch's confirm, never an automatic answer); with it, an `ask` without `proposal` is `no-proposal`.
  *
- * A box's stamp (2.122.0, 4.78.0) proposed `clear`, or `yellow` / `yellow-baby`, is `status`. A stamp that passes is still
- * confirmed only from an act that showed it (`stampsShown` of `acceptProposedValues`).
+ * A box's stamp (2.122.0, 4.78.0) proposed `clear` is `status`. A stamp that passes is still confirmed only from an act
+ * that showed it (`stampsShown` of `acceptProposedValues`). 2.123.0 (4.79.0): a `yellow` or `yellow-baby` stamp passes as
+ * any other.
  */
 function proposalRefusal(pv, engines, opts = {}) {
     if (pv.state === 'replaced')
@@ -30154,8 +30159,8 @@ function proposalRefusal(pv, engines, opts = {}) {
     const c = pv.item.content;
     if (c.status === exports.STATUS_ASK ? opts?.ask !== true : !exports.CONFIRMABLE_STATUSES.includes(c.status))
         return 'status';
-    // 4.78.0: a stamp is never `clear` (never confirmed with the written values), and never a yellow one
-    if (isStamp(c) && (c.status === 'clear' || exports.STAMPS_NEVER_PROPOSED.includes(c.proposal?.content?.stamp)))
+    // 4.78.0: a stamp is never `clear` (never confirmed with the written values); 4.79.0: a yellow one as any other
+    if (isStamp(c) && c.status === 'clear')
         return 'status';
     const issue = checkValueProposal(c.proposal);
     if (issue != null)
@@ -32021,8 +32026,14 @@ function rowMismatchesOf(conv, questionId) {
  * 4.77.0: the items of one box in the batch are all `ask` when one is, and an `ask` without `proposal` is alone in its box.
  * 4.78.0: one stamp per box of the batch; `stamp-differs` only in a box with a stamp, on every part of it; no stamp in a box
  * asked `marked-unsure`.
+ * 4.79.0 (2.123.0): a `yellow` or `yellow-baby` stamp (`STAMPS_PER_RELATIONSHIP`) only with `opts.stampsYellow: true`, the
+ * writer's setting for this relationship (off unless set); otherwise the batch is refused `stamp-not-on`, with an error
+ * that names no box and no colour (a log of it never tells a day). A writer leaves such a stamp out before it calls.
  */
-async function writeProposedValues(personConnection, streams, about, contents) {
+async function writeProposedValues(personConnection, streams, about, contents, opts = {}) {
+    if (opts?.stampsYellow !== true && (contents ?? []).some(c => isStamp(c) && exports.STAMPS_PER_RELATIONSHIP.includes(c.proposal?.content?.stamp))) {
+        throw new errors_ts_1.HDSLibError('writeProposedValues: a stamp this relationship has not turned on', { reason: 'stamp-not-on' });
+    }
     const conv = conversationOf(await listConversationItems(personConnection, streams, { about }), about);
     if (conv.identity === 'not-mine')
         notMine('writeProposedValues');
@@ -58115,18 +58126,23 @@ describe('[CNV] cmcConversation', function () {
     const notRead = (column) => ({ kind: 'proposed-value', about: DOC, candidateId: 'n-' + column, printed: { label: String(column) }, ...box(column), status: 'unmapped', reason: 'not-read', extraction: X });
     const item = (id, content, created = 10) => ({ id, kind: content.kind, about: DOC, direction: content.kind === 'answer' ? 'sent' : 'received', content, created, modified: created, time: created });
 
-    it('[CNVST1] a stamp: check or ask stamp-differs, never clear, its id as written, never yellow; stamp-differs on an ask with its proposal and box', () => {
+    it('[CNVST1] a stamp: check or ask stamp-differs, never clear, its id as written, yellow as any other (4.79.0); stamp-differs on an ask with its proposal and box', () => {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.REASON_STAMP_DIFFERS, 'stamp-differs');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.STAMP_ITEM_KEY, 'fertility-cycles-chart-stamp');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.STAMPS_PER_RELATIONSHIP, ['yellow', 'yellow-baby']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.STAMPS_NEVER_PROPOSED, _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.STAMPS_PER_RELATIONSHIP, 'deprecated alias');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isStamp(stamp(14)) && !_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isStamp(value(14)) && !_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isStamp(null));
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(stamp(14)), []);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(stamp(14, 'white-baby')), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(stamp(14, 'yellow')), [], '4.79.0: a yellow stamp as any other');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(stamp(14, 'yellow-baby')), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(differs(stamp(14, 'yellow'))), []);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(differs(stamp(14))), []);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(differs(value(14))), []);
       const { grid: _g, ...noGrid } = stamp(14);
       const { proposal: _p, ...noProposal } = differs(value(14));
       const bad = [
-        stamp(14, 'green', { status: 'clear' }), stamp(14, 'yellow'), stamp(14, 'yellow-baby'), stamp(14, 'green', { printed: { label: '14', value: 'red' } }),
+        stamp(14, 'green', { status: 'clear' }), stamp(14, 'yellow', { status: 'clear' }), stamp(14, 'green', { printed: { label: '14', value: 'red' } }),
         stamp(14, 'green', { printed: { label: '14' } }), noGrid, stamp(14, 'green', { anchor: { eventId: DOC, attachmentId: 'att1', page: 1 } }),
         stamp(14, 'green', { status: 'ask', reason: 'marked-unsure' }), stamp(14, 'green', { status: 'unmapped', reason: 'not-read' }),
         { ...value(14), reason: 'stamp-differs' }, noProposal
@@ -58150,7 +58166,19 @@ describe('[CNV] cmcConversation', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(res.created.map(c => c.candidateId), ['c-14', 's-14', 'c-15', 's-15', 's-16', 'n-17', 's-17']);
     });
 
-    it('[CNVST3] confirmable alone only once shown; never clear, never yellow; a stamp-differs box confirmed whole, corrected one part at a time', () => {
+    it('[CNVST2Y] (4.79.0) a yellow stamp is written only with the relationship\'s stampsYellow; refused naming no box and no colour', async () => {
+      const { person, streams } = await setup();
+      for (const batch of [[stamp(14, 'yellow')], [value(15), differs(stamp(15, 'yellow-baby'))]]) {
+        await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, batch), (e) => e.innerObject?.reason === 'stamp-not-on' && !/yellow|\b1[45]\b|box/.test(e.message), JSON.stringify(batch.map(b => b.candidateId)));
+        await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, batch, { stampsYellow: false }), (e) => e.innerObject?.reason === 'stamp-not-on');
+      }
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [stamp(14, 'yellow'), differs(value(15)), differs(stamp(15, 'yellow-baby')), stamp(16)], { stampsYellow: true });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(res.created.map(c => c.candidateId), ['s-14', 'c-15', 's-15', 's-16']);
+      const other = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, streams, DOC, [stamp(17, 'red')]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(other.created.map(c => c.candidateId), ['s-17'], 'other stamps need no setting');
+    });
+
+    it('[CNVST3] confirmable alone only once shown; never clear, yellow as any other (4.79.0); a stamp-differs box confirmed whole, corrected one part at a time', () => {
       const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([
         item('v1', value(14)), item('v2', stamp(14)), item('v3', differs(value(15))), item('v4', differs(stamp(15, 'red'))),
         item('v5', stamp(16, 'green', { status: 'clear' })), item('v6', stamp(17, 'yellow'))
@@ -58158,7 +58186,8 @@ describe('[CNV] cmcConversation', function () {
       const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-14'), ENGINES), null);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-16'), ENGINES), 'status', 'a stamp is never clear');
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-17'), ENGINES), 'status', 'a contact never proposes yellow');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-17'), ENGINES), null, '4.79.0: a yellow stamp is confirmable as any other');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.stampsNotShown(conv, ['s-17'], []), ['s-17'], 'and confirmed only once shown, as any stamp');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-15'), ENGINES), 'status');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pv('s-15'), ENGINES, { ask: true }), null);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.stampsNotShown(conv, ['c-14', 's-14', 's-15'], ['s-15']), ['s-14']);
