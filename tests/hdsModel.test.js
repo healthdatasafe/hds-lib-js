@@ -375,12 +375,12 @@ describe('[MODX] Model', () => {
         { id: 'profile-name', name: 'Name', parentId: 'profile' },
         {
           id: 'profile-date-of-birth',
-          name: 'Date of Birth',
+          name: 'Date of birth',
           parentId: 'profile'
         },
         {
           id: 'body-vulva-mucus-stretch',
-          name: 'Vulva Mucus Stretch',
+          name: 'Vulva mucus stretch',
           parentId: 'body-vulva-mucus'
         }
       ]);
@@ -430,12 +430,12 @@ describe('[MODX] Model', () => {
         { streamId: 'profile-name', defaultName: 'Name', level: 'read' },
         {
           streamId: 'profile-date-of-birth',
-          defaultName: 'Date of Birth',
+          defaultName: 'Date of birth',
           level: 'read'
         },
         {
           streamId: 'body-vulva-mucus-stretch',
-          defaultName: 'Vulva Mucus Stretch',
+          defaultName: 'Vulva mucus stretch',
           level: 'read'
         }
       ];
@@ -522,7 +522,7 @@ describe('[MODX] Model', () => {
         },
         {
           streamId: 'body-vulva-mucus-stretch',
-          defaultName: 'Vulva Mucus Stretch',
+          defaultName: 'Vulva mucus stretch',
           level: 'read'
         }
       ];
