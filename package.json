@@ -1,6 +1,6 @@
 {
   "name": "hds-lib",
-  "version": "2.123.0",
+  "version": "2.124.0",
   "description": "Health Data Safe - Library",
   "type": "module",
   "engines": {
@@ -65,7 +65,7 @@
     "webpack-cli": "^6.0.1"
   },
   "dependencies": {
-    "@pryv/cmc": "3.28.0",
+    "@pryv/cmc": "3.29.0",
     "@pryv/delegation": "3.24.0",
     "@pryv/encryption": "3.23.0",
     "@pryv/monitor": "3.23.0",

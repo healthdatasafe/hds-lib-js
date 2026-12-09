@@ -164,7 +164,9 @@ export async function checkGrantedCorrections (
 
 /**
  * Whether `cmc.acceptInvite` failed for sure: a CMC error other than a timeout (the platform may still finish it) or a
- * link already used (its grant exists). A network error or anything untyped is not sure.
+ * link already used (its grant exists). A network error or anything untyped is not sure. From open-pryv.io 2.0.0-rc.101
+ * (`@pryv/cmc` 3.29.0) `cmc-capability-consumed` also answers an accept retried on a single-use link another accept took:
+ * still not sure here, the grant her app made stays until the requester ends that relationship.
  */
 export function isDefiniteAcceptFailure (e: unknown): boolean {
   const id = (e as { id?: unknown })?.id;
