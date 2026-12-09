@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **`cmcFormSpec.listFormSpecs` returns `[]` on a fresh account** whose `:_cmc:apps:<appCode>` stream does not exist yet, instead of throwing `unknown-referenced-resource` (B-2026-12-09-10).
+
 ## [2.123.0] - 2026-12-08
 
 ### Changed (plan 128 D116, data-model 4.79.0: a yellow stamp proposed as any other, per relationship)

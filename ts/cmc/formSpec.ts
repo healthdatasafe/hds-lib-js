@@ -33,6 +33,7 @@ import type { Permission } from '../appTemplates/interfaces.ts';
 import type { localizableText } from '../localizeText.ts';
 import { cmcText } from './cmcText.ts';
 import { ensureProfileShare, profileEndpointOf } from '../appDescription.ts';
+import { pryvErrorCode } from './appScope.ts';
 import type {
   AppTemplateSection,
   CustomFieldDeclaration,
@@ -358,11 +359,18 @@ export async function listFormSpecs (
 ): Promise<FormSpecRecord[]> {
   const appCode = opts?.appCode ?? CMC_APP_CODES.COLLECTOR;
   const parentStream = cmc.appScope(appCode);
-  const events = await connection.apiOne('events.get', {
-    streams: [parentStream],
-    types: [FORM_SPEC_EVENT_TYPE],
-    limit: opts?.limit ?? 1000
-  } as any, 'events') as unknown as pryv.Event[];
+  let events: pryv.Event[];
+  try {
+    events = await connection.apiOne('events.get', {
+      streams: [parentStream],
+      types: [FORM_SPEC_EVENT_TYPE],
+      limit: opts?.limit ?? 1000
+    } as any, 'events') as unknown as pryv.Event[];
+  } catch (e) {
+    // A fresh account has no `:_cmc:apps:<appCode>` stream yet: no data set (B-2026-12-09-10).
+    if (pryvErrorCode(e) === 'unknown-referenced-resource') return [];
+    throw e;
+  }
   return (events ?? []).map(e => eventToFormSpecRecord(e, appCode));
 }
 

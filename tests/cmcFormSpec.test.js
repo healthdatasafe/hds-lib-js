@@ -166,6 +166,25 @@ describe('[CFSP] cmcFormSpec helpers', function () {
       await cmcFormSpec.listFormSpecs(conn, { limit: 50 });
       assert.equal(calls[0].params.limit, 50);
     });
+
+    function failingConnection (id) {
+      return {
+        async apiOne () {
+          const e = new Error(id);
+          e.innerObject = { id };
+          throw e;
+        }
+      };
+    }
+
+    it('[CFS45] returns [] on a fresh account where the app scope stream does not exist yet', async () => {
+      const records = await cmcFormSpec.listFormSpecs(failingConnection('unknown-referenced-resource'));
+      assert.deepEqual(records, []);
+    });
+
+    it('[CFS46] still throws any other api error', async () => {
+      await assert.rejects(() => cmcFormSpec.listFormSpecs(failingConnection('forbidden')), /forbidden/);
+    });
   });
 
   describe('[CFSG] getFormSpecById', function () {
