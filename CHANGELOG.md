@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [2.124.1] - 2026-12-10
+
+### Fixed
+
+- **`appDescription.ensureProfileShare` no longer keeps or mints a profile share every reader refuses**
+  (B-2026-12-09-3). A share created by an access with forced streams (open-pryv.io >= 2.0.0-rc.102 hands them down)
+  or `forbidden` restrictions carries those entries, fails the exact-permissions binding, and (forced streams) reads
+  none of the profile. Now: a minter whose `access-info` shows such entries is refused before anything is created; a
+  share that comes back with entries of its own is deleted and it throws; a same-name share every reader refuses is
+  deleted before minting (its name blocked a new one); a name held by a share this access cannot see gets a clear
+  error. The binding itself is unchanged (any extra entry already failed it), now said explicitly, and the audit entry
+  it ignores is the access's own `:_audit:access-<id>` when the id is known.
+
+### Tests
+
+- [RQPF7] inherited `forcedStreams` / `webhooks: forbidden` on the created share: deleted, throws. [RQPF8] the minter's
+  `access-info` passes entries on: refused before any call. [RQPF9] a stale share deleted first, then minted; a name
+  held by an unseen share. [RQPF3] a share with a `forcedStreams` entry reads nothing.
+
 ## [2.124.0] - 2026-12-10
 
 ### Fixed
