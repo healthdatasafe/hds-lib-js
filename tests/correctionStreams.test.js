@@ -1,5 +1,6 @@
 import { assert } from './test-utils/deps-node.js';
 import { corrections } from '../ts/index.ts';
+import * as cmc from '@pryv/cmc';
 
 const COLLECTORS = ':_cmc:apps:hds-patient:collectors:monitor--api-x';
 const CHANNEL = [
@@ -195,6 +196,16 @@ describe('[CORS] corrections: the person\'s children', function () {
       assert.equal(corrections.isDefiniteAcceptFailure(err(id)), false, id);
     }
     assert.equal(corrections.isDefiniteAcceptFailure(new TypeError('fetch failed')), false);
+  });
+
+  it('[CORS14b] isDefiniteAcceptFailure: the ids it reads are @pryv/cmc errorIds (3.29.0: the server catalogue)', () => {
+    assert.equal(cmc.errorIds.CAPABILITY_TIMEOUT, 'cmc-capability-timeout');
+    assert.equal(cmc.errorIds.CAPABILITY_CONSUMED, 'cmc-capability-consumed');
+    assert.equal(cmc.errorIds.CAPABILITY_ALREADY_ACCEPTED_BY_YOU, 'cmc-capability-already-accepted-by-you');
+    // 3.29.0 (open-pryv.io 2.0.0-rc.101): the requester-side retry reasons of a single-use link, never an accept's own answer
+    for (const k of ['INCOMING_ACCEPT_UNFINISHED', 'INCOMING_ACCEPT_LINK_CLAIMED', 'INCOMING_ACCEPT_CAPABILITY_UNREADABLE']) {
+      assert.equal(typeof cmc.errorIds[k], 'string', k);
+    }
   });
 
   it('[CORS12] correctionsAskRefusal: a minted ask is narrowable only with a choice, not mandatory, and something else', () => {

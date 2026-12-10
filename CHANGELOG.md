@@ -2,7 +2,22 @@
 
 ## [Unreleased]
 
+## [2.124.0] - 2026-12-10
+
+### Fixed
+
 - **`cmcFormSpec.listFormSpecs` returns `[]` on a fresh account** whose `:_cmc:apps:<appCode>` stream does not exist yet, instead of throwing `unknown-referenced-resource` (B-2026-12-09-10).
+
+### Changed (open-pryv.io 2.0.0-rc.101: a single-use invite pairs exactly once)
+
+- **Dependencies**: `@pryv/cmc` 3.28.0 → 3.29.0 (`pryv`, `@pryv/encryption` stay 3.23.0, `@pryv/delegation` 3.24.0: the same
+  release train, unchanged). Additive: `cmc.errorIds` mirrors the whole server catalogue, among them the requester-side retry
+  reasons of rc.101 (`cmc-incoming-accept-unfinished`, `cmc-incoming-accept-link-claimed`,
+  `cmc-incoming-accept-capability-unreadable`, retryable) and `CAPABILITY_ACCESS_NOT_FOUND` (`cmc-capability-access-not-found`;
+  cores up to rc.101 recorded `capability-access-not-found`); `CmcErrorId` holds every value. No code change here:
+  `corrections.isDefiniteAcceptFailure` still reads `cmc-capability-consumed` as not sure (from rc.101 it also answers an accept
+  retried on a single-use link another accept took; the grant her app made stays until the requester ends it). A test keeps the
+  ids it reads equal to `@pryv/cmc`'s.
 
 ## [2.123.0] - 2026-12-08
 
@@ -3369,8 +3384,6 @@ API surface frozen: no more `Collector` / `CollectorClient` / `CollectorInvite` 
 Callers can pin to `github:healthdatasafe/hds-lib-js#0fedc1d` (the last pre-1.0 commit) until ported to the CMC API. `bridge-redcap` is frozen on this pin pending its own port — see [`_macro/bridge-redcap/CLAUDE.md`](../../bridge-redcap/CLAUDE.md) for the port checklist.
 
 For the doctor-side form-storage migration, see `doctor-dashboard/app/formSpecAdapter.ts` (CollectorRequest ↔ FormSpec translators) and `doctor-dashboard/app/cmcDoctor.ts` (`saveFormSpec` / `listInviteRecordsFor` / etc.) for the reference port.
-
-## [Unreleased]
 
 ### Removed
 
