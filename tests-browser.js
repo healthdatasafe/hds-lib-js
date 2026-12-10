@@ -18991,9 +18991,10 @@ const localizeText_ts_1 = __webpack_require__(/*! ../localizeText.js */ "./ts/lo
 /**
  * The newest converter version this hds-lib reads, per item key. A version above it may carry what this engine
  * does not know (cervical-fluid v1: options with `produce: false`; v2: annotation `notFor`, read by hds-forms-js; v3:
- * which Creighton codes are produced), so it is never fetched. An item key not listed reads v0.
+ * which Creighton codes are produced; v4: Marquette `L` / `H` / `P`, read only, with `produce: false` and
+ * `offer: false`), so it is never fetched. An item key not listed reads v0.
  */
-exports.SUPPORTED_CONVERTER_VERSIONS = { 'cervical-fluid': 'v3', mood: 'v0' };
+exports.SUPPORTED_CONVERTER_VERSIONS = { 'cervical-fluid': 'v4', mood: 'v0' };
 const versionNumber = (v) => /^v\d+$/.test(v) ? Number(v.slice(1)) : NaN;
 /**
  * The pack version to fetch: the highest of the model's published `versions` not above what this hds-lib supports.
@@ -52893,9 +52894,10 @@ function makeBaseModel () {
 }
 
 /**
- * `fertility-monitor-lh-marquette` as data-model ships it once it is canonical (definitions/items/fertility.yaml).
- * Cycle Intelligence wrote it first as an overlay item; its overlay restates the same key, streamId, eventType,
- * type and options.
+ * A fixture for an overlay item that becomes canonical: Cycle Intelligence's overlay item
+ * `fertility-monitor-lh-marquette`, as if data-model shipped it under the same key, and an overlay that restates the
+ * same key, streamId, eventType, type and options. data-model did not: its monitor reading is the separate item
+ * `fertility-monitor-reading` (`fertility/monitor-reading-v1`), so this item stays the overlay's own.
  */
 function marquetteItem () {
   return {
@@ -64498,10 +64500,10 @@ describe('[CPKV] converter pack version', () => {
   });
 
   it('[CPKV2] a version above what it supports is never fetched', async () => {
-    served = { [url('pack-v3.json')]: packOf('v3', 'v3'), [url('pack-v4.json')]: packOf('v4', 'v4') };
-    const engine = await convertersFor({ latestVersion: 'v4', versions: ['v0', 'v1', 'v2', 'v3', 'v4'] }).ensureEngine(ITEM);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(engine.converterVersion, 'v3');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(requested, [url('pack-v3.json')]);
+    served = { [url('pack-v4.json')]: packOf('v4', 'v4'), [url('pack-v5.json')]: packOf('v5', 'v5') };
+    const engine = await convertersFor({ latestVersion: 'v5', versions: ['v0', 'v1', 'v2', 'v3', 'v4', 'v5'] }).ensureEngine(ITEM);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(engine.converterVersion, 'v4');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(requested, [url('pack-v4.json')]);
   });
 
   it('[CPKV3] an index without versions (data-model before the versioned packs) reads pack-latest.json', async () => {
@@ -64543,11 +64545,32 @@ describe('[CPKV] converter pack version', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([event.content.source.engineVersion, event.content.source.modelVersion], ['v1', 'v0']);
   });
 
+  it('[CPKV9] a model that publishes v0 to v3 only (before cervical-fluid v4) still reads pack-v3', async () => {
+    served = { [url('pack-v3.json')]: packOf('v3', 'v3') };
+    const engine = await convertersFor({ latestVersion: 'v3', versions: ['v0', 'v1', 'v2', 'v3'] }).ensureEngine(ITEM);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(engine.converterVersion, 'v3');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(requested, [url('pack-v3.json')]);
+  });
+
+  it('[CPKV10] v4-shaped options (Marquette L / H / P: produce and offer false) are read, never produced', async () => {
+    const pack = packOf('v4', 'v4');
+    pack.methods[0].components[0].options.push({ value: 'P', label: { en: 'Peak' }, vector: { a: 0.5 }, produce: false, offer: false });
+    served = { [url('pack-v4.json')]: pack };
+    const converters = convertersFor({ latestVersion: 'v4', versions: ['v0', 'v1', 'v2', 'v3', 'v4'] });
+    const event = await converters.convertMethodToEvent(ITEM, 'm', 'P');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(event.content.vectors, { a: 0.5 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([event.content.source.engineVersion, event.content.source.modelVersion], ['v4', 'v4']);
+    const back = await converters.convertMethodToMethod(ITEM, 'm', 'm', 'P');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(back.data, 'x');
+  });
+
   it('[CPKV8] packVersionFor: numeric order, bad names ignored, unknown item keys read v0', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.SUPPORTED_CONVERTER_VERSIONS['cervical-fluid'], 'v3');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.SUPPORTED_CONVERTER_VERSIONS['cervical-fluid'], 'v4');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('cervical-fluid', ['v1', 'v0']), 'v1');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('cervical-fluid', ['v0', 'v10', 'v3']), 'v3');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('cervical-fluid', ['v0', 'v10', 'v4']), 'v0');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('cervical-fluid', ['v0', 'v10', 'v4']), 'v4');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('cervical-fluid', ['v0', 'v10', 'v5']), 'v0');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('cervical-fluid', ['v0', 'v1', 'v2', 'v3']), 'v3');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('cervical-fluid', ['v0', 'v1-draft', 3]), 'v0');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('mood', ['v0', 'v1']), 'v0');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual((0,_ts_HDSModel_HDSModel_Converters_ts__WEBPACK_IMPORTED_MODULE_2__.packVersionFor)('new-item', ['v0', 'v1']), 'v0');
