@@ -63,7 +63,8 @@ describe('[RQPF] requester profile (plan 147)', function () {
     assert.equal(await readRequesterProfile(other, CP, deps), null);
     assert.equal(await readRequesterProfile(EP, CP, deps), null);
     const name = [{ type: 'contact/display-name', streamIds: ['profile-display-name'], content: 'Acme' }];
-    for (const wider of [{ type: 'app' }, { permissions: [...SHARE_PERMS, { streamId: 'profile', level: 'read' }] }, { permissions: [{ streamId: '*', level: 'read' }] }]) {
+    for (const wider of [{ type: 'app' }, { permissions: [...SHARE_PERMS, { streamId: 'profile', level: 'read' }] }, { permissions: [{ streamId: '*', level: 'read' }] },
+      { permissions: [...SHARE_PERMS, { feature: 'forcedStreams', streams: ['diary'] }] }]) {
       _resetRequesterProfileReads();
       assert.equal(await readRequesterProfile(EP, CP, { pryv: fakePryv({ [EP]: { username: 'acme', events: name, ...wider } }) }), null, JSON.stringify(wider));
     }
@@ -103,6 +104,48 @@ describe('[RQPF] requester profile (plan 147)', function () {
     assert.deepEqual(writes.pop().update.content, { a: 1, hdsProfile: { apiEndpoint: EP } });
     assert.equal(await mirrorRequesterMetaOnAcceptEvent(conn, 'e1', { hdsApp: { manifest: 'nope' } }, bound), false);
     assert.equal(writes.length, 0);
+  });
+
+  /** A requester connection stand-in: `accesses.create` answers with `inherit` appended, as the core does */
+  function minter ({ existing = [], inherit = [], info = null, createError = null } = {}) {
+    const calls = [];
+    const conn = {
+      apiOne: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'accesses.get') return existing;
+        if (method === 'accesses.create') {
+          if (createError) throw Object.assign(new Error(createError), { id: createError });
+          return { id: 'acc-new', type: 'shared', name: params.name, apiEndpoint: 'https://new@acme.demo.datasafe.dev/', permissions: [...params.permissions, ...inherit] };
+        }
+        return {};
+      }
+    };
+    if (info) conn.accessInfo = async () => info;
+    return { conn, calls, of: (m) => calls.filter(([c]) => c === m) };
+  }
+  const FORCED = { feature: 'forcedStreams', streams: ['diary'] };
+
+  it('[RQPF7] B-2026-12-09-3: a share that comes back with inherited entries (forced streams, a forbidden restriction) is deleted and it throws', async () => {
+    for (const inherit of [[FORCED], [{ feature: 'webhooks', setting: 'forbidden' }]]) {
+      const m = minter({ inherit });
+      await assert.rejects(ensureProfileShare(m.conn), new RegExp(inherit[0].feature));
+      assert.deepEqual(m.of('accesses.delete'), [['accesses.delete', { id: 'acc-new' }]]);
+    }
+  });
+
+  it('[RQPF8] a minter whose access-info passes entries on is refused before anything is created', async () => {
+    const m = minter({ info: { type: 'app', permissions: [{ streamId: '*', level: 'read' }, FORCED] } });
+    await assert.rejects(ensureProfileShare(m.conn), /forcedStreams/);
+    assert.equal(m.calls.length, 0);
+  });
+
+  it('[RQPF9] a stale same-name share every reader refuses is deleted first, then a good one is minted; a name held by an unseen share says so', async () => {
+    const stale = { id: 'acc-old', type: 'shared', name: 'hds-requester-profile', apiEndpoint: 'https://old@acme.demo.datasafe.dev/', permissions: [...SHARE_PERMS, FORCED] };
+    const m = minter({ existing: [stale] });
+    assert.equal(await ensureProfileShare(m.conn), 'https://new@acme.demo.datasafe.dev/');
+    const order = m.calls.filter(([c]) => c.startsWith('accesses.')).map(([c, p]) => c === 'accesses.delete' ? 'delete:' + p.id : c);
+    assert.deepEqual(order, ['accesses.get', 'delete:acc-old', 'accesses.create']);
+    await assert.rejects(ensureProfileShare(minter({ createError: 'item-already-exists' }).conn), /another access/);
   });
 
   describe('[RQPF-D] on demo', function () {

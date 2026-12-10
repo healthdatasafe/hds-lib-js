@@ -447,13 +447,33 @@ async function readProfileOnce (
   return displayName == null && pictureUrl == null ? null : { displayName, pictureUrl };
 }
 
-/** A `shared` access with exactly `read` on `PROFILE_SHARE_STREAMS`: never a wider access a group member could point at */
-function isProfileShare (access: { type?: string; permissions?: Array<{ streamId?: string; level?: string }> } | null | undefined): boolean {
-  // the core adds `:_system:account` at `none` and `read` on the access's own audit stream to every access
-  const perms = (access?.permissions ?? []).filter(p => !(String(p.streamId).startsWith(':_system:') && p.level === 'none') &&
-    !(String(p.streamId).startsWith(':_audit:access-') && p.level === 'read'));
-  return access?.type === 'shared' && perms.length === PROFILE_SHARE_STREAMS.length &&
+type PermissionLike = { streamId?: string; level?: string; feature?: string; streams?: unknown; setting?: string };
+type AccessShape = { id?: string; type?: string; name?: string; apiEndpoint?: string; permissions?: PermissionLike[] };
+
+/** The entries beyond the core's own (`:_system:account` at `none`, `read` on the access's own audit stream) */
+function ownPermissions (access: AccessShape | null | undefined): PermissionLike[] {
+  const audit = access?.id != null ? ':_audit:access-' + access.id : null;
+  return (access?.permissions ?? []).filter(p => !(String(p.streamId).startsWith(':_system:') && p.level === 'none') &&
+    !(p.level === 'read' && (audit != null ? p.streamId === audit : String(p.streamId).startsWith(':_audit:access-'))));
+}
+
+/**
+ * A `shared` access with exactly `read` on `PROFILE_SHARE_STREAMS`: never a wider access a group member could point at.
+ * Any further entry refuses it, a feature entry included (the count already does; said here on purpose): a
+ * `forcedStreams` one (B-2026-12-09-3), which a share minted by an access holding forced streams inherits
+ * (open-pryv.io >= 2.0.0-rc.102) and which lets it read none of the profile events, or a `forbidden` restriction an app
+ * access passes on (`secretSharing`, `webhooks`, `accessCreation`).
+ */
+function isProfileShare (access: AccessShape | null | undefined): boolean {
+  const perms = ownPermissions(access);
+  return access?.type === 'shared' && perms.length === PROFILE_SHARE_STREAMS.length && !perms.some(p => p.feature != null) &&
     PROFILE_SHARE_STREAMS.every(id => perms.some(p => p.streamId === id && p.level === 'read'));
+}
+
+/** What a minting access would pass on to a share it creates: its forced streams and `forbidden` restrictions */
+function inheritedByShare (permissions: PermissionLike[] | null | undefined): string[] {
+  return (permissions ?? []).filter(p => p?.feature === 'forcedStreams' || (p?.feature != null && p.setting === 'forbidden'))
+    .map(p => String(p.feature));
 }
 
 function pictureOf (conn: any, event: any): string | null {
@@ -477,21 +497,50 @@ export function _resetRequesterProfileReads (): void {
 /**
  * Requester-side: the endpoint of the account's profile share, minted once (`PROFILE_SHARE_NAME`, `read` on
  * `PROFILE_SHARE_STREAMS` only) and reused by every invite. Creates the two profile streams when missing. Needs a
- * personal token, or an app token that holds `read` on both streams. Returns the share's `apiEndpoint`, token included.
+ * personal token, or an app token that holds `read` on both streams and passes nothing on to a share it creates: no
+ * forced streams, no `forbidden` restriction (B-2026-12-09-3). Such a share carries the extra entries and every reader
+ * refuses it, so this checks the minter first (`access-info`, when the connection has it), deletes a share minted anyway,
+ * and throws. A same-name share every reader refuses (minted before) is deleted first: no reader ever used it, and its
+ * name blocks a new one. Returns the share's `apiEndpoint`, token included.
  */
-export async function ensureProfileShare (connection: ConnectionLike): Promise<string> {
-  const accesses = await connection.apiOne('accesses.get', {}, 'accesses') as Array<{ type?: string; name?: string; apiEndpoint?: string; permissions?: Array<{ streamId?: string; level?: string }> }>;
-  const existing = (accesses ?? []).find(a => a.name === PROFILE_SHARE_NAME && isProfileShare(a));
+export async function ensureProfileShare (connection: ConnectionLike & { accessInfo?: () => Promise<unknown> }): Promise<string> {
+  const refuse = (what: string, extra: string[]): Error => new Error(`ensureProfileShare: ${what} (${extra.join(', ')}), so every reader refuses a share it mints; mint it from a personal token or an access without forced streams or forbidden restrictions`);
+  if (typeof connection.accessInfo === 'function') {
+    const info = await connection.accessInfo() as AccessShape | null;
+    const extra = inheritedByShare(info?.permissions);
+    if (extra.length > 0) throw refuse('this access passes on its own entries', extra);
+  }
+  const accesses = await connection.apiOne('accesses.get', {}, 'accesses') as AccessShape[];
+  const sameName = (accesses ?? []).filter(a => a.name === PROFILE_SHARE_NAME && a.type === 'shared');
+  const existing = sameName.find(a => isProfileShare(a));
   if (existing?.apiEndpoint) return existing.apiEndpoint;
+  for (const stale of sameName) if (stale.id) await connection.apiOne('accesses.delete', { id: stale.id });
   await connection.apiOne('streams.create', { id: 'profile', name: 'Profile' }, 'stream').catch(() => { /* exists */ });
   for (const id of PROFILE_SHARE_STREAMS) {
     await connection.apiOne('streams.create', { id, name: id, parentId: 'profile' }, 'stream').catch(() => { /* exists */ });
   }
-  const created = await connection.apiOne('accesses.create', {
-    type: 'shared',
-    name: PROFILE_SHARE_NAME,
-    permissions: PROFILE_SHARE_STREAMS.map(streamId => ({ streamId, level: 'read' }))
-  }, 'access') as { apiEndpoint?: string };
+  let created: AccessShape;
+  try {
+    created = await connection.apiOne('accesses.create', {
+      type: 'shared',
+      name: PROFILE_SHARE_NAME,
+      permissions: PROFILE_SHARE_STREAMS.map(streamId => ({ streamId, level: 'read' }))
+    }, 'access') as AccessShape;
+  } catch (e) {
+    const id = (e as { id?: string, innerObject?: { id?: string } })?.id ?? (e as { innerObject?: { id?: string } })?.innerObject?.id;
+    if (id === 'item-already-exists') {
+      throw new Error(`ensureProfileShare: a "${PROFILE_SHARE_NAME}" share this access cannot see (minted by another access) holds the name; delete it from the personal token`);
+    }
+    throw e;
+  }
+  if (!isProfileShare(created)) {
+    const extra = ownPermissions(created).filter(p => p.feature != null).map(p => String(p.feature));
+    let kept = '';
+    if (created?.id) {
+      try { await connection.apiOne('accesses.delete', { id: created.id }); } catch { kept = `; the share ${created.id} could not be deleted`; }
+    }
+    throw new Error(refuse('the share came back with entries of its own', extra.length > 0 ? extra : ['unexpected permissions']).message + kept);
+  }
   if (!created?.apiEndpoint) throw new Error('ensureProfileShare: no apiEndpoint returned');
   return created.apiEndpoint;
 }
