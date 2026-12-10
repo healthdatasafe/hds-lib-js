@@ -46,10 +46,10 @@ describe('[HDSP] HDSProfile (dev API)', function () {
     // Create profile stream tree
     await connection.api([
       { method: 'streams.create', params: { id: 'profile', name: 'Profile' } },
-      { method: 'streams.create', params: { id: 'profile-display-name', name: 'Display Name', parentId: 'profile' } },
+      { method: 'streams.create', params: { id: 'profile-display-name', name: 'Display name', parentId: 'profile' } },
       { method: 'streams.create', params: { id: 'profile-avatar', name: 'Avatar', parentId: 'profile' } },
       { method: 'streams.create', params: { id: 'profile-name', name: 'Name', parentId: 'profile' } },
-      { method: 'streams.create', params: { id: 'profile-date-of-birth', name: 'Date of Birth', parentId: 'profile' } },
+      { method: 'streams.create', params: { id: 'profile-date-of-birth', name: 'Date of birth', parentId: 'profile' } },
       { method: 'streams.create', params: { id: 'profile-sex', name: 'Sex', parentId: 'profile' } },
       { method: 'streams.create', params: { id: 'profile-address', name: 'Address', parentId: 'profile' } },
     ]);
