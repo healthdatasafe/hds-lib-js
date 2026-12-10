@@ -308,6 +308,15 @@ const errorIds = Object.freeze({
   // `expiresAt: null` (no expiry) on a single-use invite. No expiry is
   // only allowed with `mode: 'open-link'`.
   CAPABILITY_NO_EXPIRY_NOT_ALLOWED: 'cmc-capability-no-expiry-not-allowed',
+  // An invite (a request with a capability) written on no `:_cmc:apps:*`
+  // stream by a token other than the account's personal one: write it on the
+  // app's `:_cmc:apps:<app>[:...]` stream.
+  CAPABILITY_REQUEST_APP_SCOPE_REQUIRED: 'cmc-capability-request-app-scope-required',
+  // The same invite written by the personal token: its `requesterMeta.appId`
+  // names the app scope then, and is missing or not an app code (lower-case
+  // letters, digits and `-`, at most 100 characters, not `chats` or
+  // `collectors`).
+  CAPABILITY_REQUEST_APP_ID_INVALID: 'cmc-capability-request-app-id-invalid',
   // Trigger-event content shape
   HANDLER_MISSING_CAPABILITY_URL: 'cmc-handler-missing-capability-url',
   HANDLER_MISSING_CAPABILITY_ID: 'cmc-handler-missing-capability-id',
@@ -461,6 +470,30 @@ const errorIds = Object.freeze({
   // identity whose per-peer stream ids would be the same (accept trigger
   // `failure.reason`, permanent; open-pryv.io 2.0.0-rc.99).
   COUNTERPARTY_IDENTITY_CONFLICT: 'cmc-counterparty-identity-conflict',
+  // The same check could not be made (the accesses or the streams could not
+  // be read). Nothing created; retried (open-pryv.io 2.0.0-rc.99).
+  COUNTERPARTY_CONFLICT_CHECK_FAILED: 'cmc-counterparty-conflict-check-failed',
+  // The capability URL, or the peer's apiEndpoint, may not be called (private
+  // or reserved address, http, redirect, oversized answer). Permanent
+  // (open-pryv.io 2.0.0-rc.56).
+  CAPABILITY_DESTINATION_REFUSED: 'cmc-capability-destination-refused',
+  HANDLER_DESTINATION_REFUSED: 'cmc-handler-destination-refused',
+  // Accepter side, on the accept trigger: a redelivered accept answered that
+  // the link is already taken by this account while the grant has no
+  // back-channel yet. The grant is kept and the pairing awaited by the next
+  // retry; retryable (open-pryv.io 2.0.0-rc.100).
+  HANDLER_ACCEPT_AWAITING_PAIRING: 'cmc-handler-accept-awaiting-pairing',
+  // Requester side, seen in the retry queue (open-pryv.io 2.0.0-rc.101).
+  // All three are retryable.
+  // The record of an accept received through an invite link whose handling
+  // was cut (a worker stopped or crashed); the retry loop finishes it.
+  INCOMING_ACCEPT_UNFINISHED: 'cmc-incoming-accept-unfinished',
+  // A retried accept found its single-use link claimed by another accepter's
+  // accept being handled. Nothing written.
+  INCOMING_ACCEPT_LINK_CLAIMED: 'cmc-incoming-accept-link-claimed',
+  // A retried accept could not read its link's capability access, or the
+  // relationships it is judged against. Nothing written.
+  INCOMING_ACCEPT_CAPABILITY_UNREADABLE: 'cmc-incoming-accept-capability-unreadable',
   REVOKE_DELETE_FAILED: 'cmc-revoke-delete-failed',
   REVOKE_DELIVERY_FAILED: 'cmc-revoke-delivery-failed',
   REVOKE_FORBIDDEN: 'cmc-revoke-forbidden',
@@ -519,7 +552,86 @@ const errorIds = Object.freeze({
   // but the answer reached the client without the token: ask again.
   MEMBER_ACCESS_TOKEN_MISSING: 'cmc-member-access-token-missing',
   // Client-side: `acceptMembership` was given an ordinary offer.
-  MEMBERSHIP_OFFER_EXPECTED: 'cmc-membership-offer-expected'
+  MEMBERSHIP_OFFER_EXPECTED: 'cmc-membership-offer-expected',
+  // Accepter side, an accept run again by the server's retry loop: its
+  // trigger could not be read, the grant of an accept replaced since could
+  // not be deleted, or the accesses could not be read to judge again the
+  // access that wrote it. Retried.
+  HANDLER_TRIGGER_UNREADABLE: 'cmc-handler-trigger-unreadable',
+  HANDLER_REPLACED_GRANT_DELETE_FAILED: 'cmc-handler-replaced-grant-delete-failed',
+  HANDLER_WRITER_UNREADABLE: 'cmc-handler-writer-unreadable',
+  // The server's dispatch: the handler failed without naming a reason or
+  // threw, or the account's own identity could not be resolved. Retried.
+  DISPATCH_HANDLER_FAILED: 'cmc-dispatch-handler-failed',
+  DISPATCH_HANDLER_THREW: 'cmc-dispatch-handler-threw',
+  DISPATCH_SELF_IDENTITY_FAILED: 'cmc-dispatch-self-identity-failed',
+  // The capability an invalidate-link trigger names (or a refuse delivered
+  // through an invite link, on the requester's core) is not held by the
+  // account: never minted there, or deleted. Permanent. Cores up to
+  // open-pryv.io 2.0.0-rc.101 recorded it as `capability-access-not-found`.
+  CAPABILITY_ACCESS_NOT_FOUND: 'cmc-capability-access-not-found',
+  // The capability could not be flipped to `invalidated`
+  // (`failure.detail.cause`); the link stays open.
+  INVALIDATE_LINK_FAILED: 'cmc-invalidate-link-failed',
+  // Requester side: a refuse delivered through an invite link carries no
+  // `capabilityId`. Permanent.
+  INCOMING_REFUSE_MISSING_CAPABILITY_ID: 'cmc-incoming-refuse-missing-capability-id',
+  // Requester side, an accept received through an invite link.
+  INCOMING_ACCEPT_WRONG_TYPE: 'cmc-incoming-accept-wrong-type',
+  INCOMING_ACCEPT_NO_GRANTED_APIENDPOINT: 'cmc-incoming-accept-no-granted-apiendpoint',
+  INCOMING_ACCEPT_FROM_MISSING: 'cmc-incoming-accept-from-missing',
+  // It names another capability than the link it arrived through, or a
+  // counterparty whose relationship was made with another endpoint. Permanent.
+  INCOMING_ACCEPT_CAPABILITY_MISMATCH: 'cmc-incoming-accept-capability-mismatch',
+  INCOMING_ACCEPT_COUNTERPARTY_ENDPOINT_MISMATCH: 'cmc-incoming-accept-counterparty-endpoint-mismatch',
+  // Storage reads or writes that failed (the relationship access could not
+  // be updated to the new grant, among them); retried.
+  INCOMING_ACCEPT_SCOPE_LOOKUP_FAILED: 'cmc-incoming-accept-scope-lookup-failed',
+  INCOMING_ACCEPT_ANCHOR_STREAM_CREATE_FAILED: 'cmc-incoming-accept-anchor-stream-create-failed',
+  INCOMING_ACCEPT_AGE_UNREADABLE: 'cmc-incoming-accept-age-unreadable',
+  INCOMING_ACCEPT_BACK_CHANNEL_UPDATE_FAILED: 'cmc-incoming-accept-back-channel-update-failed',
+  // The back-channel access name is taken, yet no access holds it.
+  INCOMING_ACCEPT_BACK_CHANNEL_DUPLICATE_BUT_NOT_FOUND: 'cmc-incoming-accept-back-channel-duplicate-but-not-found',
+  // Accepter side, a back-channel delivered to `:_cmc:inbox`: another type or
+  // stream (permanent), no usable `from` or `apiEndpoint`, no matching data
+  // grant; the grant could not be stamped, or a grant it replaces could not
+  // be ended (`failure.detail.failedAccessIds`), both retried; storage wiring
+  // faults.
+  BACK_CHANNEL_WRONG_TYPE: 'cmc-back-channel-wrong-type',
+  BACK_CHANNEL_WRONG_STREAM: 'cmc-back-channel-wrong-stream',
+  BACK_CHANNEL_FROM_MISSING: 'cmc-back-channel-from-missing',
+  BACK_CHANNEL_NO_APIENDPOINT: 'cmc-back-channel-no-apiendpoint',
+  BACK_CHANNEL_DATA_GRANT_NOT_FOUND: 'cmc-back-channel-data-grant-not-found',
+  BACK_CHANNEL_UPDATE_FAILED: 'cmc-back-channel-update-failed',
+  BACK_CHANNEL_REPLACE_FAILED: 'cmc-back-channel-replace-failed',
+  BACK_CHANNEL_MALL_NO_GET: 'cmc-back-channel-mall-no-get',
+  BACK_CHANNEL_MALL_NO_UPDATE: 'cmc-back-channel-mall-no-update',
+  // A system trigger (alert, ack, scope request or update) on no collectors
+  // stream, or one no relationship serves, or a relationship whose handshake
+  // is not complete. Permanent.
+  SYSTEM_STREAM_NOT_COLLECTOR: 'cmc-system-stream-not-collector',
+  SYSTEM_COUNTERPARTY_ACCESS_NOT_FOUND: 'cmc-system-counterparty-access-not-found',
+  SYSTEM_NO_REMOTE_APIENDPOINT: 'cmc-system-no-remote-apiendpoint',
+  SYSTEM_NO_REMOTE_COLLECTOR_STREAM: 'cmc-system-no-remote-collector-stream',
+  // A revoke naming neither a counterparty (by its stream) nor an `accessId`,
+  // or no relationship access matching (permanent); in a revoke's
+  // `deliveryFailure.reason`, a delivery to the peer that threw.
+  REVOKE_COUNTERPARTY_MISSING: 'cmc-revoke-counterparty-missing',
+  REVOKE_COUNTERPARTY_ACCESS_NOT_FOUND: 'cmc-revoke-counterparty-access-not-found',
+  REVOKE_DELIVERY_THREW: 'cmc-revoke-delivery-threw',
+  // API errors (`error.data.id`, 400 `invalid-operation`) of the server's
+  // write hooks: content that does not validate (`data.errors`); a write on
+  // `:_cmc:inbox` by an access that is no relationship access, or of a type
+  // the inbox does not take (EVENT_TYPE_NOT_ALLOWED also refuses a
+  // `consent/refuse-cmc` a relationship access writes anywhere else); a stream
+  // created or moved into a plugin-managed region of `:_cmc:`; an invite
+  // whose capability could not be minted.
+  INVALID_EVENT_CONTENT: 'cmc-invalid-event-content',
+  NOT_COUNTERPARTY: 'cmc-not-counterparty',
+  EVENT_TYPE_NOT_ALLOWED: 'cmc-event-type-not-allowed',
+  RESERVED_STREAM: 'cmc-reserved-stream',
+  MINT_FAILED: 'cmc-mint-failed',
+  MINT_MISSING_USER: 'cmc-mint-missing-user'
 });
 
 // --- Level-1 protocol functions ---
@@ -554,7 +666,13 @@ class CmcError extends Error {
  * @param {Object} conn               pryv.Connection (provider side)
  * @param {Object} params
  * @param {string} params.appCode
- * @param {string} params.scopeStreamId          - e.g. ':_cmc:apps:my-app' or a subtree
+ * @param {string} params.scopeStreamId          - e.g. ':_cmc:apps:my-app' or a subtree:
+ *   the invite's app scope. Another stream is taken only from the account's
+ *   personal token, the scope being then `:_cmc:apps:<requesterMeta.appId>`
+ *   (`appCode` unless `requesterMeta` names another; refused with
+ *   `errorIds.CAPABILITY_REQUEST_APP_ID_INVALID` when it is not an app
+ *   code); any other token is refused there
+ *   (`errorIds.CAPABILITY_REQUEST_APP_SCOPE_REQUIRED`).
  * @param {string} params.displayName
  * @param {Array<{streamId,level:string}>} params.requestedPermissions
  * @param {'single-use'|'open-link'} [params.mode='single-use']
@@ -24105,13 +24223,28 @@ async function readProfileOnce(endpoint, counterparty, deps) {
     }
     return displayName == null && pictureUrl == null ? null : { displayName, pictureUrl };
 }
-/** A `shared` access with exactly `read` on `PROFILE_SHARE_STREAMS`: never a wider access a group member could point at */
+/** The entries beyond the core's own (`:_system:account` at `none`, `read` on the access's own audit stream) */
+function ownPermissions(access) {
+    const audit = access?.id != null ? ':_audit:access-' + access.id : null;
+    return (access?.permissions ?? []).filter(p => !(String(p.streamId).startsWith(':_system:') && p.level === 'none') &&
+        !(p.level === 'read' && (audit != null ? p.streamId === audit : String(p.streamId).startsWith(':_audit:access-'))));
+}
+/**
+ * A `shared` access with exactly `read` on `PROFILE_SHARE_STREAMS`: never a wider access a group member could point at.
+ * Any further entry refuses it, a feature entry included (the count already does; said here on purpose): a
+ * `forcedStreams` one (B-2026-12-09-3), which a share minted by an access holding forced streams inherits
+ * (open-pryv.io >= 2.0.0-rc.102) and which lets it read none of the profile events, or a `forbidden` restriction an app
+ * access passes on (`secretSharing`, `webhooks`, `accessCreation`).
+ */
 function isProfileShare(access) {
-    // the core adds `:_system:account` at `none` and `read` on the access's own audit stream to every access
-    const perms = (access?.permissions ?? []).filter(p => !(String(p.streamId).startsWith(':_system:') && p.level === 'none') &&
-        !(String(p.streamId).startsWith(':_audit:access-') && p.level === 'read'));
-    return access?.type === 'shared' && perms.length === exports.PROFILE_SHARE_STREAMS.length &&
+    const perms = ownPermissions(access);
+    return access?.type === 'shared' && perms.length === exports.PROFILE_SHARE_STREAMS.length && !perms.some(p => p.feature != null) &&
         exports.PROFILE_SHARE_STREAMS.every(id => perms.some(p => p.streamId === id && p.level === 'read'));
+}
+/** What a minting access would pass on to a share it creates: its forced streams and `forbidden` restrictions */
+function inheritedByShare(permissions) {
+    return (permissions ?? []).filter(p => p?.feature === 'forcedStreams' || (p?.feature != null && p.setting === 'forbidden'))
+        .map(p => String(p.feature));
 }
 function pictureOf(conn, event) {
     const attachment = event.attachments?.[0];
@@ -24133,22 +24266,60 @@ function _resetRequesterProfileReads() {
 /**
  * Requester-side: the endpoint of the account's profile share, minted once (`PROFILE_SHARE_NAME`, `read` on
  * `PROFILE_SHARE_STREAMS` only) and reused by every invite. Creates the two profile streams when missing. Needs a
- * personal token, or an app token that holds `read` on both streams. Returns the share's `apiEndpoint`, token included.
+ * personal token, or an app token that holds `read` on both streams and passes nothing on to a share it creates: no
+ * forced streams, no `forbidden` restriction (B-2026-12-09-3). Such a share carries the extra entries and every reader
+ * refuses it, so this checks the minter first (`access-info`, when the connection has it), deletes a share minted anyway,
+ * and throws. A same-name share every reader refuses (minted before) is deleted first: no reader ever used it, and its
+ * name blocks a new one. Returns the share's `apiEndpoint`, token included.
  */
 async function ensureProfileShare(connection) {
+    const refuse = (what, extra) => new Error(`ensureProfileShare: ${what} (${extra.join(', ')}), so every reader refuses a share it mints; mint it from a personal token or an access without forced streams or forbidden restrictions`);
+    if (typeof connection.accessInfo === 'function') {
+        const info = await connection.accessInfo();
+        const extra = inheritedByShare(info?.permissions);
+        if (extra.length > 0)
+            throw refuse('this access passes on its own entries', extra);
+    }
     const accesses = await connection.apiOne('accesses.get', {}, 'accesses');
-    const existing = (accesses ?? []).find(a => a.name === exports.PROFILE_SHARE_NAME && isProfileShare(a));
+    const sameName = (accesses ?? []).filter(a => a.name === exports.PROFILE_SHARE_NAME && a.type === 'shared');
+    const existing = sameName.find(a => isProfileShare(a));
     if (existing?.apiEndpoint)
         return existing.apiEndpoint;
+    for (const stale of sameName)
+        if (stale.id)
+            await connection.apiOne('accesses.delete', { id: stale.id });
     await connection.apiOne('streams.create', { id: 'profile', name: 'Profile' }, 'stream').catch(() => { });
     for (const id of exports.PROFILE_SHARE_STREAMS) {
         await connection.apiOne('streams.create', { id, name: id, parentId: 'profile' }, 'stream').catch(() => { });
     }
-    const created = await connection.apiOne('accesses.create', {
-        type: 'shared',
-        name: exports.PROFILE_SHARE_NAME,
-        permissions: exports.PROFILE_SHARE_STREAMS.map(streamId => ({ streamId, level: 'read' }))
-    }, 'access');
+    let created;
+    try {
+        created = await connection.apiOne('accesses.create', {
+            type: 'shared',
+            name: exports.PROFILE_SHARE_NAME,
+            permissions: exports.PROFILE_SHARE_STREAMS.map(streamId => ({ streamId, level: 'read' }))
+        }, 'access');
+    }
+    catch (e) {
+        const id = e?.id ?? e?.innerObject?.id;
+        if (id === 'item-already-exists') {
+            throw new Error(`ensureProfileShare: a "${exports.PROFILE_SHARE_NAME}" share this access cannot see (minted by another access) holds the name; delete it from the personal token`);
+        }
+        throw e;
+    }
+    if (!isProfileShare(created)) {
+        const extra = ownPermissions(created).filter(p => p.feature != null).map(p => String(p.feature));
+        let kept = '';
+        if (created?.id) {
+            try {
+                await connection.apiOne('accesses.delete', { id: created.id });
+            }
+            catch {
+                kept = `; the share ${created.id} could not be deleted`;
+            }
+        }
+        throw new Error(refuse('the share came back with entries of its own', extra.length > 0 ? extra : ['unexpected permissions']).message + kept);
+    }
     if (!created?.apiEndpoint)
         throw new Error('ensureProfileShare: no apiEndpoint returned');
     return created.apiEndpoint;
@@ -32574,7 +32745,9 @@ async function checkGrantedCorrections(connection, granted, opts) {
 }
 /**
  * Whether `cmc.acceptInvite` failed for sure: a CMC error other than a timeout (the platform may still finish it) or a
- * link already used (its grant exists). A network error or anything untyped is not sure.
+ * link already used (its grant exists). A network error or anything untyped is not sure. From open-pryv.io 2.0.0-rc.101
+ * (`@pryv/cmc` 3.29.0) `cmc-capability-consumed` also answers an accept retried on a single-use link another accept took:
+ * still not sure here, the grant her app made stays until the requester ends that relationship.
  */
 function isDefiniteAcceptFailure(e) {
     const id = e?.id;
@@ -34297,6 +34470,7 @@ const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ../HDSModel/HDSMod
 const constants_ts_1 = __webpack_require__(/*! ./constants.js */ "./ts/cmc/constants.ts");
 const cmcText_ts_1 = __webpack_require__(/*! ./cmcText.js */ "./ts/cmc/cmcText.ts");
 const appDescription_ts_1 = __webpack_require__(/*! ../appDescription.js */ "./ts/appDescription.ts");
+const appScope_ts_1 = __webpack_require__(/*! ./appScope.js */ "./ts/cmc/appScope.ts");
 /**
  * Event type for the canonical FormSpec template event on the doctor side.
  *
@@ -34491,11 +34665,20 @@ function eventToFormSpecRecord(event, appCode = constants_ts_1.CMC_APP_CODES.COL
 async function listFormSpecs(connection, opts) {
     const appCode = opts?.appCode ?? constants_ts_1.CMC_APP_CODES.COLLECTOR;
     const parentStream = patchedPryv_ts_1.cmc.appScope(appCode);
-    const events = await connection.apiOne('events.get', {
-        streams: [parentStream],
-        types: [exports.FORM_SPEC_EVENT_TYPE],
-        limit: opts?.limit ?? 1000
-    }, 'events');
+    let events;
+    try {
+        events = await connection.apiOne('events.get', {
+            streams: [parentStream],
+            types: [exports.FORM_SPEC_EVENT_TYPE],
+            limit: opts?.limit ?? 1000
+        }, 'events');
+    }
+    catch (e) {
+        // A fresh account has no `:_cmc:apps:<appCode>` stream yet: no data set (B-2026-12-09-10).
+        if ((0, appScope_ts_1.pryvErrorCode)(e) === 'unknown-referenced-resource')
+            return [];
+        throw e;
+    }
     return (events ?? []).map(e => eventToFormSpecRecord(e, appCode));
 }
 /**
@@ -53229,10 +53412,10 @@ describe('[HDSP] HDSProfile (dev API)', function () {
     // Create profile stream tree
     await connection.api([
       { method: 'streams.create', params: { id: 'profile', name: 'Profile' } },
-      { method: 'streams.create', params: { id: 'profile-display-name', name: 'Display Name', parentId: 'profile' } },
+      { method: 'streams.create', params: { id: 'profile-display-name', name: 'Display name', parentId: 'profile' } },
       { method: 'streams.create', params: { id: 'profile-avatar', name: 'Avatar', parentId: 'profile' } },
       { method: 'streams.create', params: { id: 'profile-name', name: 'Name', parentId: 'profile' } },
-      { method: 'streams.create', params: { id: 'profile-date-of-birth', name: 'Date of Birth', parentId: 'profile' } },
+      { method: 'streams.create', params: { id: 'profile-date-of-birth', name: 'Date of birth', parentId: 'profile' } },
       { method: 'streams.create', params: { id: 'profile-sex', name: 'Sex', parentId: 'profile' } },
       { method: 'streams.create', params: { id: 'profile-address', name: 'Address', parentId: 'profile' } },
     ]);
@@ -60938,6 +61121,25 @@ describe('[CFSP] cmcFormSpec helpers', function () {
       await _ts_cmc_formSpec_ts__WEBPACK_IMPORTED_MODULE_1__.listFormSpecs(conn, { limit: 50 });
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(calls[0].params.limit, 50);
     });
+
+    function failingConnection (id) {
+      return {
+        async apiOne () {
+          const e = new Error(id);
+          e.innerObject = { id };
+          throw e;
+        }
+      };
+    }
+
+    it('[CFS45] returns [] on a fresh account where the app scope stream does not exist yet', async () => {
+      const records = await _ts_cmc_formSpec_ts__WEBPACK_IMPORTED_MODULE_1__.listFormSpecs(failingConnection('unknown-referenced-resource'));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(records, []);
+    });
+
+    it('[CFS46] still throws any other api error', async () => {
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(() => _ts_cmc_formSpec_ts__WEBPACK_IMPORTED_MODULE_1__.listFormSpecs(failingConnection('forbidden')), /forbidden/);
+    });
   });
 
   describe('[CFSG] getFormSpecById', function () {
@@ -64526,6 +64728,8 @@ describe('[CVTX] converter texts in the other languages', () => {
 __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
 /* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _pryv_cmc__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! @pryv/cmc */ "./node_modules/@pryv/cmc/src/index.js");
+
 
 
 
@@ -64723,6 +64927,16 @@ describe('[CORS] corrections: the person\'s children', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.isDefiniteAcceptFailure(err(id)), false, id);
     }
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.isDefiniteAcceptFailure(new TypeError('fetch failed')), false);
+  });
+
+  it('[CORS14b] isDefiniteAcceptFailure: the ids it reads are @pryv/cmc errorIds (3.29.0: the server catalogue)', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_pryv_cmc__WEBPACK_IMPORTED_MODULE_2__.errorIds.CAPABILITY_TIMEOUT, 'cmc-capability-timeout');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_pryv_cmc__WEBPACK_IMPORTED_MODULE_2__.errorIds.CAPABILITY_CONSUMED, 'cmc-capability-consumed');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_pryv_cmc__WEBPACK_IMPORTED_MODULE_2__.errorIds.CAPABILITY_ALREADY_ACCEPTED_BY_YOU, 'cmc-capability-already-accepted-by-you');
+    // 3.29.0 (open-pryv.io 2.0.0-rc.101): the requester-side retry reasons of a single-use link, never an accept's own answer
+    for (const k of ['INCOMING_ACCEPT_UNFINISHED', 'INCOMING_ACCEPT_LINK_CLAIMED', 'INCOMING_ACCEPT_CAPABILITY_UNREADABLE']) {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(typeof _pryv_cmc__WEBPACK_IMPORTED_MODULE_2__.errorIds[k], 'string', k);
+    }
   });
 
   it('[CORS12] correctionsAskRefusal: a minted ask is narrowable only with a choice, not mandatory, and something else', () => {
@@ -68971,12 +69185,12 @@ describe('[MODX] Model', () => {
         { id: 'profile-name', name: 'Name', parentId: 'profile' },
         {
           id: 'profile-date-of-birth',
-          name: 'Date of Birth',
+          name: 'Date of birth',
           parentId: 'profile'
         },
         {
           id: 'body-vulva-mucus-stretch',
-          name: 'Vulva Mucus Stretch',
+          name: 'Vulva mucus stretch',
           parentId: 'body-vulva-mucus'
         }
       ]);
@@ -69026,12 +69240,12 @@ describe('[MODX] Model', () => {
         { streamId: 'profile-name', defaultName: 'Name', level: 'read' },
         {
           streamId: 'profile-date-of-birth',
-          defaultName: 'Date of Birth',
+          defaultName: 'Date of birth',
           level: 'read'
         },
         {
           streamId: 'body-vulva-mucus-stretch',
-          defaultName: 'Vulva Mucus Stretch',
+          defaultName: 'Vulva mucus stretch',
           level: 'read'
         }
       ];
@@ -69118,7 +69332,7 @@ describe('[MODX] Model', () => {
         },
         {
           streamId: 'body-vulva-mucus-stretch',
-          defaultName: 'Vulva Mucus Stretch',
+          defaultName: 'Vulva mucus stretch',
           level: 'read'
         }
       ];
@@ -73016,7 +73230,8 @@ describe('[RQPF] requester profile (plan 147)', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(other, CP, deps), null);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(EP, CP, deps), null);
     const name = [{ type: 'contact/display-name', streamIds: ['profile-display-name'], content: 'Acme' }];
-    for (const wider of [{ type: 'app' }, { permissions: [...SHARE_PERMS, { streamId: 'profile', level: 'read' }] }, { permissions: [{ streamId: '*', level: 'read' }] }]) {
+    for (const wider of [{ type: 'app' }, { permissions: [...SHARE_PERMS, { streamId: 'profile', level: 'read' }] }, { permissions: [{ streamId: '*', level: 'read' }] },
+      { permissions: [...SHARE_PERMS, { feature: 'forcedStreams', streams: ['diary'] }] }]) {
       _resetRequesterProfileReads();
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(EP, CP, { pryv: fakePryv({ [EP]: { username: 'acme', events: name, ...wider } }) }), null, JSON.stringify(wider));
     }
@@ -73056,6 +73271,48 @@ describe('[RQPF] requester profile (plan 147)', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(writes.pop().update.content, { a: 1, hdsProfile: { apiEndpoint: EP } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await mirrorRequesterMetaOnAcceptEvent(conn, 'e1', { hdsApp: { manifest: 'nope' } }, bound), false);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(writes.length, 0);
+  });
+
+  /** A requester connection stand-in: `accesses.create` answers with `inherit` appended, as the core does */
+  function minter ({ existing = [], inherit = [], info = null, createError = null } = {}) {
+    const calls = [];
+    const conn = {
+      apiOne: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'accesses.get') return existing;
+        if (method === 'accesses.create') {
+          if (createError) throw Object.assign(new Error(createError), { id: createError });
+          return { id: 'acc-new', type: 'shared', name: params.name, apiEndpoint: 'https://new@acme.demo.datasafe.dev/', permissions: [...params.permissions, ...inherit] };
+        }
+        return {};
+      }
+    };
+    if (info) conn.accessInfo = async () => info;
+    return { conn, calls, of: (m) => calls.filter(([c]) => c === m) };
+  }
+  const FORCED = { feature: 'forcedStreams', streams: ['diary'] };
+
+  it('[RQPF7] B-2026-12-09-3: a share that comes back with inherited entries (forced streams, a forbidden restriction) is deleted and it throws', async () => {
+    for (const inherit of [[FORCED], [{ feature: 'webhooks', setting: 'forbidden' }]]) {
+      const m = minter({ inherit });
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(ensureProfileShare(m.conn), new RegExp(inherit[0].feature));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(m.of('accesses.delete'), [['accesses.delete', { id: 'acc-new' }]]);
+    }
+  });
+
+  it('[RQPF8] a minter whose access-info passes entries on is refused before anything is created', async () => {
+    const m = minter({ info: { type: 'app', permissions: [{ streamId: '*', level: 'read' }, FORCED] } });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(ensureProfileShare(m.conn), /forcedStreams/);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(m.calls.length, 0);
+  });
+
+  it('[RQPF9] a stale same-name share every reader refuses is deleted first, then a good one is minted; a name held by an unseen share says so', async () => {
+    const stale = { id: 'acc-old', type: 'shared', name: 'hds-requester-profile', apiEndpoint: 'https://old@acme.demo.datasafe.dev/', permissions: [...SHARE_PERMS, FORCED] };
+    const m = minter({ existing: [stale] });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await ensureProfileShare(m.conn), 'https://new@acme.demo.datasafe.dev/');
+    const order = m.calls.filter(([c]) => c.startsWith('accesses.')).map(([c, p]) => c === 'accesses.delete' ? 'delete:' + p.id : c);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(order, ['accesses.get', 'delete:acc-old', 'accesses.create']);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(ensureProfileShare(minter({ createError: 'item-already-exists' }).conn), /another access/);
   });
 
   describe('[RQPF-D] on demo', function () {
