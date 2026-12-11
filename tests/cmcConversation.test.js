@@ -1670,4 +1670,56 @@ describe('[CNV] cmcConversation', function () {
       assert.deepStrictEqual([beside[0].lastColumn, beside[0].lastRead], [9, true]);
     });
   });
+
+  describe('[CNV-I] a box\'s intercourse mark, the Creighton I (data-model 4.86.0, plan 128 D118)', () => {
+    const X = { engine: 'hds-reader', engineVersion: '0.84.0', kbVersion: '0.4.0', backend: 'pixels' };
+    const box = (column, row = 2) => ({ grid: { row, column }, anchor: { eventId: DOC, attachmentId: 'att1', page: 1, bbox: [column * 2.5, 22.4, 2.5, 12.9] } });
+    const DAY1 = Date.parse('2026-03-12T12:00:00Z') / 1000;
+    const on = (column) => ({ time: DAY1 + (column - 1) * 86400, clientData: { hdsTimePrecision: 'day' } });
+    const peak = (column) => ({ kind: 'proposed-value', about: DOC, candidateId: 'c-' + column, printed: { label: String(column), value: 'P' }, ...box(column), proposal: { itemKey: 'fertility-cycles-peak-day', type: 'activity/plain', content: null, ...on(column) }, status: 'check', extraction: X });
+    const sexProposal = (column, content = 'unspecified') => ({ itemKey: 'fertility-sexual-activity', type: 'reproductive-sexuality/detailed', content, ...on(column) });
+    const mark = (column, over = {}) => ({ kind: 'proposed-value', about: DOC, candidateId: 'i-' + column, printed: { label: String(column), value: 'I' }, ...box(column), proposal: sexProposal(column), status: 'check', extraction: X, ...over });
+    const undated = (c) => { const { time: _t, clientData: _c, ...rest } = c.proposal; return { ...c, proposal: rest }; };
+
+    it('[CNVI1] the I part passes the envelope (a code as proposal.content), dated or undated; free text or a content the type does not offer is refused', async () => {
+      const streamId = getModel().itemsDefs.forKey('fertility-sexual-activity').data.streamId;
+      assert.strictEqual(streamId, 'fertility-sexual-activity');
+      assert.deepStrictEqual(cv.checkConversationItem(mark(14)), []);
+      assert.deepStrictEqual(cv.checkConversationItem(undated(mark(14))), []);
+      for (const content of ['Intercourse', 'not stated', '48']) {
+        assert.notDeepEqual(cv.checkConversationItem(mark(14, { proposal: sexProposal(14, content) })), [], content);
+      }
+      // the envelope takes any code; her app checks it against the type before it is shown or written (R9)
+      const item = (id, content) => ({ id, kind: content.kind, about: DOC, direction: 'received', content, created: 10, modified: 10, time: 10 });
+      const conv = cv.conversationOf([item('v1', mark(14)), item('v2', mark(15, { candidateId: 'i-15', proposal: sexProposal(15, 'sometimes') }))], DOC);
+      assert.strictEqual(cv.proposalRefusal(conv.proposedValues[0], ENGINES), null);
+      assert.notStrictEqual(cv.proposalRefusal(conv.proposedValues[1], ENGINES), null);
+    });
+
+    it('[CNVI2] writeProposedValues takes the I beside the box\'s other parts (one more part, same grid and anchor), undated before the row is dated', async () => {
+      const { person, streams } = await setup();
+      const res = await cv.writeProposedValues(person, streams, DOC, [peak(14), mark(14), peak(15)]);
+      assert.deepStrictEqual(res.created.map(c => c.candidateId), ['c-14', 'i-14', 'c-15']);
+      const conv = cv.conversationOf(await cv.listConversationItems(person, streams, { about: DOC }), DOC);
+      const pv = (id) => conv.proposedValues.find(p => p.candidateId === id);
+      assert.deepStrictEqual(pv('i-14').item.content.proposal.content, 'unspecified');
+      assert.strictEqual(cv.proposalRefusal(pv('i-14'), ENGINES), null, 'confirmable as any part');
+      // before the row's day: undated, as every part of its box
+      const other = await setup();
+      const early = await cv.writeProposedValues(other.person, other.streams, DOC, [undated(peak(20)), undated(mark(20))]);
+      assert.deepStrictEqual(early.created.map(c => c.candidateId), ['c-20', 'i-20']);
+      const conv2 = cv.conversationOf(await cv.listConversationItems(other.person, other.streams, { about: DOC }), DOC);
+      assert.strictEqual(cv.isUndatedGridValue(conv2.proposedValues.find(p => p.candidateId === 'i-20').item.content), true);
+    });
+
+    it('[CNVI3] her confirm writes the I on its day: fertility-sexual-activity, unspecified, its box in hdsSourceGrid', async () => {
+      const { person, rel: r, streams } = await setup();
+      await cv.writeProposedValues(person, streams, DOC, [peak(14), mark(14)]);
+      const out = await cv.acceptProposedValues(person, r, { about: DOC, shownAt: person.clock, engines: ENGINES, decisions: [{ candidateId: 'c-14', action: 'confirm' }, { candidateId: 'i-14', action: 'confirm' }] });
+      assert.deepStrictEqual(out.refused, []);
+      const written = out.answers.flatMap(a => a.written).find(w => w.candidateId === 'i-14');
+      const e = person.events.get(written.eventId);
+      assert.deepStrictEqual([e.streamIds, e.type, e.content, e.time, e.clientData.hdsTimePrecision, e.clientData.hdsSourceGrid], [['fertility-sexual-activity'], 'reproductive-sexuality/detailed', 'unspecified', DAY1 + 13 * 86400, 'day', { row: 2, column: 14 }]);
+    });
+  });
 });
