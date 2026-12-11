@@ -753,6 +753,41 @@ describe('[CNV] cmcConversation', function () {
       assert.strictEqual(seen.proposedValues.filter(p => p.state === 'confirmed').length, 20);
     });
 
+    it('[CNV41u] a value on a stream she does not have, or may not write, is refused alone: the rest and the next batch are written (B-2026-12-11-19)', async () => {
+      const { person, rel: r, streams } = await setup();
+      const ids = Array.from({ length: 25 }, (_, i) => 'c' + (i + 1));
+      await cv.writeProposedValues(person, streams, DOC, ids.map(id => pv(id)));
+      const shownAt = person.clock;
+      const apiOne = person.apiOne;
+      let lookups = 0;
+      let creates = 0;
+      person.apiOne = async (method, params, key) => {
+        // the 3rd value's stream is unknown to her account (an opt-in item never turned on); the 21st create (c22's) is forbidden
+        if (method === 'events.get' && params.state === 'all' && params.limit === 500 && ++lookups === 3) throw apiError('unknown-referenced-resource');
+        if (method === 'events.create' && params.type === 'concentration/ug-l' && ++creates === 21) throw apiError('forbidden');
+        return apiOne(method, params, key);
+      };
+      const res = await cv.acceptProposedValues(person, r, { about: DOC, decisions: ids.map(candidateId => ({ candidateId, action: 'confirm' })), shownAt, engines: ENGINES });
+      person.apiOne = apiOne;
+      assert.deepStrictEqual(res.refused, [{ candidateId: 'c3', reason: 'stream-unavailable' }, { candidateId: 'c22', reason: 'stream-unavailable' }]);
+      assert.deepStrictEqual(res.answers.map(a => a.written.length), [19, 4]);
+      assert.strictEqual([...person.events.values()].filter(e => e.type === 'concentration/ug-l').length, 23);
+      const seen = cv.conversationOf(await cv.listConversationItems(person, streams, { about: DOC }), DOC);
+      assert.deepStrictEqual(seen.proposedValues.filter(p => p.state !== 'confirmed').map(p => p.candidateId).sort(), ['c22', 'c3']);
+    });
+
+    it('[CNV41v] any other failure still stops the call: write-failed, as before', async () => {
+      const { person, rel: r, streams } = await setup();
+      await cv.writeProposedValues(person, streams, DOC, [pv('c1'), pv('c2')]);
+      const apiOne = person.apiOne;
+      person.apiOne = async (method, params, key) => {
+        if (method === 'events.create' && params.type === 'concentration/ug-l') throw apiError('invalid-operation');
+        return apiOne(method, params, key);
+      };
+      await assert.rejects(cv.acceptProposedValues(person, r, { about: DOC, decisions: [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'confirm' }], shownAt: person.clock, engines: ENGINES }),
+        (e) => e.innerObject?.reason === 'write-failed');
+    });
+
     it('[CNV41i] corrections keep their own answer across batches; a first batch wholly refused leaves the note for the next', async () => {
       const { person, rel: r, streams } = await setup();
       const ids = Array.from({ length: 21 }, (_, i) => 'c' + (i + 1));

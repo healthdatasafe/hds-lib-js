@@ -2100,7 +2100,7 @@ export interface AnswerWritten {
  * `stamp-not-shown`, a stamp the caller did not name in `stampsShown`; `not-whole-box`, a confirm of a box asked
  * `stamp-differs` that does not name every open part of it.
  */
-export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'identity-not-confirmed' | 'no-date' | 'no-correction' | 'ask-not-alone' | 'stamp-not-shown' | 'not-whole-box';
+export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-since-shown' | 'not-mine' | 'identity-not-confirmed' | 'no-date' | 'no-correction' | 'ask-not-alone' | 'stamp-not-shown' | 'not-whole-box' | 'stream-unavailable';
 
 /**
  * Her app writes the values she confirmed or corrected (§ Writing a value, R3, R9), then the answers, then their
@@ -2109,7 +2109,9 @@ export type AcceptRefusal = ProposalRefusal | 'unknown-candidate' | 'changed-sin
  * (or answered `not-mine`), when it has no date (its `proposal.time` or a `which-date` answer), or when R9 refuses it
  * (or the correction); each accepted value is looked up by `sourceKey` and written only when missing; one answer
  * carries the batch's confirmations (`inReplyTo` the first), each correction its own; each answer's alert on the
- * relationship's collectors stream. Refused candidates are returned, the others written. A failure throws with
+ * relationship's collectors stream. Refused candidates are returned, the others written. A value whose stream she does not
+ * have (an opt-in item she never turned on) or her app may not write is refused `stream-unavailable` alone (2.127.0,
+ * B-2026-12-11-19: it used to stop the call, and every call after it, at that value). Any other failure throws with
  * `reason: 'write-failed'`: the values already written are answered (so `not-mine` still deletes them), and calling
  * again finds them answered and writes the rest, none twice (`sourceKey`). A failed alert leaves its answer written: the
  * rest goes on, then it throws `alert-not-posted`, whose `innerObject` carries `answers`, `refused` and `notPosted` (the
@@ -2201,6 +2203,12 @@ export async function acceptProposedValues (
         written.set(a.pv.candidateId, found ?? (await connection.apiOne('events.create', a.event as any, 'event') as { id: string }).id);
         done.push(a);
       } catch (e) {
+        // 2.127.0: a stream she does not have (an opt-in item she never turned on, e.g. fertility-sexual-activity) or her app
+        // may not write refuses that value alone; the rest of the batch, and every batch after it, is written
+        if (STREAM_UNAVAILABLE.has(pryvErrorCode(e) ?? '')) {
+          refused.push({ candidateId: a.pv.candidateId, reason: 'stream-unavailable' });
+          continue;
+        }
         failure = e;
         break;
       }
@@ -2237,6 +2245,9 @@ export async function acceptProposedValues (
 
 /** Values written and answered together: a failure leaves at most one batch's values behind an answer not written. */
 const ACCEPT_BATCH = 20;
+
+/** (2.127.0) The platform's answers that concern one value's stream only: that value is refused `stream-unavailable`. */
+const STREAM_UNAVAILABLE = new Set(['unknown-referenced-resource', 'forbidden']);
 
 type AcceptedDecision = { pv: ProposedValueView; decision: Decision; event: Record<string, any> };
 

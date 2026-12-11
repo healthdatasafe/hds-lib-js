@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `acceptProposedValues` (B-2026-12-11-19, plan 128 D120 gate g132): a value whose stream she does not have (an opt-in item she
+  never turned on, such as `fertility-sexual-activity` for the intercourse mark I) or her app may not write (`forbidden`) is
+  refused `stream-unavailable` alone (new `AcceptRefusal`); the rest of the batch and every batch after it are written. It used
+  to stop the call with `write-failed` at that value, on every retry. Any other failure still throws `write-failed`.
+
 ## [2.126.0] - 2026-12-11
 
 ### Added
