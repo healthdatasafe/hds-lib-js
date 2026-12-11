@@ -285,3 +285,20 @@ function otherRealm () {
   document.body.appendChild(frame);
   return (code) => frame.contentWindow.eval(code);
 }
+
+describe('[RSF] readerSession: a fresh read (engine 0.86.0)', () => {
+  it('[RSF1] read sends { fresh: true } only when asked; the draft carries cache and handedBack as given', async () => {
+    const draftBody = { documentId: 'd1', values: [], questions: [], notices: [], cache: { calls: 30, live: 0 }, changes: { values: [], questions: [], handedBack: ['q1'] } };
+    const { fetch, seen } = fakeServer({
+      'POST /sessions/s1/documents/d1/read': () => [200, env('awaiting-answers', draftBody)]
+    });
+    const c = rs.sessionClient({ baseUrl: 'https://reader.example/', key: KEY, fetch, pollMs: 0 });
+    const plain = await c.read('s1', 'd1');
+    assert.deepStrictEqual(plain.results.cache, { calls: 30, live: 0 });
+    assert.deepStrictEqual(plain.results.changes.handedBack, ['q1']);
+    await c.read('s1', 'd1', { fresh: true });
+    await c.read('s1', 'd1', { fresh: false });
+    const reads = seen.filter(r => r.path.endsWith('/read'));
+    assert.deepStrictEqual(reads.map(r => r.body), [undefined, { fresh: true }, undefined]);
+  });
+});

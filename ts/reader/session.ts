@@ -74,8 +74,13 @@ export interface DraftView {
   /** The proposed document's `proposal` (its date and kind), when the engine proposes them. */
   document?: Record<string, any>;
   notices: string[];
-  /** After `answer`: the candidates and questions the step added. */
-  changes?: { values: string[]; questions: string[] };
+  /**
+   * After `answer`: the candidates and questions the step added; `handedBack` (engine 0.82.0): the `which-row-date` questions this
+   * answer confirmed that are open again, her day not kept (`context.mismatches` says which boxes disagreed, when that was why).
+   */
+  changes?: { values: string[]; questions: string[]; handedBack?: string[] };
+  /** (engine 0.86.0) A trainer read served from the engine's stored reads: `calls` answered from them, `live` made; absent otherwise. */
+  cache?: { calls: number; live: number };
   /** With an identity mode: the document's identity state, and how many values wait for `mine`. */
   identity?: 'pending' | 'mismatch' | 'mine' | 'not-mine';
   withheld?: number;
@@ -283,7 +288,11 @@ export interface SessionClient {
    * Any typed array, `DataView` or `ArrayBuffer`, from any realm (an iframe, a worker); anything else is `bad-request`.
    */
   submit: (session: string, document: { bytes: ArrayBufferView | ArrayBuffer; mediaType: string }, opts?: WaitOptions) => Promise<Envelope<SubmitResults | DraftView>>;
-  read: (session: string, documentId: string, opts?: WaitOptions) => Promise<Envelope<DraftView>>;
+  /**
+   * `fresh` (engine 0.86.0, a trainer key on a library document): read again with the provider, never from the engine's stored
+   * reads; sent only when true. Without it, a trainer read may come from a stored read (`results.cache`).
+   */
+  read: (session: string, documentId: string, opts?: WaitOptions & { fresh?: boolean }) => Promise<Envelope<DraftView>>;
   /** The draft as it is (`reading` while a step runs). */
   draft: (session: string, documentId: string) => Promise<Envelope<DraftView>>;
   answer: (session: string, documentId: string, answers: AnswerIn[], opts?: WaitOptions) => Promise<Envelope<DraftView>>;
@@ -309,7 +318,10 @@ export function sessionClient (o: ClientOptions & { key: string }): SessionClien
       const documentId = first?.results?.documentId;
       return typeof documentId === 'string' ? await stepped(first, session, documentId, wait) : first;
     },
-    read: async (session, documentId, wait) => await stepped(await call('POST', `${doc(session, documentId)}/read`), session, documentId, wait),
+    read: async (session, documentId, opts) => {
+      const { fresh, ...wait } = opts ?? {};
+      return await stepped(await call('POST', `${doc(session, documentId)}/read`, fresh === true ? { fresh: true } : undefined), session, documentId, wait);
+    },
     draft,
     answer: async (session, documentId, answers, wait) => await stepped(await call('POST', `${doc(session, documentId)}/answers`, { answers }), session, documentId, wait),
     identify: async (session, documentId, expected) => await call('POST', `${doc(session, documentId)}/identify`, expected === undefined ? {} : { expected }),
