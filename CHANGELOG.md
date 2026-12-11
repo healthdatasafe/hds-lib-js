@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [2.126.0] - 2026-12-11
+
+### Added
+
+- **`readerSession` `read(session, documentId, { fresh: true })`** (HDS Reader engine 0.86.0, plan 128 READ-CACHE.md): asks the
+  engine to read with the provider again, never from its stored reads (a trainer key on a library document). The body
+  `{ fresh: true }` is sent only when `fresh` is true; without it the request is unchanged.
+- `DraftView.cache` (`{ calls, live }`, engine 0.86.0: a trainer read served from stored reads) and `DraftView.changes.handedBack`
+  (engine 0.82.0: the row-date questions an answer confirmed that are open again), typed as the engine gives them.
+
 ## [2.125.0] - 2026-12-10
 
 ### Changed
