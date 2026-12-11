@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.127.0] - 2026-12-11
+
 ### Fixed
 
 - `acceptProposedValues` (B-2026-12-11-19, plan 128 D120 gate g132): a value whose stream she does not have (an opt-in item she
