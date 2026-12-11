@@ -74,6 +74,11 @@
     "pryv": "3.23.0",
     "short-unique-id": "^5.3.2"
   },
+  "overrides": {
+    "engine.io-client": {
+      "ws": "^8.23.0"
+    }
+  },
   "allowScripts": {
     "unrs-resolver": false
   }

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Security
+
+- `ws` raised to 8.23.x under `engine.io-client` through an npm `overrides` entry (GHSA-37g9-w4hg-h9qr; was 8.21.3).
+  An override only applies where this package is the install root: consumers resolve their own `ws`.
+- Dev dependency `brace-expansion` updated within its ranges (1.1.22, 2.1.8, 5.1.4).
+
 ## [2.127.0] - 2026-12-11
 
 ### Fixed
