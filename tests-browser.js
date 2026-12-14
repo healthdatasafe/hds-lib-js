@@ -11440,8 +11440,9 @@ const Messages = __webpack_require__(/*! ./LoginMessages */ "./node_modules/pryv
 const ProfileStore = __webpack_require__(/*! ./ProfileStore */ "./node_modules/pryv/src/Auth/ProfileStore.js");
 const handoff = __webpack_require__(/*! ../lib/handoff */ "./node_modules/pryv/src/lib/handoff.js");
 const pollUrls = __webpack_require__(/*! ../lib/pollUrls */ "./node_modules/pryv/src/lib/pollUrls.js");
+const pollProof = __webpack_require__(/*! ../lib/pollProof */ "./node_modules/pryv/src/lib/pollProof.js");
 const PryvError = __webpack_require__(/*! ../lib/PryvError */ "./node_modules/pryv/src/lib/PryvError.js");
-const { invalidAuthUrlError, refusedState, unreadableAnswerState } = __webpack_require__(/*! ./pollOutcome */ "./node_modules/pryv/src/Auth/pollOutcome.js");
+const { invalidAuthUrlError, refusedState, unreadableAnswerState, verifierRequiredState } = __webpack_require__(/*! ./pollOutcome */ "./node_modules/pryv/src/Auth/pollOutcome.js");
 const { missingPermissions, permissionsFingerprint } = __webpack_require__(/*! ./permissionsCoverage */ "./node_modules/pryv/src/Auth/permissionsCoverage.js");
 
 /**
@@ -11493,6 +11494,12 @@ class AuthController {
     this._authFlowId = 0;
     /** @type {Object|null} signed-in state to return to if a switch does not complete */
     this._switchPrevious = null;
+    /**
+     * Poll verifier of the pending auth request, `{ key, verifier }`, or null.
+     * Kept out of `state`: the state goes to listeners and into the stored sign-in.
+     * @type {{ key: string, verifier: string }|null}
+     */
+    this._pollProof = null;
 
     function validateSettings (settings) {
       if (!settings) { throw new Error('settings cannot be null'); }
@@ -11521,7 +11528,25 @@ class AuthController {
       } else if (settings.authRequest.credentialHandoff == null) {
         settings.authRequest.credentialHandoff = 'shared-secret';
       }
+
+      // Poll proof: on by default (see startAuthRequest), `'none'` opts out.
+      // A setting of this library, never sent to the core.
+      const proof = settings.authRequest.pollProof;
+      if (proof != null && proof !== 'S256' && proof !== 'none') {
+        throw new Error('settings.authRequest.pollProof must be \'S256\' or \'none\', got: ' + JSON.stringify(proof));
+      }
     }
+  }
+
+  /**
+   * @internal The poll verifier of the pending auth request `key`, if it has one
+   * (the sign-in button keeps it with a redirect flow).
+   * @param {string} key
+   * @returns {string|undefined}
+   */
+  _pollVerifierOf (key) {
+    const proof = this._pollProof;
+    return proof != null && key != null && proof.key === key ? proof.verifier : undefined;
   }
 
   /**
@@ -11807,7 +11832,7 @@ class AuthController {
     // required here: Connection is not needed before the first switch
     const Connection = __webpack_require__(/*! ../Connection */ "./node_modules/pryv/src/Connection.js");
     try {
-      return await new Connection(apiEndpoint).accessInfo(true);
+      return await new Connection(apiEndpoint).accessInfo(true, this.service?.options);
     } catch (e) {
       // accessInfo() rejects an error answer with a PryvError carrying the
       // server's error; anything else (network failure, unreadable answer) is thrown
@@ -11932,16 +11957,26 @@ class AuthController {
     cancelAuthFlow(this);
     const flowId = this._authFlowId;
     this._switchPrevious = previous ?? null;
+    /**
+     * The poll verifier of this request: set only when the core stored its
+     * challenge (it echoed the method). Never in `state` nor in a URL.
+     * @type {string|undefined}
+     */
+    let verifier;
     // @ts-ignore - postAccess uses .call(this) for context
     const requested = await postAccess.call(this);
     if (this._authFlowId !== flowId) return; // replaced while posting
+    // Before the state: a NEED_SIGNIN listener (the redirect sign-in) keeps
+    // the verifier with the flow it stores.
+    this._pollProof = verifier != null ? { key: requested?.key, verifier } : null;
+    // an app's later connectFromKey(key) then polls the core holding the
+    // request, with its verifier
+    pollUrls.remember(requested?.key, requested?.poll, verifier);
     this.state = requested;
     // Remember the polling key so listeners on the terminal AUTHORIZED
     // state can be handed `{ key, serviceInfo? }` (the polling response
     // itself doesn't echo `key` back).
     this._authFlowKey = this.state?.key;
-    // an app's later connectFromKey(key) then polls the core holding the request
-    pollUrls.remember(this.state?.key, this.state?.poll);
     // Kept to locate the account app when the service does not name it.
     if (this.state?.authUrl) this._authUrl = this.state.authUrl;
 
@@ -11955,10 +11990,24 @@ class AuthController {
         // A core refuses `actAsManagedOnly` with `actAs: 'deny'`, which a
         // switch back to the signed-in account sends.
         if (request.actAs === 'deny') delete request.actAsManagedOnly;
+        // Poll proof, on by default: only the challenge is sent; the verifier
+        // is kept for the polls when the core echoes the method (an older
+        // core drops the field, and is then polled as before, no header).
+        // An app-set challenge is never sent: this controller cannot receive
+        // its verifier, so the accepted request could never be collected.
+        const proofOn = request.pollProof !== 'none';
+        delete request.pollProof;
+        delete request.pollChallenge;
+        delete request.pollChallengeMethod;
+        const proof = proofOn ? await pollProof.createPollProof() : null;
+        if (proof != null) request.pollChallenge = proof.challenge;
         const { response, body } = await utils.fetchPost(
           // @ts-ignore - this is bound via .call()
           this.serviceInfo.access,
-          request
+          request,
+          undefined,
+          // @ts-ignore - this is bound via .call()
+          this.service?.options
         );
         if (!response.ok) {
           // The server's message, id and status; the body stays on `response`,
@@ -11970,6 +12019,7 @@ class AuthController {
         if (authUrl != null && !utils.isHttpUrl(authUrl)) {
           throw invalidAuthUrlError();
         }
+        if (proof != null && pollProof.echoed(body)) verifier = proof.verifier;
         return body;
       } catch (e) {
         if (this._authFlowId !== flowId) throw e; // replaced while posting
@@ -11991,7 +12041,7 @@ class AuthController {
         return;
       }
       // @ts-ignore - this is bound via .call()
-      const pollResponse = await pollAccess(this.state?.poll);
+      const pollResponse = await pollAccess(this.state?.poll, verifier, this.service?.options);
       // a newer request, a sign-out or a re-initialization replaced this one
       // @ts-ignore - this is bound via .call()
       if (this._authFlowId !== flowId) return;
@@ -12009,6 +12059,17 @@ class AuthController {
           });
         }, this.state?.poll_rate_ms);
       } else {
+        // Accepted, but the core withheld the credentials (the poll did not
+        // show the verifier): an error, never a credential-less AUTHORIZED.
+        if (pollProof.isWithheld(pollResponse)) {
+          // @ts-ignore - this is bound via .call()
+          const previous = this._switchPrevious;
+          // @ts-ignore - this is bound via .call()
+          this._switchPrevious = null;
+          if (previous != null) console.warn('pryv: account switch did not complete (poll verifier required); keeping the previous account');
+          this.state = previous ?? verifierRequiredState();
+          return;
+        }
         // Shared-secret delivery: the ACCEPTED body carries a one-time
         // `handoff` key, not the token. Redeem it once here (caching under the
         // poll key so a later connectFromKey reuses it) and rewrite the body to
@@ -12016,7 +12077,7 @@ class AuthController {
         // listener filter are untouched.
         if (handoff.isHandoffBody(pollResponse)) {
           try {
-            const entry = await handoff.resolveHandoff(pollResponse, this._authFlowKey);
+            const entry = await handoff.resolveHandoff(pollResponse, this._authFlowKey, this.service?.options);
             pollResponse.apiEndpoint = entry.apiEndpoint;
             pollResponse.token = entry.token;
             pollResponse.username = entry.username;
@@ -12065,10 +12126,11 @@ class AuthController {
         this.state = pollResponse;
       }
 
-      async function pollAccess (pollUrl) {
+      async function pollAccess (pollUrl, pollVerifier, requestOptions) {
         try {
-          // a REFUSED answer (403) is handled by the caller like any other body
-          const { body } = await utils.fetchGet(pollUrl);
+          // a REFUSED answer (403) is handled by the caller like any other body;
+          // the verifier goes in a header (none for a request without proof)
+          const { body } = await utils.fetchGet(pollUrl, undefined, pollProof.verifierHeader(pollVerifier), requestOptions);
           // unknown or expired key, a server error body, no body: ERROR, as
           // the redirect path (never a state without a status)
           if (body?.status == null) return unreadableAnswerState(body);
@@ -12313,6 +12375,7 @@ function restorableState (state) {
 function cancelAuthFlow (authController) {
   authController._authFlowId = (authController._authFlowId || 0) + 1;
   authController._switchPrevious = null;
+  authController._pollProof = null;
 }
 
 // ------------------ ACTIONS  ----------- //
@@ -12906,6 +12969,7 @@ function fnv1a (str) {
  * [BSD-3-Clause](https://github.com/pryv/lib-js/blob/master/LICENSE)
  */
 const AuthStates = __webpack_require__(/*! ./AuthStates */ "./node_modules/pryv/src/Auth/AuthStates.js");
+const pollProof = __webpack_require__(/*! ../lib/pollProof */ "./node_modules/pryv/src/lib/pollProof.js");
 
 /**
  * States built from the answer to an auth-request poll, shared by the popup
@@ -12916,8 +12980,20 @@ module.exports = {
   invalidAuthUrlError,
   invalidAuthUrlState,
   refusedState,
-  unreadableAnswerState
+  unreadableAnswerState,
+  verifierRequiredState
 };
+
+/**
+ * The ERROR state for an accepted request whose credentials the core withheld
+ * because the poll did not show the request's verifier (see `pollProof.isWithheld`):
+ * never an AUTHORIZED state without credentials.
+ * @returns {Object}
+ */
+function verifierRequiredState () {
+  const error = pollProof.verifierRequiredError();
+  return { status: AuthStates.ERROR, message: 'Poll verifier required', error };
+}
 
 /**
  * The REFUSED state for a refused auth request: the core's `reasonId`
@@ -13103,9 +13179,10 @@ const Cookies = __webpack_require__(/*! ./CookieUtils */ "./node_modules/pryv/sr
 const AuthStates = __webpack_require__(/*! ../Auth/AuthStates */ "./node_modules/pryv/src/Auth/AuthStates.js");
 const AuthController = __webpack_require__(/*! ../Auth/AuthController */ "./node_modules/pryv/src/Auth/AuthController.js");
 const ProfileStore = __webpack_require__(/*! ../Auth/ProfileStore */ "./node_modules/pryv/src/Auth/ProfileStore.js");
-const { invalidAuthUrlState, refusedState, unreadableAnswerState } = __webpack_require__(/*! ../Auth/pollOutcome */ "./node_modules/pryv/src/Auth/pollOutcome.js");
+const { invalidAuthUrlState, refusedState, unreadableAnswerState, verifierRequiredState } = __webpack_require__(/*! ../Auth/pollOutcome */ "./node_modules/pryv/src/Auth/pollOutcome.js");
 const Messages = __webpack_require__(/*! ../Auth/LoginMessages */ "./node_modules/pryv/src/Auth/LoginMessages.js");
 const handoff = __webpack_require__(/*! ../lib/handoff */ "./node_modules/pryv/src/lib/handoff.js");
+const pollProof = __webpack_require__(/*! ../lib/pollProof */ "./node_modules/pryv/src/lib/pollProof.js");
 const pollUrls = __webpack_require__(/*! ../lib/pollUrls */ "./node_modules/pryv/src/lib/pollUrls.js");
 const utils = __webpack_require__(/*! ../utils */ "./node_modules/pryv/src/utils.js");
 const { buildButton } = __webpack_require__(/*! ./buttonHtml */ "./node_modules/pryv/src/Browser/buttonHtml.js");
@@ -13178,7 +13255,12 @@ class LoginButton {
           // Remember the request this page started: on the way back, only
           // its key is accepted and only its (server-issued) poll URL is
           // fetched (see finishAuthProcessAfterRedirection).
-          writeAuthFlow(this._cookieKey, { key: state.key, poll: state.poll, authUrl: loginUrl, platform: this.auth?.platform });
+          // The poll verifier of the request, when it has one, is kept with
+          // it (sessionStorage only: never in the state nor in a URL).
+          const flow = { key: state.key, poll: state.poll, authUrl: loginUrl, platform: this.auth?.platform };
+          const verifier = typeof this.auth?._pollVerifierOf === 'function' ? this.auth._pollVerifierOf(state.key) : undefined;
+          if (verifier != null) flow.verifier = verifier;
+          writeAuthFlow(this._cookieKey, flow);
           location.href = loginUrl;
           return;
         } else {
@@ -13377,13 +13459,15 @@ class LoginButton {
       }
       clearAuthFlow(this._cookieKey);
       const pollUrl = flow.poll;
+      // the poll verifier kept with the flow, when the request has one
+      const verifier = typeof flow.verifier === 'string' ? flow.verifier : undefined;
       // an app's connectFromKey(key) on this page then polls the same core
-      pollUrls.remember(key, pollUrl);
+      pollUrls.remember(key, pollUrl, verifier);
       // the flow of this sign-in: a sign-out clears its cached credential
       authController._authFlowKey = key;
       let body;
       try {
-        ({ body } = await utils.fetchGet(pollUrl));
+        ({ body } = await utils.fetchGet(pollUrl, undefined, pollProof.verifierHeader(verifier), this.service?.options));
       } catch (e) {
         body = {
           status: AuthStates.ERROR,
@@ -13406,6 +13490,9 @@ class LoginButton {
       if (body?.status == null) {
         // unknown or expired key, or no answer the button can show
         body = unreadableAnswerState(body);
+      } else if (pollProof.isWithheld(body)) {
+        // accepted, but the credentials were withheld (no or lost verifier)
+        body = verifierRequiredState();
       }
       // Shared-secret delivery: the ACCEPTED body carries a one-time
       // `handoff` key, not the token. Redeem it exactly as the polling path
@@ -13414,7 +13501,7 @@ class LoginButton {
       // credentials included), which existing redirect apps read.
       if (handoff.isHandoffBody(body)) {
         try {
-          const entry = await handoff.resolveHandoff(body, key);
+          const entry = await handoff.resolveHandoff(body, key, this.service?.options);
           body.apiEndpoint = entry.apiEndpoint;
           body.token = entry.token;
           body.username = entry.username;
@@ -14031,6 +14118,7 @@ const PryvError = __webpack_require__(/*! ./lib/PryvError */ "./node_modules/pry
 const StaleAccessIdError = __webpack_require__(/*! ./lib/StaleAccessIdError */ "./node_modules/pryv/src/lib/StaleAccessIdError.js");
 const buildSearchParams = __webpack_require__(/*! ./lib/buildSearchParams */ "./node_modules/pryv/src/lib/buildSearchParams.js");
 const resolveDotPath = __webpack_require__(/*! ./lib/resolveDotPath */ "./node_modules/pryv/src/lib/resolveDotPath.js");
+const { mergeRequestOptions, withRequestSignal, describeRequest } = __webpack_require__(/*! ./lib/requestSignal */ "./node_modules/pryv/src/lib/requestSignal.js");
 
 /**
  * @class Connection
@@ -14050,6 +14138,22 @@ const resolveDotPath = __webpack_require__(/*! ./lib/resolveDotPath */ "./node_m
  * @this {Connection}
  * @param {APIEndpoint} apiEndpoint
  * @param {pryv.Service} [service] - eventually initialize Connection with a Service
+ *
+ * `options` (change them at any time):
+ * - `chunkSize` (1000): calls per HTTP request in `api()`
+ * - `timeoutMs` (0, none): cut every HTTP request of this connection (headers
+ *   and body) after this many milliseconds; it rejects with an error named
+ *   `TimeoutError`. Without it a server that never answers leaves the call
+ *   pending until the runtime gives up (300 s on Node).
+ * - `signal` (null): an `AbortSignal`; aborting it cancels every pending and
+ *   later request of this connection, which reject with the signal's reason.
+ * A connection created with a Service (`service.login()`, `connectFromKey()`,
+ * ...) starts with the service's `timeoutMs` and `signal`.
+ *
+ * Most methods also take a last `{ signal, timeoutMs }` argument for that call
+ * alone: its `timeoutMs` replaces the connection's (0 turns it off), and both
+ * signals apply. In `api()` the timeout applies to each HTTP request (each
+ * chunk of `chunkSize` calls).
  */
 class Connection {
   constructor (apiEndpoint, service) {
@@ -14058,11 +14162,19 @@ class Connection {
     this.endpoint = endpoint;
     this.options = {};
     this.options.chunkSize = 1000;
+    /** @type {number} */
+    this.options.timeoutMs = 0;
+    /** @type {AbortSignal|null} */
+    this.options.signal = null;
     this._deltaTime = { value: 0, weight: 0 };
     if (service && !(service instanceof Service)) {
       throw new Error('Invalid service param');
     }
     this._service = service;
+    if (service?.options != null) {
+      this.options.timeoutMs = service.options.timeoutMs ?? 0;
+      this.options.signal = /** @type {AbortSignal|null} */ (service.options.signal ?? null);
+    }
   }
 
   /**
@@ -14072,7 +14184,8 @@ class Connection {
    */
   get service () {
     if (this._service) return this._service;
-    this._service = new Service(this.endpoint + 'service/info');
+    // shares this connection's options: its timeoutMs and signal apply to the service's calls
+    this._service = new Service(this.endpoint + 'service/info', undefined, this.options);
     return this._service;
   }
 
@@ -14104,15 +14217,16 @@ class Connection {
    * cached value intact.
    *
    * @param {boolean} [forceRefresh=false] - bypass + refresh the cache
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call
    * @returns {Promise<AccessInfo>} Promise resolving to the access info
    * @throws {PryvError} If the server answers with an error (for example
    *   `invalid-access-token` for an unknown, expired or deleted token), as
    *   `apiOne()` does: the message names the method and the server's error id
    *   and message, the server's error is on `innerObject`.
    */
-  async accessInfo (forceRefresh = false) {
+  async accessInfo (forceRefresh = false, requestOptions) {
     if (!forceRefresh && this._accessInfoCache != null) return this._accessInfoCache;
-    const fresh = await this.get('access-info', null);
+    const fresh = await this.get('access-info', null, requestOptions);
     if (fresh.error) throw apiCallError('getAccessInfo', fresh.error);
     this._accessInfoCache = fresh;
     return fresh;
@@ -14124,11 +14238,12 @@ class Connection {
    * Default chunksize is 1000.
    * @param {Array.<MethodCall>} arrayOfAPICalls Array of Method Calls
    * @param {Function} [progress] Return percentage of progress (0 - 100);
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` (per HTTP request) for this call
    * @returns {Promise<Array>} Promise to Array of results matching each method call in order
    */
-  async api (arrayOfAPICalls, progress) {
+  async api (arrayOfAPICalls, progress, requestOptions) {
     function httpHandler (batchCall) {
-      return this.post('', batchCall);
+      return this.post('', batchCall, requestOptions);
     }
     return await this._chunkedBatchCall(
       arrayOfAPICalls,
@@ -14142,14 +14257,15 @@ class Connection {
    * @param {string} method - Method ID (e.g., 'events.get', 'streams.create')
    * @param {Object|Array} [params={}] - The params associated with this method
    * @param {string} [expectedKey] - If given, returns the value of this key or throws an error if not present
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call
    * @returns {Promise<Object>} Promise resolving to the API result or the value of expectedKey
    * @throws {Error} If .error is present in the response or expectedKey is missing.
    *   The message names the method and the server's error id and message; the full
    *   error (or result) is on `innerObject`. The call's params are never in the message:
    *   they can carry passwords and tokens, and error messages end up in logs and on screen.
    */
-  async apiOne (method, params = {}, expectedKey) {
-    const result = await this.api([{ method, params }]);
+  async apiOne (method, params = {}, expectedKey, requestOptions) {
+    const result = await this.api([{ method, params }], undefined, requestOptions);
     if (
       result[0] == null ||
       result[0].error ||
@@ -14260,11 +14376,12 @@ class Connection {
    * Post to API and return results
    * @param {string} path - API path
    * @param {(Array | Object)} data - Data to post
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call
    * @returns {Promise<Object|Object[]>} Promise to result.body
    */
-  async post (path, data) {
+  async post (path, data, requestOptions) {
     const now = getTimestamp();
-    const res = await this._postFetch(path, data);
+    const res = await this._postFetch(path, data, requestOptions);
     this._handleMeta(res.body, now);
     return res.body;
   }
@@ -14274,10 +14391,11 @@ class Connection {
    * Post object as JSON to API
    * @param {string} path - API path
    * @param {Array | Object} data - Data to post as JSON
+   * @param {RequestOptions} [requestOptions]
    * @returns {Promise<{response: Response, body: Object|Object[]}>} Promise to response and body
    */
-  async _postFetch (path, data) {
-    return this._postFetchRaw(path, JSON.stringify(data), 'application/json');
+  async _postFetch (path, data, requestOptions) {
+    return this._postFetchRaw(path, JSON.stringify(data), 'application/json', requestOptions);
   }
 
   /**
@@ -14286,9 +14404,10 @@ class Connection {
    * @param {string} path - API path
    * @param {any} data - Raw data to post
    * @param {string} [contentType] - Content-Type header (optional, allows fetch to set it for FormData)
+   * @param {RequestOptions} [requestOptions] - merged with this connection's options
    * @returns {Promise<{response: Response, body: Object|Object[]}>} Promise to response and body
    */
-  async _postFetchRaw (path, data, contentType) {
+  async _postFetchRaw (path, data, contentType, requestOptions) {
     const headers = {
       ...(await this._authHeaders('POST', this.endpoint + path)),
       Accept: 'application/json'
@@ -14298,13 +14417,27 @@ class Connection {
     if (contentType) {
       headers['Content-Type'] = contentType;
     }
-    const response = await fetch(this.endpoint + path, {
-      method: 'POST',
-      headers,
-      body: data
+    const url = this.endpoint + path;
+    return withRequestSignal(this._requestOptions(requestOptions), describeRequest('POST', url), async (signal) => {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: data,
+        signal
+      });
+      const body = await response.json();
+      return { response, body };
     });
-    const body = await response.json();
-    return { response, body };
+  }
+
+  /**
+   * @private
+   * This connection's `timeoutMs` / `signal` merged with a call's own.
+   * @param {RequestOptions} [requestOptions]
+   * @returns {RequestOptions}
+   */
+  _requestOptions (requestOptions) {
+    return mergeRequestOptions(this.options, requestOptions);
   }
 
   /**
@@ -14324,11 +14457,12 @@ class Connection {
    * GET from API and return results
    * @param {string} path - API path
    * @param {Object} [queryParams] - Query parameters
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call
    * @returns {Promise<Object|Object[]>} Promise to result.body
    */
-  async get (path, queryParams) {
+  async get (path, queryParams, requestOptions) {
     const now = getTimestamp();
-    const res = await this._getFetchRaw(path, queryParams);
+    const res = await this._getFetchRaw(path, queryParams, requestOptions);
     this._handleMeta(res.body, now);
     return res.body;
   }
@@ -14338,22 +14472,25 @@ class Connection {
    * Raw GET from API
    * @param {string} path - API path
    * @param {Object} [queryParams={}] - Query parameters
+   * @param {RequestOptions} [requestOptions] - merged with this connection's options
    * @returns {Promise<{response: Response, body: Object|Object[]}>} Promise to response and body
    */
-  async _getFetchRaw (path, queryParams = {}) {
+  async _getFetchRaw (path, queryParams = {}, requestOptions) {
     path = path || '';
     let queryStr = '';
     if (queryParams && Object.keys(queryParams).length > 0) {
       queryStr = '?' + buildSearchParams(queryParams);
     }
-    const response = await fetch(this.endpoint + path + queryStr, {
-      headers: {
-        ...(await this._authHeaders('GET', this.endpoint + path)),
-        Accept: 'application/json'
-      }
+    const headers = {
+      ...(await this._authHeaders('GET', this.endpoint + path)),
+      Accept: 'application/json'
+    };
+    const url = this.endpoint + path;
+    return withRequestSignal(this._requestOptions(requestOptions), describeRequest('GET', url), async (signal) => {
+      const response = await fetch(url + queryStr, { headers, signal });
+      const body = await response.json();
+      return { response, body };
     });
-    const body = await response.json();
-    return { response, body };
   }
 
   /**
@@ -14361,15 +14498,16 @@ class Connection {
    * @param {string} eventId - The HF event ID
    * @param {string[]} fields - Array of field names for the series
    * @param {Array<Array<number|string>>} points - Array of data points, each point is an array of values
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call
    * @returns {Promise<HFSeriesAddResult>} Promise resolving to status response
    * @see https://api.pryv.com/reference/#add-hf-series-data-points
    */
-  async addPointsToHFEvent (eventId, fields, points) {
+  async addPointsToHFEvent (eventId, fields, points, requestOptions) {
     const res = await this.post('events/' + eventId + '/series', {
       format: 'flatJSON',
       fields,
       points
-    });
+    }, requestOptions);
     if (res.status !== 'ok') {
       throw new Error('Failed loading serie: ' + JSON.stringify(res.status));
     }
@@ -14382,9 +14520,11 @@ class Connection {
    * @param {Object} queryParams See `events.get` parameters
    * @param {Function} forEachEvent Function taking one event as parameter. Will be called for each event.
    *   May be async: the returned promise resolves once every callback's promise has settled, and rejects if one rejects.
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call; the timeout covers the
+   *   whole stream, so set one that fits the expected volume (or 0 to turn the connection's off for this call)
    * @returns {Promise<Object>} Promise to result.body transformed with `eventsCount: {count}` replacing `events: [...]`
    */
-  async getEventsStreamed (queryParams, forEachEvent) {
+  async getEventsStreamed (queryParams, forEachEvent, requestOptions) {
     // An async callback (e.g. one that decrypts each event) returns a promise:
     // wait until all of them have settled, so every event is handled when this
     // resolves, then reject with the first failure if any. Only a counter is
@@ -14402,7 +14542,7 @@ class Connection {
       }
     };
     const myParser = jsonParser(onEvent, queryParams.includeDeletions);
-    const res = await libGetEventStreamed(this, queryParams, myParser);
+    const res = await libGetEventStreamed(this, queryParams, myParser, this._requestOptions(requestOptions));
     const now = getTimestamp();
     if (inFlight > 0) await new Promise((resolve) => { onIdle = resolve; });
     if (firstError != null) throw firstError;
@@ -14421,9 +14561,10 @@ class Connection {
    * @param {string} path - dot-path into `content` (or `$` for the root value)
    * @param {Array<string|number|boolean>} values - values to look up (one Map entry max per value)
    * @param {Object} [baseQuery] - additional `events.get` params (e.g. `streams`, `types`, `fromTime`); passed through
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for each page request
    * @returns {Promise<Map<string|number|boolean, Object>>} value → latest matching event; values with no match are absent
    */
-  async getLatestByContent (path, values, baseQuery = {}) {
+  async getLatestByContent (path, values, baseQuery = {}, requestOptions) {
     const PAGE_LIMIT = 1000;
     const lookup = new Set(values);
     const found = new Map();
@@ -14437,7 +14578,7 @@ class Connection {
         skip,
         limit: PAGE_LIMIT
       });
-      const events = await this.apiOne('events.get', params, 'events');
+      const events = await this.apiOne('events.get', params, 'events', requestOptions);
       for (const event of events) {
         const value = resolveDotPath(event.content, path);
         if (lookup.has(value) && !found.has(value)) found.set(value, event);
@@ -14453,8 +14594,9 @@ class Connection {
    * NODE.jS ONLY
    * @param {PryvEvent} event
    * @param {string} filePath
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call
    */
-  async createEventWithFile (event, filePath) {
+  async createEventWithFile (event, filePath, requestOptions) {
     const fs = __webpack_require__(/*! fs */ "?e606");
     const path = __webpack_require__(/*! path */ "?2070");
 
@@ -14471,7 +14613,7 @@ class Connection {
     formData.append('event', JSON.stringify(event));
     formData.append('file', fileBlob, fileName);
 
-    return this._postEventFormData(formData);
+    return this._postEventFormData(formData, requestOptions);
   }
 
   /**
@@ -14479,8 +14621,9 @@ class Connection {
    * @param {Object} event
    * @param {Buffer|Blob} bufferData - Buffer for node, Blob for browser
    * @param {string} filename
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call
    */
-  async createEventWithFileFromBuffer (event, bufferData, filename) {
+  async createEventWithFileFromBuffer (event, bufferData, filename, requestOptions) {
     const mimeType = getMimeType(getExtname(filename));
     const fileBlob = bufferData instanceof Blob
       ? bufferData
@@ -14489,7 +14632,7 @@ class Connection {
 
     const formData = new FormData();
     formData.append('file', fileBlob, filename);
-    const body = await this.createEventWithFormData(event, formData);
+    const body = await this.createEventWithFormData(event, formData, requestOptions);
     return body;
   }
 
@@ -14498,10 +14641,11 @@ class Connection {
    * !! BROWSER ONLY
    * @param {PryvEvent} event
    * @param {FormData} formData https://developer.mozilla.org/en-US/docs/Web/API/FormData/FormData
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs` for this call
    */
-  async createEventWithFormData (event, formData) {
+  async createEventWithFormData (event, formData, requestOptions) {
     formData.append('event', JSON.stringify(event));
-    return this._postEventFormData(formData);
+    return this._postEventFormData(formData, requestOptions);
   }
 
   /**
@@ -14510,11 +14654,12 @@ class Connection {
    * response's `meta`, like every other API call. Shared by the three
    * attachment upload methods.
    * @param {FormData} formData - carries the `event` field and the file(s)
+   * @param {RequestOptions} [requestOptions]
    * @returns {Promise<Object>} the response body
    */
-  async _postEventFormData (formData) {
+  async _postEventFormData (formData, requestOptions) {
     const now = getTimestamp();
-    const { body } = await this._postFetchRaw('events', formData);
+    const { body } = await this._postFetchRaw('events', formData, undefined, requestOptions);
     this._handleMeta(body, now);
     return body;
   }
@@ -15085,6 +15230,7 @@ const PryvError = __webpack_require__(/*! ./lib/PryvError.js */ "./node_modules/
 const MfaRequiredError = __webpack_require__(/*! ./lib/MfaRequiredError.js */ "./node_modules/pryv/src/lib/MfaRequiredError.js");
 const handoff = __webpack_require__(/*! ./lib/handoff.js */ "./node_modules/pryv/src/lib/handoff.js");
 const pollUrls = __webpack_require__(/*! ./lib/pollUrls.js */ "./node_modules/pryv/src/lib/pollUrls.js");
+const pollProof = __webpack_require__(/*! ./lib/pollProof.js */ "./node_modules/pryv/src/lib/pollProof.js");
 // Connection is required at the end of this file to allow circular requires.
 const Assets = __webpack_require__(/*! ./ServiceAssets.js */ "./node_modules/pryv/src/ServiceAssets.js");
 
@@ -15118,9 +15264,15 @@ const service = new pryv.Service(serviceInfoUrl, serviceCustomizations);
  *
  * @constructor
  * @param {string} serviceInfoUrl Url point to /service/info of a Pryv platform see: {@link https://api.pryv.com/reference/#service-info}
+ * @param {Object} [serviceCustomizations] overrides of service info properties
+ * @param {RequestOptions} [options] `timeoutMs` and / or `signal` for every HTTP request of this service (service
+ *   info, assets, sign-in, MFA, registration, access requests and their polling); kept as `service.options`, change
+ *   them at any time. A Service created by a Connection shares the connection's `options`.
  */
 class Service {
-  constructor (serviceInfoUrl, serviceCustomizations) {
+  constructor (serviceInfoUrl, serviceCustomizations, options) {
+    /** @type {RequestOptions} */
+    this.options = options || { timeoutMs: 0, signal: null };
     this._serviceInfo = null;
     this._assets = null;
     this._polling = false;
@@ -15141,7 +15293,7 @@ class Service {
     if (forceFetch || !this._serviceInfo) {
       let baseServiceInfo = {};
       if (this._serviceInfoUrl) {
-        const { body } = await utils.fetchGet(this._serviceInfoUrl);
+        const { body } = await utils.fetchGet(this._serviceInfoUrl, undefined, undefined, this.options);
         baseServiceInfo = body;
       }
       Object.assign(baseServiceInfo, this._pryvServiceCustomizations);
@@ -15213,7 +15365,7 @@ class Service {
         console.log('Warning: no assets for this service');
         return null;
       }
-      this._assets = await Assets.setup(serviceInfo.assets.definitions);
+      this._assets = await Assets.setup(serviceInfo.assets.definitions, this.options);
       return this._assets;
     }
   }
@@ -15277,7 +15429,8 @@ class Service {
     const { response, body } = await utils.fetchPost(
       apiEndpoint + 'auth/login',
       { username, password, appId },
-      headers
+      headers,
+      this.options
     );
 
     if (!response.ok) {
@@ -15315,7 +15468,7 @@ class Service {
     const url = await this.apiEndpointFor(userId) + 'mfa/challenge';
     const { response, body } = await utils.fetchPost(url, {}, {
       Authorization: mfaToken
-    });
+    }, this.options);
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
   }
 
@@ -15336,7 +15489,7 @@ class Service {
     const url = await this.apiEndpointFor(userId) + 'mfa/verify';
     const { response, body } = await utils.fetchPost(url, { code }, {
       Authorization: mfaToken
-    });
+    }, this.options);
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
     if (!body || !body.token) {
       throw new PryvError('mfa.verify did not return a token', body);
@@ -15358,7 +15511,7 @@ class Service {
   async userExists (userId) {
     const serviceInfo = await this.info();
     const url = serviceInfo.register + encodeURIComponent(userId) + '/server';
-    const { response, body } = await utils.fetchPost(url, {});
+    const { response, body } = await utils.fetchPost(url, {}, undefined, this.options);
     if (response.ok) return true;
     if (response.status === 404) return false;
     throw PryvError.fromApiResponse(response, body);
@@ -15381,11 +15534,11 @@ class Service {
   async userIdForEmail (email) {
     const serviceInfo = await this.info();
     const url = serviceInfo.register + encodeURIComponent(email) + '/uid';
-    let { response, body } = await utils.fetchGet(url);
+    let { response, body } = await utils.fetchGet(url, undefined, undefined, this.options);
     if (response.status === 307 && body && body.server) {
       const home = body.server.endsWith('/') ? body.server : body.server + '/';
       const homeUrl = home + 'reg/' + encodeURIComponent(email) + '/uid';
-      ({ response, body } = await utils.fetchGet(homeUrl));
+      ({ response, body } = await utils.fetchGet(homeUrl, undefined, undefined, this.options));
     }
     if (response.ok) return (body && (body.uid || body.username)) || null;
     if (response.status === 404) return null;
@@ -15406,7 +15559,7 @@ class Service {
   async availableHostings () {
     const serviceInfo = await this.info();
     const { response, body } = await utils.fetchGet(
-      serviceInfo.register + 'hostings'
+      serviceInfo.register + 'hostings', undefined, undefined, this.options
     );
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
     return body;
@@ -15516,7 +15669,7 @@ class Service {
         ...(opts.referer != null && { referer: opts.referer })
       };
     }
-    const { response, body } = await utils.fetchPost(url, payload);
+    const { response, body } = await utils.fetchPost(url, payload, undefined, this.options);
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
     const apiEndpoint = await this.apiEndpointFor(opts.username);
     return { username: opts.username, apiEndpoint };
@@ -15540,7 +15693,7 @@ class Service {
     const { response, body } = await utils.fetchPost(url, {
       appId,
       username: userId
-    });
+    }, undefined, this.options);
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
   }
 
@@ -15591,24 +15744,46 @@ class Service {
    *   dropped (the request still succeeds).
    * @param {string|Object<string, string>} [authRequest.requesterDisplay.purpose] -
    *   one line of text, or texts by language code (1 to 140 characters each).
-   * @returns {Promise<{ key: string, authUrl: string, poll: string, pollRateMs: number, consent?: Object, cmcInvites?: Array<Object>, actAsManagedOnly?: true, requesterDisplay?: Object }>}
-   *   `consent`, `cmcInvites`, `actAsManagedOnly` and `requesterDisplay` are
-   *   echoed back only by a core that understood them, which is how you
-   *   detect support. `requesterDisplay` comes back in the form the core
-   *   stored (without `logoUri` when the logo host is not allowed), and is
-   *   absent when the platform does not show declared names.
+   * @param {string} [authRequest.pollChallenge] - your own poll challenge
+   *   (base64url SHA-256 of a verifier you keep, RFC 7636 S256), sent as
+   *   given; prefer `options.pollProof`.
+   * @param {Object} [options]
+   * @param {boolean} [options.pollProof=false] - true: this library creates a
+   *   poll proof (sends its challenge with the request). When the core stored
+   *   it, the envelope carries `pollVerifier`, and the accepted request's
+   *   credentials are delivered only to a poll that shows it
+   *   (`pollAccessRequest` / `connectFromKey` in this process find it by key;
+   *   another process passes it as `options.pollVerifier`).
+   * @returns {Promise<{ key: string, authUrl: string, poll: string, pollRateMs: number, consent?: Object, cmcInvites?: Array<Object>, actAsManagedOnly?: true, requesterDisplay?: Object, pollChallengeMethod?: 'S256', pollVerifier?: string }>}
+   *   `consent`, `cmcInvites`, `actAsManagedOnly`, `requesterDisplay` and
+   *   `pollChallengeMethod` are echoed back only by a core that understood
+   *   them, which is how you detect support. `requesterDisplay` comes back in
+   *   the form the core stored (without `logoUri` when the logo host is not
+   *   allowed), and is absent when the platform does not show declared names.
+   *   `pollVerifier`: with `options.pollProof`, when the core stored the challenge.
    * @throws {PryvError} on non-2xx
    */
-  async startAccessRequest (authRequest) {
+  async startAccessRequest (authRequest, options) {
     if (!authRequest || !authRequest.requestingAppId) {
       throw new PryvError(
         'startAccessRequest requires authRequest.requestingAppId'
       );
     }
     const serviceInfo = await this.info();
+    // `pollProof` is a setting of this library (the browser flows), never sent
+    /** @type {Object<string, any>} */
+    const request = Object.assign({}, authRequest);
+    delete request.pollProof;
+    // a caller that sends its own challenge keeps its verifier itself
+    const proof = options?.pollProof === true && request.pollChallenge == null
+      ? await pollProof.createPollProof()
+      : null;
+    if (proof != null) request.pollChallenge = proof.challenge;
     const { response, body } = await utils.fetchPost(
       serviceInfo.access,
-      authRequest
+      request,
+      undefined,
+      this.options
     );
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
     if (!body || !body.key || !body.poll) {
@@ -15633,9 +15808,16 @@ class Service {
     // Echoed in its stored form only by a core that stored it: absent from an
     // older core, or when the platform does not show declared names.
     if (body.requesterDisplay != null) envelope.requesterDisplay = body.requesterDisplay;
+    // Echoed only by a core that stored the poll challenge: the verifier is
+    // then required to collect the accepted request.
+    let verifier;
+    if (pollProof.echoed(body)) {
+      envelope.pollChallengeMethod = pollProof.METHOD;
+      if (proof != null) verifier = envelope.pollVerifier = proof.verifier;
+    }
     // polling by key (pollAccessRequest, connectFromKey) then reaches the
-    // core that holds the request
-    pollUrls.remember(envelope.key, envelope.poll);
+    // core that holds the request, with its verifier
+    pollUrls.remember(envelope.key, envelope.poll, verifier);
     return envelope;
   }
 
@@ -15656,26 +15838,53 @@ class Service {
    *     delivery). Prefer `connectFromKey`, which handles both shapes.
    *   - `'REFUSED'`     → user declined.
    *
+   * A request started with a poll proof (`startAccessRequest` with
+   * `options.pollProof`, or the sign-in button) is collected only with its
+   * verifier, sent in the `Pryv-Poll-Verifier` header: `options.pollVerifier`,
+   * else the one this process kept for that key or poll URL, else none.
+   * For a request this process started, the verifier goes only to the poll
+   * URL the server issued: another URL that carries its key throws
+   * `poll-url-mismatch`. Never combine `options.pollVerifier` with a poll URL
+   * read from a return address (a crafted link can point it at another host,
+   * which would receive the verifier): pass the key, or the `poll` URL kept
+   * from `startAccessRequest`.
+   *
    * @param {string} keyOrPollUrl
+   * @param {Object} [options]
+   * @param {string} [options.pollVerifier] - the poll verifier of the request
+   *   (`pollVerifier` of the `startAccessRequest` envelope), when another
+   *   process started it; never with a poll URL read from a return address
    * @returns {Promise<Object>}
    * @throws {PryvError} on transport errors or non-2xx-and-not-403-REFUSED
+   *   (a wrong verifier: id `invalid-poll-verifier`); id
+   *   `poll-verifier-required` when the request is accepted but its
+   *   credentials were withheld because no verifier was shown; id
+   *   `poll-url-mismatch` (nothing sent) as above
    */
-  async pollAccessRequest (keyOrPollUrl) {
+  async pollAccessRequest (keyOrPollUrl, options) {
     if (!keyOrPollUrl) {
       throw new PryvError('pollAccessRequest requires a key or poll URL');
     }
+    const isUrl = /^https?:\/\//.test(keyOrPollUrl);
+    // the request this process started, if any: its server-issued poll URL
+    // is the only place its verifier goes
+    const known = pollUrls.find(keyOrPollUrl);
+    const verifier = options?.pollVerifier ?? known?.verifier ?? undefined;
+    if (known != null && isUrl && keyOrPollUrl !== known.pollUrl && verifier != null) {
+      throw pollProof.pollUrlMismatchError();
+    }
     let pollUrl = keyOrPollUrl;
-    if (!/^https?:\/\//.test(keyOrPollUrl)) {
+    if (!isUrl) {
       // the core-specific URL the server issued, when this process started
       // the request; `access + key` may reach another core on a multi-core
       // platform
-      pollUrl = pollUrls.lookup(keyOrPollUrl);
+      pollUrl = known?.pollUrl ?? null;
       if (pollUrl == null) {
         const serviceInfo = await this.info();
         pollUrl = serviceInfo.access + keyOrPollUrl;
       }
     }
-    const { response, body } = await utils.fetchGet(pollUrl);
+    const { response, body } = await utils.fetchGet(pollUrl, undefined, pollProof.verifierHeader(verifier), this.options);
     // 403 with status=REFUSED is the canonical "user declined" terminal
     // state — treat as a successful poll, not an error (matches the
     // behaviour of `Auth/AuthController.js`).
@@ -15683,6 +15892,8 @@ class Service {
       return body;
     }
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
+    // accepted, but the credentials were withheld: no ACCEPTED body without them
+    if (pollProof.isWithheld(body)) throw pollProof.verifierRequiredError();
     return body;
   }
 
@@ -15712,12 +15923,20 @@ class Service {
    * the secret gone throws a `PryvError` (id `credential-handoff-failed`);
    * restart the auth request.
    *
+   * A request started with a poll proof is collected only with its verifier
+   * (see `pollAccessRequest`): the process that started it finds it by key;
+   * another process passes `options.pollVerifier`, or gets a `PryvError` with
+   * id `poll-verifier-required`.
+   *
    * @param {string} key - polling key from `startAccessRequest`
+   * @param {Object} [options]
+   * @param {string} [options.pollVerifier] - the poll verifier of the request
    * @returns {Promise<Connection>}
-   * @throws {PryvError} if the key is not ACCEPTED (NEED_SIGNIN, REFUSED, ERROR)
-   *   or the hand-off secret could not be retrieved
+   * @throws {PryvError} if the key is not ACCEPTED (NEED_SIGNIN, REFUSED, ERROR),
+   *   its credentials were withheld (`poll-verifier-required`) or the
+   *   hand-off secret could not be retrieved
    */
-  async connectFromKey (key) {
+  async connectFromKey (key, options) {
     if (!key) {
       throw new PryvError('connectFromKey requires a key');
     }
@@ -15726,14 +15945,14 @@ class Service {
     const cached = handoff.cacheGet(key);
     if (cached != null) return new Connection(cached.apiEndpoint, this);
 
-    const body = await this.pollAccessRequest(key);
+    const body = await this.pollAccessRequest(key, options);
     if (body.status !== 'ACCEPTED') {
       throw new PryvError(
         'connectFromKey: access is not ACCEPTED (status=' + body.status + ')'
       );
     }
     if (handoff.isHandoffBody(body)) {
-      const entry = await handoff.resolveHandoff(body, key);
+      const entry = await handoff.resolveHandoff(body, key, this.options);
       return new Connection(entry.apiEndpoint, this);
     }
     if (!body.apiEndpoint) {
@@ -15767,7 +15986,7 @@ class Service {
       newPassword,
       resetToken,
       appId
-    });
+    }, undefined, this.options);
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
   }
 }
@@ -15844,8 +16063,10 @@ class ServiceAssets {
    * Private => use ServiceAssets.setup()
    * @param {Object} assets The content of service/info.assets properties.
    * @param {string} assetsURL Url point to assets of the service of a Pryv platform
+   * @param {RequestOptions} [requestOptions] `timeoutMs` / `signal` of the owning service
    */
-  constructor (assets, assetsURL) {
+  constructor (assets, assetsURL, requestOptions) {
+    this._requestOptions = requestOptions;
     this._assets = assets;
     this._assetsURL = assetsURL;
   }
@@ -15853,11 +16074,12 @@ class ServiceAssets {
   /**
    * Load Assets definition from URL
    * @param {string} pryvServiceAssetsSourceUrl - URL to the assets definition JSON
+   * @param {RequestOptions} [requestOptions] - `timeoutMs` / `signal` for this and later asset requests
    * @returns {Promise<ServiceAssets>} Promise resolving to ServiceAssets instance
    */
-  static async setup (pryvServiceAssetsSourceUrl) {
-    const { body } = await utils.fetchGet(pryvServiceAssetsSourceUrl);
-    return new ServiceAssets(body, pryvServiceAssetsSourceUrl);
+  static async setup (pryvServiceAssetsSourceUrl, requestOptions) {
+    const { body } = await utils.fetchGet(pryvServiceAssetsSourceUrl, undefined, undefined, requestOptions);
+    return new ServiceAssets(body, pryvServiceAssetsSourceUrl, requestOptions);
   }
 
   /**
@@ -15942,7 +16164,7 @@ class ServiceAssets {
    * @returns {Promise<string>} Promise resolving to HTML string
    */
   async loginButtonGetHTML () {
-    const { text } = await utils.fetchGetText(this.relativeURL(this._assets['lib-js'].buttonSignIn.html));
+    const { text } = await utils.fetchGetText(this.relativeURL(this._assets['lib-js'].buttonSignIn.html), undefined, this._requestOptions);
     return text;
   }
 
@@ -15951,7 +16173,7 @@ class ServiceAssets {
    * @returns {Promise<Object.<string, string>>} Promise resolving to messages object
    */
   async loginButtonGetMessages () {
-    const { body } = await utils.fetchGet(this.relativeURL(this._assets['lib-js'].buttonSignIn.messages));
+    const { body } = await utils.fetchGet(this.relativeURL(this._assets['lib-js'].buttonSignIn.messages), undefined, undefined, this._requestOptions);
     return body;
   }
 }
@@ -16012,7 +16234,7 @@ function relPathToAbs (baseUrlString, sRelPath) {
 /*!************************************************!*\
   !*** ./node_modules/pryv/src/SharedSecrets.js ***!
   \************************************************/
-(module) {
+(module, __unused_webpack_exports, __webpack_require__) {
 
 /**
  * @license
@@ -16036,6 +16258,8 @@ function relPathToAbs (baseUrlString, sRelPath) {
  * All crypto goes through the Web Crypto API rather than Node's `crypto`, so the
  * same code runs in the browser bundle and in Node.
  */
+
+const { withRequestSignal, describeRequest } = __webpack_require__(/*! ./lib/requestSignal */ "./node_modules/pryv/src/lib/requestSignal.js");
 
 /** Reads `key` back into the pieces the API expects. */
 function parseKey (key) {
@@ -16145,6 +16369,8 @@ async function create (connection, params) {
  * @param {Object} [options]
  * @param {string} [options.passphrase] for a `secret`-type signature
  * @param {string} [options.verifierSecret] for an `hmac-sha256` signature
+ * @param {AbortSignal|Array<AbortSignal>} [options.signal] cancels the request
+ * @param {number} [options.timeoutMs] cuts the request after this many milliseconds (`TimeoutError`)
  * @returns {Promise<{secret: *}>} on success. On refusal the API error carries
  *   the creator's `message` and optional `returnUrl` to show the end user.
  */
@@ -16161,12 +16387,19 @@ async function retrieve (apiEndpoint, key, options = {}) {
     };
   }
   const base = apiEndpoint.endsWith('/') ? apiEndpoint : apiEndpoint + '/';
-  const res = await fetch(base + 'shared-secrets/retrieve', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  const parsed = await res.json();
+  const url = base + 'shared-secrets/retrieve';
+  const { res, parsed } = await withRequestSignal(
+    { signal: options.signal, timeoutMs: options.timeoutMs },
+    describeRequest('POST', url),
+    async (signal) => {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal
+      });
+      return { res, parsed: await res.json() };
+    });
   if (!res.ok) {
     // The API error id and the creator's returnUrl ride on the Error so a
     // caller can tell WHY it was refused and where to send the user next.
@@ -16404,6 +16637,7 @@ module.exports = { createDPoPProof };
  * @property {pryv.utils} utils - Exposes some utils for HTTP calls and tools to manipulate Pryv's API endpoints
  * @property {pryv.PryvError} PryvError - Custom error class with innerObject + structured API-error fields
  * @property {pryv.MfaRequiredError} MfaRequiredError - Thrown by Service.login when the platform returns an mfaToken instead of a token. Carries `.mfaToken`.
+ * @property {pryv.TimeoutError} TimeoutError - Rejection of a request that exceeded its `timeoutMs` (name `'TimeoutError'`)
  * @property {pryv.StaleAccessIdError} StaleAccessIdError - Thrown when a Pryv.io server rejects an `accesses.update` / `accesses.delete` with a 409 stale-resource. Refetch + retry.
  * @property {Object} ERRORS - Catalogue of Pryv API error ids (mirrors open-pryv.io/components/errors)
  */
@@ -16421,6 +16655,7 @@ module.exports = {
   PryvError: __webpack_require__(/*! ./lib/PryvError */ "./node_modules/pryv/src/lib/PryvError.js"),
   MfaRequiredError: __webpack_require__(/*! ./lib/MfaRequiredError */ "./node_modules/pryv/src/lib/MfaRequiredError.js"),
   StaleAccessIdError: __webpack_require__(/*! ./lib/StaleAccessIdError */ "./node_modules/pryv/src/lib/StaleAccessIdError.js"),
+  TimeoutError: (__webpack_require__(/*! ./lib/requestSignal */ "./node_modules/pryv/src/lib/requestSignal.js").TimeoutError),
   ERRORS: __webpack_require__(/*! ./lib/errorIds */ "./node_modules/pryv/src/lib/errorIds.js"),
   version: (__webpack_require__(/*! ../package.json */ "./node_modules/pryv/package.json").version),
   connectFromKey
@@ -16437,12 +16672,15 @@ module.exports = {
  * @param {string} key - polling key from `Service.startAccessRequest`
  * @param {string} serviceInfoUrl - URL of the platform's `/service/info`
  * @param {Object} [serviceCustomizations] - same shape as `new Service(url, customizations)`
+ * @param {Object} [options]
+ * @param {string} [options.pollVerifier] - the poll verifier of the request,
+ *   when another process started it (see `Service#connectFromKey`)
  * @returns {Promise<import('./Connection')>}
  */
-async function connectFromKey (key, serviceInfoUrl, serviceCustomizations) {
+async function connectFromKey (key, serviceInfoUrl, serviceCustomizations, options) {
   const service = new Service(serviceInfoUrl, serviceCustomizations);
   await service.info();
-  return service.connectFromKey(key);
+  return service.connectFromKey(key, options);
 }
 
 
@@ -16754,7 +16992,17 @@ const ERRORS = Object.freeze({
 
   // Pre-auth lookups (returned by `/reg/:email/uid` and similar)
   UNKNOWN_USER: 'unknown-user',
-  UNKNOWN_EMAIL: 'unknown-email'
+  UNKNOWN_EMAIL: 'unknown-email',
+
+  // Access-request poll proof
+  /** A poll showed a verifier that does not match the request (HTTP 401). */
+  INVALID_POLL_VERIFIER: 'invalid-poll-verifier',
+  /** Raised by this library: an accepted request was polled without its verifier. */
+  POLL_VERIFIER_REQUIRED: 'poll-verifier-required',
+  /** Raised by this library: a poll URL other than the server-issued one, with a verifier in play. */
+  POLL_URL_MISMATCH: 'poll-url-mismatch',
+  /** The platform requires a poll challenge on every access request (HTTP 400). */
+  POLL_CHALLENGE_REQUIRED: 'poll-challenge-required'
 });
 
 module.exports = ERRORS;
@@ -16775,10 +17023,11 @@ module.exports = ERRORS;
 /* global fetch */
 
 const buildSearchParams = __webpack_require__(/*! ./buildSearchParams */ "./node_modules/pryv/src/lib/buildSearchParams.js");
+const { withRequestSignal, describeRequest } = __webpack_require__(/*! ./requestSignal */ "./node_modules/pryv/src/lib/requestSignal.js");
 
 module.exports = getEventStreamed;
 
-async function getEventStreamed (conn, queryParam, parser) {
+async function getEventStreamed (conn, queryParam, parser, requestOptions) {
   /**
    * Holds Parser's settings
    */
@@ -16817,17 +17066,28 @@ async function getEventStreamed (conn, queryParam, parser) {
   // ------------   fetch ------------------- //
   const url = new URL(conn.endpoint + 'events');
   url.search = buildSearchParams(queryParam);
-  const fetchParams = { method: 'GET', headers: { Accept: 'application/json' } };
-  if (conn.token) fetchParams.headers.Authorization = conn.token;
+  // the connection's auth headers (a SignedConnection adds its DPoP proof);
+  // the proof's URL is the request URL without its query
+  const fetchParams = {
+    method: 'GET',
+    headers: { ...(await conn._authHeaders('GET', conn.endpoint + 'events')), Accept: 'application/json' }
+  };
+  if (!fetchParams.headers.Authorization) delete fetchParams.headers.Authorization;
 
-  const response = await fetch(url, fetchParams);
-  const reader = response.body.getReader();
-
-  while (true) {
-    const { done, value } = await reader.read();
-    parserSettings.ondata(new TextDecoder(parserSettings.encoding).decode(value));
-    if (done) { parserSettings.onend(); break; }
-  }
+  // the signal covers the response headers and the whole body stream
+  const response = await withRequestSignal(requestOptions, describeRequest('GET', url), async (signal) => {
+    const res = await fetch(url, { ...fetchParams, signal });
+    const reader = res.body.getReader();
+    // one decoder for the whole stream: a multi-byte character split between
+    // two chunks is decoded once both halves arrived
+    const decoder = new TextDecoder(parserSettings.encoding);
+    while (true) {
+      const { done, value } = await reader.read();
+      parserSettings.ondata(done ? decoder.decode() : decoder.decode(value, { stream: true }));
+      if (done) { parserSettings.onend(); break; }
+    }
+    return res;
+  });
 
   if (errResult) {
     throw new Error(errResult?.message + ' ' + errResult?.rawResponse);
@@ -16884,6 +17144,7 @@ async function getEventStreamed (conn, queryParam, parser) {
 const utils = __webpack_require__(/*! ../utils */ "./node_modules/pryv/src/utils.js");
 const SharedSecrets = __webpack_require__(/*! ../SharedSecrets */ "./node_modules/pryv/src/SharedSecrets.js");
 const PryvError = __webpack_require__(/*! ./PryvError */ "./node_modules/pryv/src/lib/PryvError.js");
+const { TimeoutError } = __webpack_require__(/*! ./requestSignal */ "./node_modules/pryv/src/lib/requestSignal.js");
 
 /** How long a redeemed credential stays cached (10 min, or until sign-out). */
 const TTL_MS = 10 * 60 * 1000;
@@ -16937,13 +17198,16 @@ function isHandoffBody (body) {
  * Redeem a hand-off poll body into a token-bearing apiEndpoint, caching the
  * result under `cacheKey`. Throws a `PryvError` (id `credential-handoff-failed`)
  * telling the caller to restart the auth request when the one-time secret is
- * gone (already redeemed, expired) or the retrieve fails.
+ * gone (already redeemed, expired) or the retrieve fails. A timeout or a
+ * cancellation (`requestOptions`) rejects as it is (`TimeoutError`, the
+ * signal's reason), not wrapped.
  *
  * @param {Object} pollBody an ACCEPTED body carrying `apiEndpoint` + `handoff.key`
  * @param {string} [cacheKey] the auth-flow poll key, so a repeat resolve reuses this
+ * @param {RequestOptions} [requestOptions] `timeoutMs` / `signal` of the retrieve
  * @returns {Promise<{ apiEndpoint: string, username: string, token: string }>}
  */
-async function resolveHandoff (pollBody, cacheKey) {
+async function resolveHandoff (pollBody, cacheKey, requestOptions) {
   const cached = cacheGet(cacheKey);
   if (cached != null) return cached;
   // De-duplicate concurrent redemptions of the same key (e.g. React
@@ -16952,7 +17216,7 @@ async function resolveHandoff (pollBody, cacheKey) {
   // already-consumed one-time secret.
   if (cacheKey != null && inflight.has(cacheKey)) return inflight.get(cacheKey);
 
-  const promise = doResolve(pollBody, cacheKey);
+  const promise = doResolve(pollBody, cacheKey, requestOptions);
   if (cacheKey == null) return promise;
   inflight.set(cacheKey, promise);
   try {
@@ -16962,11 +17226,17 @@ async function resolveHandoff (pollBody, cacheKey) {
   }
 }
 
-async function doResolve (pollBody, cacheKey) {
+async function doResolve (pollBody, cacheKey, requestOptions) {
   let result;
+  const signals = [requestOptions?.signal].flat().filter((s) => s != null);
   try {
-    result = await SharedSecrets.retrieve(pollBody.apiEndpoint, pollBody.handoff.key);
+    result = await SharedSecrets.retrieve(pollBody.apiEndpoint, pollBody.handoff.key, {
+      timeoutMs: requestOptions?.timeoutMs ?? undefined,
+      signal: signals.length > 0 ? /** @type {any} */ (signals) : undefined
+    });
   } catch (err) {
+    // a timeout or a cancellation is not a lost secret: let it through as is
+    if (err instanceof TimeoutError || signals.some((s) => s.aborted)) throw err;
     const pe = new PryvError(
       'Credential hand-off could not be retrieved (' +
         (err && (err.id || err.message)) + '); restart the auth request.',
@@ -17165,6 +17435,140 @@ module.exports = function (foreachEvent, includeDeletions) {
 
 /***/ },
 
+/***/ "./node_modules/pryv/src/lib/pollProof.js"
+/*!************************************************!*\
+  !*** ./node_modules/pryv/src/lib/pollProof.js ***!
+  \************************************************/
+(module, __unused_webpack_exports, __webpack_require__) {
+
+/**
+ * @license
+ * [BSD-3-Clause](https://github.com/pryv/lib-js/blob/master/LICENSE)
+ */
+
+/**
+ * Poll proof of an auth request (RFC 7636 S256, as in PKCE).
+ *
+ * The app keeps a random `verifier` and sends only its SHA-256
+ * (`pollChallenge`) with the request. A core that understood it echoes
+ * `pollChallengeMethod: 'S256'`, and then delivers the granted credentials
+ * only to a poll that shows the verifier in the `Pryv-Poll-Verifier` header:
+ * the request key alone (which travels in the auth page and return URLs) no
+ * longer fetches them. The verifier never goes into a URL.
+ *
+ * Built only on Web Crypto (`globalThis.crypto`), so it runs unchanged in
+ * Node >= 20 and in browsers. Where Web Crypto is not available (a page not
+ * served over https or localhost), no proof is created and the request is
+ * sent without one, as by an older version of this library.
+ */
+
+const PryvError = __webpack_require__(/*! ./PryvError */ "./node_modules/pryv/src/lib/PryvError.js");
+
+/** Request header that carries the verifier on a poll. */
+const HEADER = 'Pryv-Poll-Verifier';
+/** The only challenge method. */
+const METHOD = 'S256';
+/** Random bytes in a verifier (43 base64url characters). */
+const VERIFIER_BYTES = 32;
+
+const textEncoder = new TextEncoder();
+
+/** @returns {Crypto|null} */
+function webCrypto () {
+  const c = globalThis.crypto;
+  if (c == null || c.subtle == null || typeof c.getRandomValues !== 'function') return null;
+  return c;
+}
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {string} base64url, no padding
+ */
+function base64url (bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/=+$/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+/**
+ * The challenge of a verifier: base64url(SHA-256(ASCII bytes of the verifier)).
+ * @param {string} verifier
+ * @returns {Promise<string>}
+ */
+async function challengeOf (verifier) {
+  const c = webCrypto();
+  if (c == null) throw new PryvError('Web Crypto is not available: cannot compute a poll challenge');
+  const digest = await c.subtle.digest('SHA-256', textEncoder.encode(verifier));
+  return base64url(new Uint8Array(digest));
+}
+
+/**
+ * A fresh proof for one auth request, or null when Web Crypto is not available
+ * or fails (never throws; `challengeOf` does, for direct callers).
+ * @returns {Promise<{ verifier: string, challenge: string }|null>}
+ */
+async function createPollProof () {
+  // Any failure (a partial polyfill, a digest that rejects) means no proof:
+  // the request is then sent without one, as where Web Crypto is missing.
+  try {
+    const c = webCrypto();
+    if (c == null) return null;
+    const verifier = base64url(c.getRandomValues(new Uint8Array(VERIFIER_BYTES)));
+    return { verifier, challenge: await challengeOf(verifier) };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * The poll request header for `verifier` (none without a verifier).
+ * @param {string} [verifier]
+ * @returns {Object<string, string>}
+ */
+function verifierHeader (verifier) {
+  return typeof verifier === 'string' && verifier !== '' ? { [HEADER]: verifier } : {};
+}
+
+/**
+ * Whether the core stored the challenge (the answer to the request echoes the method).
+ * @param {Object} [body] - the answer to `POST <access>`
+ * @returns {boolean}
+ */
+function echoed (body) {
+  return body != null && body.pollChallengeMethod === METHOD;
+}
+
+/**
+ * Whether a poll answer is an accepted request whose credentials the core
+ * withheld because the poll did not show the verifier.
+ * @param {Object} [body] - a poll answer
+ * @returns {boolean}
+ */
+function isWithheld (body) {
+  return body != null && body.status === 'ACCEPTED' && body.pollChallengeMethod != null && body.apiEndpoint == null;
+}
+
+/** @returns {PryvError} id `poll-verifier-required` */
+function verifierRequiredError () {
+  const e = new PryvError('This access request must be collected with its poll verifier: by the process that ' +
+    'started it, or pass `pollVerifier`.');
+  e.id = 'poll-verifier-required';
+  return e;
+}
+
+/** @returns {PryvError} id `poll-url-mismatch` */
+function pollUrlMismatchError () {
+  const e = new PryvError('This poll URL is not the one the server issued for this access request: the poll ' +
+    'verifier is sent only to that URL. Poll by the key, or by the `poll` URL the request returned.');
+  e.id = 'poll-url-mismatch';
+  return e;
+}
+
+module.exports = { HEADER, METHOD, createPollProof, challengeOf, verifierHeader, echoed, isWithheld, verifierRequiredError, pollUrlMismatchError };
+
+
+/***/ },
+
 /***/ "./node_modules/pryv/src/lib/pollUrls.js"
 /*!***********************************************!*\
   !*** ./node_modules/pryv/src/lib/pollUrls.js ***!
@@ -17196,7 +17600,11 @@ const MAX_ENTRIES = 1000;
 /** How long an entry is kept: well beyond any auth request's lifetime. */
 const TTL_MS = 60 * 60 * 1000;
 
-/** key -> { pollUrl, expiresAt }, in insertion order */
+/**
+ * key -> { pollUrl, verifier, expiresAt }, in insertion order. `verifier`:
+ * the poll proof of the request (see `pollProof.js`), only when the core
+ * stored its challenge; kept in this process only, never written anywhere.
+ */
 const pollUrls = new Map();
 
 /** Drop expired entries (called on every remember). */
@@ -17208,16 +17616,31 @@ function sweep () {
 }
 
 /**
- * Remember the poll URL of an auth request (ignored unless both look valid).
+ * Remember the poll URL of an auth request, and its poll verifier when it has
+ * one (ignored unless key and URL look valid).
  * @param {string} key
  * @param {string} pollUrl
+ * @param {string} [verifier]
  */
-function remember (key, pollUrl) {
+function remember (key, pollUrl, verifier) {
   if (typeof key !== 'string' || key === '' || typeof pollUrl !== 'string' || !/^https?:\/\//.test(pollUrl)) return;
   sweep();
   pollUrls.delete(key);
-  pollUrls.set(key, { pollUrl, expiresAt: Date.now() + TTL_MS });
+  const entry = { pollUrl, expiresAt: Date.now() + TTL_MS };
+  if (typeof verifier === 'string' && verifier !== '') entry.verifier = verifier;
+  pollUrls.set(key, entry);
   while (pollUrls.size > MAX_ENTRIES) pollUrls.delete(pollUrls.keys().next().value);
+}
+
+/** The live entry of `key`, or null. */
+function entryOf (key) {
+  const entry = pollUrls.get(key);
+  if (entry == null) return null;
+  if (Date.now() > entry.expiresAt) {
+    pollUrls.delete(key);
+    return null;
+  }
+  return entry;
 }
 
 /**
@@ -17227,13 +17650,48 @@ function remember (key, pollUrl) {
  * @returns {string|null}
  */
 function lookup (key) {
-  const entry = pollUrls.get(key);
-  if (entry == null) return null;
-  if (Date.now() > entry.expiresAt) {
-    pollUrls.delete(key);
-    return null;
+  return entryOf(key)?.pollUrl ?? null;
+}
+
+/**
+ * The poll verifier of a request this process started, by its key or by its
+ * server-issued poll URL; null when unknown or when the request has none.
+ * @param {string} keyOrPollUrl
+ * @returns {string|null}
+ */
+function lookupVerifier (keyOrPollUrl) {
+  if (typeof keyOrPollUrl !== 'string') return null;
+  const byKey = entryOf(keyOrPollUrl);
+  if (byKey != null) return byKey.verifier ?? null;
+  for (const [key, entry] of pollUrls) {
+    if (entry.pollUrl === keyOrPollUrl) return entryOf(key)?.verifier ?? null;
   }
-  return entry.pollUrl;
+  return null;
+}
+
+/**
+ * The request of this process a key or poll URL refers to: by its key, by
+ * its server-issued poll URL, or by any URL that carries one of the keys
+ * (a poll URL pointing elsewhere, such as one read from a return address);
+ * null when none.
+ * @param {string} keyOrPollUrl
+ * @returns {{ key: string, pollUrl: string, verifier?: string }|null}
+ */
+function find (keyOrPollUrl) {
+  if (typeof keyOrPollUrl !== 'string' || keyOrPollUrl === '') return null;
+  const byKey = entryOf(keyOrPollUrl);
+  if (byKey != null) return { key: keyOrPollUrl, pollUrl: byKey.pollUrl, verifier: byKey.verifier };
+  let carrier = null;
+  for (const [key, entry] of pollUrls) {
+    if (entry.pollUrl === keyOrPollUrl) {
+      carrier = key;
+      break;
+    }
+    if (carrier == null && keyOrPollUrl.includes(key)) carrier = key;
+  }
+  if (carrier == null) return null;
+  const entry = entryOf(carrier);
+  return entry == null ? null : { key: carrier, pollUrl: entry.pollUrl, verifier: entry.verifier };
 }
 
 /** Forget every entry. */
@@ -17241,7 +17699,149 @@ function clear () {
   pollUrls.clear();
 }
 
-module.exports = { remember, lookup, clear, MAX_ENTRIES, TTL_MS };
+module.exports = { remember, lookup, lookupVerifier, find, clear, MAX_ENTRIES, TTL_MS };
+
+
+/***/ },
+
+/***/ "./node_modules/pryv/src/lib/requestSignal.js"
+/*!****************************************************!*\
+  !*** ./node_modules/pryv/src/lib/requestSignal.js ***!
+  \****************************************************/
+(module) {
+
+/**
+ * @license
+ * [BSD-3-Clause](https://github.com/pryv/lib-js/blob/master/LICENSE)
+ */
+
+/**
+ * Timeout and cancellation for the library's HTTP requests.
+ *
+ * A request takes `{ signal, timeoutMs }`: `signal` is an `AbortSignal` (or a
+ * list of them, e.g. a connection-wide one and a per-call one), `timeoutMs` a
+ * number of milliseconds (0 or absent: no timeout). Both cover the whole
+ * request, the response headers AND the body read, so a server that answers
+ * the headers and then stalls is cut too.
+ *
+ * Built on an `AbortController` and a timer, not `AbortSignal.any()` /
+ * `AbortSignal.timeout()`, so it runs on every runtime the library supports
+ * and the timeout gets its own error.
+ */
+
+/**
+ * Thrown when a request exceeded its `timeoutMs`.
+ * `name` is `'TimeoutError'`, like the error of `AbortSignal.timeout()`, so a
+ * caller can tell it from its own cancellation (the signal's reason, by
+ * default a `DOMException` named `'AbortError'`).
+ */
+class TimeoutError extends Error {
+  /**
+   * @param {string} what - the request, e.g. `GET https://host/path` (no query, no token)
+   * @param {number} timeoutMs
+   */
+  constructor (what, timeoutMs) {
+    super(`Request timed out after ${timeoutMs} ms: ${what}`);
+    this.name = 'TimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/**
+ * The options of one request, from defaults (a connection's or a service's
+ * `options`) and the call's own: the call's `timeoutMs` wins when it is a
+ * number (0 turns the timeout off; null or absent keeps the default), and
+ * both signals apply (either one cancels).
+ * @param {RequestOptions} [defaults]
+ * @param {RequestOptions} [callOptions]
+ * @returns {{ signal: Array<AbortSignal>, timeoutMs: number|null|undefined }}
+ */
+function mergeRequestOptions (defaults, callOptions) {
+  const signal = [defaults?.signal, callOptions?.signal].flat().filter((s) => s != null);
+  const timeoutMs = callOptions?.timeoutMs != null ? callOptions.timeoutMs : defaults?.timeoutMs;
+  return { signal, timeoutMs };
+}
+
+/**
+ * Run `fn(signal)`, which performs the fetch and reads the body, under the
+ * given options. When the request is cut, the promise rejects with the abort
+ * reason: a `TimeoutError` for the timeout, the caller's signal reason for a
+ * cancellation, whatever error the runtime reported.
+ * @template T
+ * @param {{ signal?: AbortSignal|Array<AbortSignal|null|undefined>|null, timeoutMs?: number|null }|undefined} options
+ * @param {string} what - describes the request in the timeout message (no token, no query)
+ * @param {(signal: AbortSignal|undefined) => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+async function withRequestSignal (options, what, fn) {
+  const signals = (Array.isArray(options?.signal) ? options.signal : [options?.signal])
+    .filter((s) => s != null);
+  const timeoutMs = options?.timeoutMs;
+  if (timeoutMs != null && (typeof timeoutMs !== 'number' || !(timeoutMs >= 0) || !Number.isFinite(timeoutMs))) {
+    throw new TypeError('timeoutMs must be a non-negative finite number, got: ' + timeoutMs);
+  }
+  if (signals.length === 0 && !timeoutMs) return fn(undefined);
+
+  const controller = new AbortController();
+  const unlisten = [];
+  let timer = null;
+  // The reason is kept here too: older browsers ignore `abort(reason)` and
+  // have no `signal.reason`, and the timeout must still reject with a TimeoutError.
+  let aborted = false;
+  let abortReason;
+  const abort = (reason) => {
+    if (aborted) return;
+    aborted = true;
+    abortReason = reason !== undefined ? reason : abortError();
+    controller.abort(abortReason);
+  };
+  for (const s of signals) {
+    if (s.aborted) { abort(s.reason); break; }
+    const onAbort = () => abort(s.reason);
+    s.addEventListener('abort', onAbort, { once: true });
+    unlisten.push(() => s.removeEventListener('abort', onAbort));
+  }
+  if (timeoutMs && !controller.signal.aborted) {
+    timer = setTimeout(() => abort(new TimeoutError(what, timeoutMs)), timeoutMs);
+  }
+  try {
+    if (aborted) throw abortReason;
+    return await fn(controller.signal);
+  } catch (err) {
+    // Runtimes differ in what they reject with once a fetch or a body read is
+    // aborted (the reason, or a generic AbortError): give the reason.
+    if (aborted) throw abortReason;
+    throw err;
+  } finally {
+    if (timer != null) clearTimeout(timer);
+    for (const u of unlisten) u();
+  }
+}
+
+/** An `AbortError` like the one a signal aborted without a reason carries. */
+function abortError () {
+  if (typeof DOMException === 'function') return new DOMException('This operation was aborted', 'AbortError');
+  const err = new Error('This operation was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * `METHOD url` without query string nor credentials, for messages.
+ * @param {string} method
+ * @param {string|URL} url
+ * @returns {string}
+ */
+function describeRequest (method, url) {
+  try {
+    const u = new URL(String(url));
+    return `${method} ${u.origin}${u.pathname}`;
+  } catch (e) {
+    return method;
+  }
+}
+
+module.exports = { TimeoutError, mergeRequestOptions, withRequestSignal, describeRequest };
 
 
 /***/ },
@@ -17307,6 +17907,7 @@ const regexPath = /^(?:\/[A-Za-z0-9._~!$&'()*+,;=:%/-]*)?$/;
 // A username placed in an endpoint (Pryv usernames: letters, digits, `-`).
 const regexUsername = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 const buildSearchParams = __webpack_require__(/*! ./lib/buildSearchParams */ "./node_modules/pryv/src/lib/buildSearchParams.js");
+const { withRequestSignal, describeRequest } = __webpack_require__(/*! ./lib/requestSignal */ "./node_modules/pryv/src/lib/requestSignal.js");
 
 /**
  * Utilities to access Pryv API.
@@ -17319,30 +17920,36 @@ const utils = module.exports = {
    * @param {string} url - URL to fetch
    * @param {Object} [queryParams={}] - Query parameters to append
    * @param {Object} [headers={}] - Additional headers
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs`
    * @returns {Promise<{response: Response, body: Object}>} Promise resolving to response and parsed body
    */
-  async fetchGet (url, queryParams = {}, headers = {}) {
+  async fetchGet (url, queryParams = {}, headers = {}, requestOptions) {
     let queryStr = '';
     if (queryParams && Object.keys(queryParams).length > 0) {
       queryStr = '?' + buildSearchParams(queryParams);
     }
     const myHeaders = Object.assign({ Accept: 'application/json' }, headers);
-    const response = await fetch(url + queryStr, { headers: myHeaders });
-    const body = await response.json();
-    return { response, body };
+    return withRequestSignal(requestOptions, describeRequest('GET', url), async (signal) => {
+      const response = await fetch(url + queryStr, { headers: myHeaders, signal });
+      const body = await response.json();
+      return { response, body };
+    });
   },
 
   /**
    * Perform a GET request and return text response
    * @param {string} url - URL to fetch
    * @param {Object} [headers={}] - Additional headers
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs`
    * @returns {Promise<{response: Response, text: string}>} Promise resolving to response and text body
    */
-  async fetchGetText (url, headers = {}) {
+  async fetchGetText (url, headers = {}, requestOptions) {
     const myHeaders = Object.assign({ Accept: 'text/html' }, headers);
-    const response = await fetch(url, { headers: myHeaders });
-    const text = await response.text();
-    return { response, text };
+    return withRequestSignal(requestOptions, describeRequest('GET', url), async (signal) => {
+      const response = await fetch(url, { headers: myHeaders, signal });
+      const text = await response.text();
+      return { response, text };
+    });
   },
 
   /**
@@ -17350,20 +17957,24 @@ const utils = module.exports = {
    * @param {string} url - URL to post to
    * @param {Object} [data] - Data to send as JSON
    * @param {Object} [headers={}] - Additional headers
+   * @param {RequestOptions} [requestOptions] - `signal` and / or `timeoutMs`
    * @returns {Promise<{response: Response, body: Object}>} Promise resolving to response and parsed body
    */
-  async fetchPost (url, data, headers = {}) {
+  async fetchPost (url, data, headers = {}, requestOptions) {
     const myHeaders = Object.assign({
       Accept: 'application/json',
       'Content-Type': 'application/json'
     }, headers);
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: myHeaders,
-      body: JSON.stringify(data)
+    return withRequestSignal(requestOptions, describeRequest('POST', url), async (signal) => {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: myHeaders,
+        body: JSON.stringify(data),
+        signal
+      });
+      const body = await response.json();
+      return { response, body };
     });
-    const body = await response.json();
-    return { response, body };
   },
 
   /**
@@ -17691,6 +18302,14 @@ utils.extractTokenAndApiEndpoint = utils.extractTokenAndAPIEndpoint;
 utils.buildPryvApiEndpoint = utils.buildAPIEndpoint;
 
 // --------------- typedfs ------------------------------- //
+
+/**
+ * Timeout and cancellation of a request (see `Connection.options`).
+ * @typedef {Object} RequestOptions
+ * @property {AbortSignal|Array<AbortSignal>|null} [signal] - aborting it cancels the request
+ * @property {number|null} [timeoutMs] - cut the request (headers and body) after this many milliseconds; 0: no timeout;
+ *   null or absent: the default (the connection's or service's, else none)
+ */
 
 /**
  * An object with two properties: token & apiEndpoint
@@ -77641,7 +78260,7 @@ const validate = validate10;/* harmony default export */ const __WEBPACK_DEFAULT
 (module) {
 
 "use strict";
-module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.23.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","browser":{"fs":false,"path":false},"dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
+module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.25.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","browser":{"fs":false,"path":false},"dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
 
 /***/ }
 
