@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **`ensureBridgeAccess(…, { updateIfDifferent: true, addOnly: true })`** (B-2026-12-11-11): adds the requested
+  permissions to those the access holds on the server, read just before the update (and again on a stale-id retry),
+  instead of replacing them. A grant added elsewhere (another device or app) after the caller read the access is kept.
+  Nothing held is removed or lowered: a stream in both gets the higher level (`create-only` with `read` gives
+  `contribute`), a requested stream that `*` or a data-model ancestor already allows at its level is not added (a
+  child's permission overrides its parent's), a held feature keeps its setting. Nothing to add: no update. Without
+  `addOnly` the access is set to exactly the permissions given, as before (how a caller removes a grant).
+
 ## [2.128.0] - 2026-12-14
 
 ### Added

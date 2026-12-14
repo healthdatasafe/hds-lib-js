@@ -285,3 +285,186 @@ describe('[BAU] Bridge access update — missing permission streams', function (
     assert.equal(conn.updates.length, 0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// [BAM] ensureBridgeAccess(updateIfDifferent, addOnly) adds, never replaces (B-2026-12-11-11).
+//
+// The webapp reads her access, then asks hds-lib to bring it to "held + added". hds-lib reads
+// the access again on its own; without addOnly it set the permissions to what the webapp sent,
+// so a grant added in between (another device or app) was dropped. With addOnly the requested
+// permissions are added to what the server holds at the update.
+// ---------------------------------------------------------------------------
+describe('[BAM] Bridge access update — add only', function () {
+  let pryv;
+
+  before(async function () {
+    const HDSLib = await import('../ts/index.ts');
+    await HDSLib.initHDSModel();
+    ({ pryv } = await import('../ts/patchedPryv.ts'));
+  });
+
+  /**
+   * Connection stub holding one access whose permissions live "on the server": `server.permissions`
+   * is what `accesses.get` answers now. `onUpdate(n)` may throw (n = 0 for the first update).
+   */
+  function fakeConnection ({ permissions, existingStreams = [], onUpdate = null }) {
+    const server = { permissions };
+    const updates = [];
+    return {
+      server,
+      updates,
+      async apiOne (method) {
+        if (method === 'accesses.get') {
+          return [{ id: 'acc-1', name: 'bridge-x', apiEndpoint: 'https://tok@user.example.com/', permissions: server.permissions.map((p) => ({ ...p })) }];
+        }
+        if (method === 'streams.get') return existingStreams.map((id) => ({ id, children: [] }));
+        throw new Error('unexpected apiOne: ' + method);
+      },
+      async api (calls) {
+        return calls.map((c) => ({ stream: { id: c.params.id } }));
+      },
+      async updateAccess (id, update) {
+        if (onUpdate != null) onUpdate(updates.length, server);
+        updates.push({ id, update });
+        server.permissions = update.permissions;
+        return { id: id + ':1', apiEndpoint: 'https://tok@user.example.com/' };
+      }
+    };
+  }
+
+  const sorted = (perms) => [...perms].sort((a, b) => `${a.streamId ?? a.feature}`.localeCompare(`${b.streamId ?? b.feature}`));
+
+  it('[BAM01] a grant added elsewhere after the caller read the access is kept', async () => {
+    // the caller read [app-x]; since then another device added app-y
+    const conn = fakeConnection({
+      permissions: [{ streamId: 'app-x', level: 'manage' }, { streamId: 'app-y', level: 'read' }],
+      existingStreams: ['app-x', 'app-y', 'app-z']
+    });
+    const res = await ensureBridgeAccess(conn, {
+      name: 'bridge-x',
+      permissions: [{ streamId: 'app-x', level: 'manage' }, { streamId: 'app-z', level: 'contribute' }],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    assert.equal(res.updated, true);
+    assert.equal(conn.updates.length, 1);
+    assert.deepEqual(sorted(conn.updates[0].update.permissions), [
+      { streamId: 'app-x', level: 'manage' },
+      { streamId: 'app-y', level: 'read' },
+      { streamId: 'app-z', level: 'contribute' }
+    ]);
+  });
+
+  it('[BAM02] the requested permission is added, defaultName stripped; a held feature passes through', async () => {
+    const conn = fakeConnection({
+      permissions: [{ streamId: 'app-x', level: 'manage' }, { feature: 'selfRevoke', setting: 'forbidden' }],
+      existingStreams: ['app-x', 'app-z']
+    });
+    await ensureBridgeAccess(conn, {
+      name: 'bridge-x',
+      permissions: [{ streamId: 'app-z', level: 'read', defaultName: 'Z' }],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    assert.deepEqual(sorted(conn.updates[0].update.permissions), [
+      { streamId: 'app-x', level: 'manage' },
+      { streamId: 'app-z', level: 'read' },
+      { feature: 'selfRevoke', setting: 'forbidden' }
+    ]);
+  });
+
+  it('[BAM03] nothing changes: no update, also when less than held is asked', async () => {
+    const held = [{ streamId: 'app-x', level: 'manage' }, { streamId: 'app-y', level: 'read' }];
+    const conn = fakeConnection({ permissions: held, existingStreams: ['app-x', 'app-y'] });
+    const same = await ensureBridgeAccess(conn, { name: 'bridge-x', permissions: held, updateIfDifferent: true, addOnly: true });
+    const less = await ensureBridgeAccess(conn, { name: 'bridge-x', permissions: [{ streamId: 'app-x', level: 'read' }], updateIfDifferent: true, addOnly: true });
+    assert.equal(same.updated, false);
+    assert.equal(less.updated, false);
+    assert.equal(conn.updates.length, 0);
+    assert.equal(same.accessId, 'acc-1');
+  });
+
+  it('[BAM04] a stream in both gets the higher level, never a lower one', async () => {
+    const conn = fakeConnection({
+      permissions: [
+        { streamId: 'app-a', level: 'read' },
+        { streamId: 'app-b', level: 'manage' },
+        { streamId: 'app-c', level: 'create-only' },
+        { streamId: 'app-d', level: 'read' }
+      ],
+      existingStreams: ['app-a', 'app-b', 'app-c', 'app-d']
+    });
+    await ensureBridgeAccess(conn, {
+      name: 'bridge-x',
+      permissions: [
+        { streamId: 'app-a', level: 'contribute' },
+        { streamId: 'app-b', level: 'read' },
+        { streamId: 'app-c', level: 'read' },
+        { streamId: 'app-d', level: 'create-only' }
+      ],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    assert.deepEqual(sorted(conn.updates[0].update.permissions), [
+      { streamId: 'app-a', level: 'contribute' },
+      { streamId: 'app-b', level: 'manage' },
+      { streamId: 'app-c', level: 'contribute' },
+      { streamId: 'app-d', level: 'contribute' }
+    ]);
+  });
+
+  it('[BAM05] a child stream already allowed through `*` or a model ancestor is not added (it would override the parent)', async () => {
+    const conn = fakeConnection({ permissions: [{ streamId: 'body', level: 'manage' }], existingStreams: ['body', 'body-weight'] });
+    const res = await ensureBridgeAccess(conn, {
+      name: 'bridge-x',
+      permissions: [{ streamId: 'body-weight', level: 'read' }],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    assert.equal(res.updated, false);
+    const star = fakeConnection({ permissions: [{ streamId: '*', level: 'contribute' }], existingStreams: ['app-x'] });
+    await ensureBridgeAccess(star, { name: 'bridge-x', permissions: [{ streamId: 'app-x', level: 'contribute' }], updateIfDifferent: true, addOnly: true });
+    assert.equal(star.updates.length, 0);
+    // asking more than the parent allows is added
+    const more = fakeConnection({ permissions: [{ streamId: 'body', level: 'read' }], existingStreams: ['body', 'body-weight'] });
+    await ensureBridgeAccess(more, { name: 'bridge-x', permissions: [{ streamId: 'body-weight', level: 'manage' }], updateIfDifferent: true, addOnly: true });
+    assert.deepEqual(sorted(more.updates[0].update.permissions), [
+      { streamId: 'body', level: 'read' },
+      { streamId: 'body-weight', level: 'manage' }
+    ]);
+  });
+
+  it('[BAM06] a stale access id: the retry adds to what the server holds then, the grant written meanwhile included', async () => {
+    const conn = fakeConnection({
+      permissions: [{ streamId: 'app-x', level: 'manage' }],
+      existingStreams: ['app-x', 'app-y', 'app-z'],
+      onUpdate: (n, server) => {
+        if (n > 0 || server.raced) return;
+        server.raced = true;
+        server.permissions = [...server.permissions, { streamId: 'app-y', level: 'read' }];
+        throw new pryv.StaleAccessIdError('stale', { provided: 'acc-1' });
+      }
+    });
+    const res = await ensureBridgeAccess(conn, {
+      name: 'bridge-x',
+      permissions: [{ streamId: 'app-z', level: 'read' }],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    assert.equal(res.updated, true);
+    assert.deepEqual(sorted(conn.server.permissions), [
+      { streamId: 'app-x', level: 'manage' },
+      { streamId: 'app-y', level: 'read' },
+      { streamId: 'app-z', level: 'read' }
+    ]);
+  });
+
+  it('[BAM07] without addOnly the access is set to exactly the permissions given (how a caller removes a grant)', async () => {
+    const conn = fakeConnection({
+      permissions: [{ streamId: 'app-x', level: 'manage' }, { streamId: 'app-y', level: 'read' }],
+      existingStreams: ['app-x', 'app-y']
+    });
+    await ensureBridgeAccess(conn, { name: 'bridge-x', permissions: [{ streamId: 'app-x', level: 'read' }], updateIfDifferent: true });
+    assert.deepEqual(conn.updates[0].update.permissions, [{ streamId: 'app-x', level: 'read' }]);
+  });
+});

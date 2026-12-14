@@ -243,7 +243,16 @@ async function ensurePermissionStreams (
  */
 export async function ensureBridgeAccess (
   connection: pryv.Connection,
-  options: BridgeAccessOptions & { updateIfDifferent?: boolean }
+  options: BridgeAccessOptions & {
+    updateIfDifferent?: boolean;
+    /**
+     * With `updateIfDifferent`: add `permissions` to those the access holds on the server, read just before the update,
+     * instead of replacing them (B-2026-12-11-11). Nothing held is removed or lowered, so a grant added elsewhere
+     * (another device or app) since the caller read the access is kept. See {@link addPermissions}. Default false:
+     * the access is set to exactly `permissions`, which is how a caller removes a grant.
+     */
+    addOnly?: boolean;
+  }
 ): Promise<BridgeAccessResult> {
   let attempt = 0;
   let streamsEnsured = false;
@@ -273,7 +282,12 @@ export async function ensureBridgeAccess (
       streamsEnsured = true;
     }
 
-    if (!options.updateIfDifferent || permissionsMatch(existing.permissions, options.permissions)) {
+    // addOnly: the target is what the server holds now plus what is asked, recomputed on every attempt
+    const target: Permission[] = options.addOnly
+      ? addPermissions(existing.permissions ?? [], options.permissions)
+      : options.permissions;
+
+    if (!options.updateIfDifferent || permissionsMatch(existing.permissions, target)) {
       return {
         apiEndpoint: existing.apiEndpoint,
         accessId: existing.id,
@@ -285,7 +299,7 @@ export async function ensureBridgeAccess (
     // Update in place. Server merges clientData; we only send our new keys.
     // accesses.update's permissions schema is strict (rejects defaultName / name);
     // strip to canonical {streamId,level} | {feature,setting} regardless of caller input.
-    const cleanedPermissions = options.permissions.map((p: any) => {
+    const cleanedPermissions = target.map((p: any) => {
       if (p.streamId) return { streamId: p.streamId, level: p.level };
       if (p.feature) return { feature: p.feature, setting: p.setting };
       return p;
@@ -310,6 +324,69 @@ export async function ensureBridgeAccess (
       }
       throw e;
     }
+  }
+}
+
+const LEVEL_RANK: Record<string, number> = { none: 0, read: 1, contribute: 2, manage: 3 };
+
+/** true when `held` on a stream allows what `wanted` asks on it */
+function levelCovers (held: string | undefined, wanted: string | undefined): boolean {
+  if (held == null || wanted == null) return false;
+  if (held === wanted || wanted === 'none') return true;
+  if (wanted === 'create-only') return held === 'contribute' || held === 'manage';
+  const h = LEVEL_RANK[held];
+  const w = LEVEL_RANK[wanted];
+  return h != null && w != null && h >= w;
+}
+
+/**
+ * The lowest level that allows both `held` and `wanted` (reading and creating together is contributing). A pair it
+ * cannot order (a level it does not know) keeps `held`: never narrowed.
+ */
+function higherLevel (held: string, wanted: string | undefined): string {
+  if (wanted == null || levelCovers(held, wanted)) return held;
+  if (held === 'none' || levelCovers(wanted, held)) return wanted;
+  if ((held === 'create-only' && wanted === 'read') || (held === 'read' && wanted === 'create-only')) return 'contribute';
+  return held;
+}
+
+/**
+ * `held` (an access's permissions as `accesses.get` returns them) with `requested` added, never narrowed:
+ * - every held permission is kept, a feature one ({ feature, setting }) as it is;
+ * - a requested stream the access holds no permission on is added, unless a held permission on `*` or on one of its
+ *   data-model ancestors already allows its level (a permission on a child stream overrides its parent's, so adding a
+ *   lower one would lower the child);
+ * - a stream in both gets the higher of the two levels (`create-only` with `read` gives `contribute`): a caller that
+ *   means to lower a level, or to remove a grant, sets the permissions without `addOnly`;
+ * - a requested feature the access holds is left at its held setting; one it does not hold is added.
+ */
+export function addPermissions (held: any[], requested: Permission[]): Permission[] {
+  const result: any[] = held.map((p) => ({ ...p }));
+  for (const r of requested as any[]) {
+    if (typeof r?.streamId === 'string') {
+      const i = result.findIndex((h) => h.streamId === r.streamId && h.level != null);
+      if (i !== -1) {
+        result[i] = { ...result[i], level: higherLevel(result[i].level, r.level) };
+        continue;
+      }
+      const covering = r.streamId === '*' ? [] : ['*', ...modelAncestors(r.streamId)];
+      if (result.some((h) => covering.includes(h.streamId) && levelCovers(h.level, r.level))) continue;
+      result.push(r);
+    } else if (typeof r?.feature === 'string') {
+      if (!result.some((h) => h.feature === r.feature)) result.push(r);
+    }
+  }
+  return result;
+}
+
+/** A data-model stream's ancestors; none for a stream the model does not know, or when no model is loaded. */
+function modelAncestors (streamId: string): string[] {
+  try {
+    const streams = getModel().streams;
+    if (streams.getDataById(streamId, false) == null) return [];
+    return streams.getParentsIds(streamId, false, []);
+  } catch {
+    return [];
   }
 }
 
