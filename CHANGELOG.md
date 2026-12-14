@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.129.0] - 2026-12-14
+
 ### Added
 
 - **`ensureBridgeAccess(…, { updateIfDifferent: true, addOnly: true })`** (B-2026-12-11-11): adds the requested
