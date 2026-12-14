@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.131.0] - 2026-12-14
+
 ### Changed
 
 - **Dependencies**: `pryv`, `@pryv/socket.io`, `@pryv/monitor`, `@pryv/encryption` 3.23.0 → 3.25.0 (`@pryv/delegation`
