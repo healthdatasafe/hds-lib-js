@@ -41,7 +41,10 @@ export interface HookContext {
   embeddable: boolean;
   /** Also open an `http:` URL (a local bridge in a development build). Default: `https:` only. */
   allowHttp?: boolean;
-  /** `executeDisconnect` only: how long to wait for the partner, request and answer body (default `DISCONNECT_TIMEOUT_MS`). */
+  /**
+   * `executeDisconnect` only: how long to wait for the partner, request and answer body, in ms. A finite number > 0,
+   * rounded and capped at 2 minutes; anything else means `DISCONNECT_TIMEOUT_MS`.
+   */
   timeoutMs?: number;
 }
 
@@ -102,10 +105,11 @@ export class HookInitiateError extends Error {
  * What `executeDisconnect` observed. It never throws.
  * - `ok`: the disconnect step answered 2xx (also `true` when the hook has no disconnect step).
  * - `revoked`: the boolean `revoked` of the answer's body, when it has one.
- * - `code`: the answer's error id (same rules as `HookInitiateError.code`), `network` when
- *   the request got no answer (timeout included: `HookContext.timeoutMs`, default 30 s),
- *   `unresolved-variable` when the step could not be built. A body cut by the timeout reads
- *   as no body.
+ * - `code`: the answer's error id (same rules as `HookInitiateError.code`); `network` when
+ *   the request got no answer or its body could not be read (cut, or the timeout:
+ *   `HookContext.timeoutMs`, default 30 s, at most 2 minutes), then `ok` is false even after
+ *   a 2xx status; `unresolved-variable` when the step could not be built. An empty or
+ *   non-JSON body that was read is no body: `ok` follows the status.
  * - `status`: the HTTP status, when there was an answer.
  *
  * `revoked: false` with `code` `ehr-revocation-pending` (or `ehr-disconnect-pending`) means
@@ -240,24 +244,66 @@ export async function executeHook (hook: HookDescriptor, ctx: HookContext): Prom
 export async function executeDisconnect (hook: HookDescriptor, ctx: HookContext): Promise<DisconnectResult> {
   const step = hook.disconnect;
   if (step == null) return { ok: true };
-  const vars = ctxVars(ctx);
-  // bounds the request and the answer's body: a stalled partner never delays the local disconnect
-  const signal = AbortSignal.timeout(ctx.timeoutMs ?? DISCONNECT_TIMEOUT_MS);
-  let res: Response;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    res = await runHttpStep(step, vars, signal);
+    const vars = ctxVars(ctx);
+    // bounds the request and the answer's body: a stalled partner never delays the local disconnect.
+    // AbortController + setTimeout, not AbortSignal.timeout (missing in older WebViews); no bound where neither exists.
+    let signal: AbortSignal | undefined;
+    if (typeof AbortController === 'function' && typeof setTimeout === 'function') {
+      const controller = new AbortController();
+      signal = controller.signal;
+      timer = setTimeout(() => controller.abort(), disconnectTimeoutMs(ctx.timeoutMs));
+    }
+    let res: Response;
+    try {
+      res = await runHttpStep(step, vars, signal);
+    } catch (err) {
+      logger.warn('hookExecutor: disconnect error (swallowed):', err);
+      return { ok: false, code: err instanceof UnresolvedVariableError ? 'unresolved-variable' : HOOK_NETWORK_ERROR_CODE };
+    }
+    if (!res.ok) logger.warn(`hookExecutor: disconnect HTTP ${res.status} (swallowed)`);
+    // an answer whose body could not be read (cut, or the timeout) is no answer
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (err) {
+      logger.warn('hookExecutor: disconnect body unreadable (swallowed):', err);
+      return { ok: false, status: res.status, code: HOOK_NETWORK_ERROR_CODE };
+    }
+    if (signal?.aborted === true) return { ok: false, status: res.status, code: HOOK_NETWORK_ERROR_CODE };
+    // an empty or non-JSON body is no body (a bridge answering 200 without one)
+    const body = parseJsonObject(text);
+    const result: DisconnectResult = { ok: res.ok, status: res.status };
+    if (typeof body?.revoked === 'boolean') result.revoked = body.revoked;
+    // the bridge's /revoke answers `{ revoked: false, error: '<id>' }` on a 200; on an error answer `error` is a message
+    const code = errorCodeOf(body, res.ok);
+    if (code != null) result.code = code;
+    return result;
   } catch (err) {
     logger.warn('hookExecutor: disconnect error (swallowed):', err);
-    return { ok: false, code: err instanceof UnresolvedVariableError ? 'unresolved-variable' : HOOK_NETWORK_ERROR_CODE };
+    return { ok: false, code: HOOK_NETWORK_ERROR_CODE };
+  } finally {
+    if (timer != null) clearTimeout(timer);
   }
-  if (!res.ok) logger.warn(`hookExecutor: disconnect HTTP ${res.status} (swallowed)`);
-  const body = await readJsonBody(res);
-  const result: DisconnectResult = { ok: res.ok, status: res.status };
-  if (typeof body?.revoked === 'boolean') result.revoked = body.revoked;
-  // the bridge's /revoke answers `{ revoked: false, error: '<id>' }` on a 200; on an error answer `error` is a message
-  const code = errorCodeOf(body, res.ok);
-  if (code != null) result.code = code;
-  return result;
+}
+
+/** Longest wait `executeDisconnect` accepts from `HookContext.timeoutMs`, in ms. */
+const MAX_DISCONNECT_TIMEOUT_MS = 120_000;
+
+/** `timeoutMs` when it is a finite number > 0 (rounded, at least 1, at most 2 minutes), else the default. */
+function disconnectTimeoutMs (value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return DISCONNECT_TIMEOUT_MS;
+  return Math.min(Math.max(Math.round(value), 1), MAX_DISCONNECT_TIMEOUT_MS);
+}
+
+function parseJsonObject (text: string): Record<string, unknown> | null {
+  try {
+    const json: unknown = JSON.parse(text);
+    return json != null && typeof json === 'object' && !Array.isArray(json) ? json as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The body of an answer as an object, or null (not JSON, not an object, unreadable). */

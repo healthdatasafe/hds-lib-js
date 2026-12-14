@@ -30,14 +30,19 @@
   the answer (`revoked`, the error id; on a 2xx a bare `error` id such as the EHR bridge's `ehr-revocation-pending`).
   It still never throws and still logs failures, so a caller that ignores the result behaves as before. Apps should
   show `revoked: false` with `ehr-revocation-pending` / `ehr-disconnect-pending` as "disconnecting", not disconnected.
-- `executeDisconnect` is bounded in time: the request and its answer body abort after `HookContext.timeoutMs` (default
-  `appTemplates.DISCONNECT_TIMEOUT_MS`, 30 s), so a stalled partner never delays the local disconnect. A timed-out
-  request gives `{ ok: false, code: 'network' }`; a body cut by it reads as no body.
+- `executeDisconnect` is bounded in time: the request and its answer body abort after `HookContext.timeoutMs` (a finite
+  number > 0, rounded, at most 2 minutes; anything else means `appTemplates.DISCONNECT_TIMEOUT_MS`, 30 s), with an
+  `AbortController` and a timer (no `AbortSignal.timeout`, missing in older WebViews; no bound where `AbortController`
+  is missing), so a stalled partner never delays the local disconnect. A request with no answer, or an answer whose body
+  cannot be read (cut, or the timeout), gives `{ ok: false, code: 'network' }` (with the `status` when there was one);
+  an empty or non-JSON body read in full is no body, and `ok` follows the status (bridges answering 200 without a body).
 
 ### Fixed
 
 - `expand` reads own variables only: `${constructor}`, `${toString}`, `${__proto__}` … were expanded from
   `Object.prototype` (`function Object() …`, `[object Object]`); they are now `UnresolvedVariableError`.
+- `expand` refuses a non-string own value (`UnresolvedVariableError`), matching its declared `Record<string, string>`:
+  a number, `null`, an object or an array was coerced into the text (`5`, `null`, `[object Object]`).
 
 ### Security
 

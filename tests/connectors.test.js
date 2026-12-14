@@ -386,6 +386,10 @@ describe('[CONH] connectors: hook executor', function () {
       assert.throws(() => expand('${' + name + '}', hookVars(API_ENDPOINT)), UnresolvedVariableError, name);
     }
     assert.equal(expand('${constructor}', { constructor: 'own' }), 'own');
+    // a non-string own value is not coerced (the declared type is Record<string, string>)
+    for (const value of [5, null, { a: 1 }, ['x'], true]) {
+      assert.throws(() => expand('${v}', { v: value }), (e) => e instanceof UnresolvedVariableError && e.variable === 'v', JSON.stringify(value));
+    }
   });
 
   it('[CH10] ${userApiUrl} is expanded in initiate url, auth and body, the open params, and disconnect; unresolved only when used with an unusable apiEndpoint', async () => {
@@ -490,11 +494,62 @@ describe('[CONH] connectors: hook executor', function () {
     let t0 = Date.now();
     assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, code: 'network' });
     assert.ok(Date.now() - t0 < 2000);
-    // an answer whose body stalls (as fetch does, the body errors when its signal aborts)
+    // an answer whose body stalls (as fetch does, the body errors when its signal aborts): unread, so no answer
     stubFetch((_url, init) => new Response(new ReadableStream({ start (c) { c.enqueue(new TextEncoder().encode('{"revoked":')); onAbort(init.signal, (r) => c.error(r)); } }), { status: 200 }));
     t0 = Date.now();
-    assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: true, status: 200 });
+    assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, status: 200, code: 'network' });
     assert.ok(Date.now() - t0 < 2000);
+  });
+
+  it('[CH20] executeDisconnect never throws on an odd timeoutMs (default unless a finite number > 0, rounded, capped) nor without AbortSignal.timeout', async function () {
+    this.timeout(5000);
+    const realSetTimeout = globalThis.setTimeout;
+    const delays = [];
+    globalThis.setTimeout = (fn, ms, ...rest) => { delays.push(ms); return realSetTimeout(fn, ms, ...rest); };
+    try {
+      stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+      for (const [timeoutMs, expected] of [[-1, 30_000], [0, 30_000], [NaN, 30_000], [Infinity, 30_000], ['50', 30_000], [1.5, 2], [0.2, 1], [1e12, 120_000], [undefined, 30_000]]) {
+        delays.length = 0;
+        assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs })), { ok: true, status: 200, revoked: true }, String(timeoutMs));
+        assert.deepEqual(delays, [expected], String(timeoutMs));
+      }
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+    // an older WebView without AbortSignal.timeout: still bounded
+    const realTimeout = AbortSignal.timeout;
+    try {
+      AbortSignal.timeout = undefined;
+      stubFetch((_url, init) => new Promise((_resolve, reject) => {
+        assert.ok(init.signal instanceof AbortSignal);
+        init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+      }));
+      assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, code: 'network' });
+    } finally {
+      AbortSignal.timeout = realTimeout;
+    }
+    // neither AbortController: no signal, still answers
+    const realController = globalThis.AbortController;
+    try {
+      globalThis.AbortController = undefined;
+      stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+      assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: true, status: 200, revoked: true });
+      assert.equal(fetched[0].init.signal, undefined);
+    } finally {
+      globalThis.AbortController = realController;
+    }
+  });
+
+  it('[CH21] executeDisconnect: a body that cannot be read is no answer; an empty or non-JSON body read in full is no body', async () => {
+    const unreadable = { ok: true, status: 200, text: async () => { throw new TypeError('terminated'); }, json: async () => { throw new TypeError('terminated'); } };
+    stubFetch(() => unreadable);
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 200, code: 'network' });
+    stubFetch(() => new Response('', { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
+    stubFetch(() => new Response('OK, revoked', { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
+    stubFetch(() => new Response('<html>bad gateway</html>', { status: 502 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 502 });
   });
 });
 
