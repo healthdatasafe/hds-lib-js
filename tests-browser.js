@@ -29372,6 +29372,7 @@ exports.cleanupOrphanConversationStreams = cleanupOrphanConversationStreams;
 exports.parseConversationItems = parseConversationItems;
 exports.listConversationItems = listConversationItems;
 exports.conversationOf = conversationOf;
+exports.handOverBasesKnown = handOverBasesKnown;
 exports.itemsToDeleteAtDone = itemsToDeleteAtDone;
 exports.proposedDocumentItemsToDelete = proposedDocumentItemsToDelete;
 exports.itemsOfDocument = itemsOfDocument;
@@ -30209,7 +30210,7 @@ function conversationOf(items, about) {
         const writing = onIt.find(a => WRITING_ACTIONS.has(a.content.action) && (a.content.written ?? []).some((w) => w?.candidateId === candidateId));
         if (writing) {
             const w = writing.content.written.find((x) => x?.candidateId === candidateId);
-            return { item, candidateId, state: writing.content.action === 'correct' ? 'corrected' : 'confirmed', answer: writing, writtenEventId: w.eventId, replacedBy: null };
+            return { item, candidateId, state: writing.content.action === 'correct' ? 'corrected' : 'confirmed', answer: writing, writtenEventId: w.eventId, replacedBy: null, handedOver: null };
         }
         const latest = onIt.filter(a => a.content.action !== 'confirm' && a.content.action !== 'correct').at(-1) ?? null;
         const replacement = replacedBy.get(candidateId) ?? null;
@@ -30222,7 +30223,11 @@ function conversationOf(items, about) {
             state = 'requested';
         else if (latest?.content.action === 'duplicate')
             state = 'duplicate';
-        return { item, candidateId, state, answer: latest, writtenEventId: null, replacedBy: replacement };
+        // 4.87.0 (Fable, data-model#200): among its counting skips, the latest with a hand-over basis says it; a later plain
+        // skip (an end-of-check sweep, an older device) does not take it back
+        const handOverSkip = onIt.filter(a => a.content.action === 'skip' && isHandedOverBasis(a.content.basis)).at(-1);
+        const handedOver = state === 'skipped' && handOverSkip != null ? HANDED_OVER_OF[handOverSkip.content.basis] : null;
+        return { item, candidateId, state, answer: latest, writtenEventId: null, replacedBy: replacement, handedOver };
     });
     const questions = mine.filter(i => i.kind === 'question').map(item => {
         const answer = counting.filter(a => a.content.inReplyTo === item.id && a.content.action !== 'skip').at(-1) ??
@@ -30290,8 +30295,21 @@ function conversationOf(items, about) {
 }
 const WRITING_ACTIONS = new Set(['confirm', 'correct']);
 const TIME_PRECISIONS = new Set(['day', 'month', 'year', 'unknown']);
-/** The automatic answers' bases (R3): `profile-match` confirms `is-this-yours`, `existing-value` marks proposed values `duplicate`. */
-exports.BASES = { PROFILE_MATCH: 'profile-match', EXISTING_VALUE: 'existing-value', NOT_PENDING: 'not-pending' };
+/**
+ * The answers' bases (R3): `profile-match` confirms `is-this-yours`, `existing-value` marks proposed values `duplicate`,
+ * `not-pending` skips a proposed document; 2.130.0 (data-model 4.87.0, B-2026-12-09-15): `handed-over` / `handed-over-corrected`
+ * skip proposed values a professional's hand-over sent to the person, as proposed or corrected (§ A value handed over).
+ */
+exports.BASES = {
+    PROFILE_MATCH: 'profile-match',
+    EXISTING_VALUE: 'existing-value',
+    NOT_PENDING: 'not-pending',
+    HANDED_OVER: 'handed-over',
+    HANDED_OVER_CORRECTED: 'handed-over-corrected'
+};
+/** The hand-over bases (4.87.0), by what they say of the value sent. */
+const HANDED_OVER_OF = { [exports.BASES.HANDED_OVER]: 'as-proposed', [exports.BASES.HANDED_OVER_CORRECTED]: 'corrected' };
+const isHandedOverBasis = (basis) => basis === exports.BASES.HANDED_OVER || basis === exports.BASES.HANDED_OVER_CORRECTED;
 /** R3 / R8: an answer's `basis` fits what it answers; an unknown one, or one on the wrong target, never counts. */
 function basisFits(answer, target) {
     if (answer.basis === exports.BASES.PROFILE_MATCH)
@@ -30300,7 +30318,17 @@ function basisFits(answer, target) {
         return answer.action === 'duplicate' && target.kind === 'proposed-value';
     if (answer.basis === exports.BASES.NOT_PENDING)
         return answer.action === 'skip' && target.kind === 'proposed-document';
+    if (isHandedOverBasis(answer.basis))
+        return answer.action === 'skip' && target.kind === 'proposed-value';
     return false;
+}
+/**
+ * 2.130.0: whether the loaded pack lists the hand-over bases (data-model 4.87.0): a `skip` of a proposed value with each passes the
+ * pack's schema. False on an older pack (or none loaded): a hand-over then answers a plain `skip`, still conformant.
+ */
+function handOverBasesKnown() {
+    const probe = { kind: 'answer', inReplyTo: 'probe', about: 'probe', action: 'skip', candidateIds: ['probe'] };
+    return [exports.BASES.HANDED_OVER, exports.BASES.HANDED_OVER_CORRECTED].every(basis => checkConversationItem({ ...probe, basis }).length === 0);
 }
 /**
  * R10, on her account, once the work on the document is `done`: the item ids the contact deletes. Proposed values
@@ -30566,6 +30594,8 @@ function checkConversationItem(content) {
             issues.push('answer: basis profile-match only with confirm');
         if (c.basis === exports.BASES.EXISTING_VALUE && (c.action !== 'duplicate' || n === 0))
             issues.push('answer: basis existing-value only with duplicate, on candidates');
+        if (isHandedOverBasis(c.basis) && (c.action !== 'skip' || n === 0))
+            issues.push(`answer: basis ${c.basis} only with skip, on candidates`);
         if (c.timePrecision === 'unknown' && c.time != null)
             issues.push('answer: no time with timePrecision unknown');
         if (c.time != null && c.timePrecision == null)
@@ -30642,8 +30672,8 @@ function checkAnswerFor(content, target, conv) {
             issues.push('answer: a batch starts with the candidate it replies to');
         if ((c.action === 'confirm' || c.action === 'correct') && (c.written == null || c.written.length === 0))
             issues.push(`answer ${c.action}: written is required`);
-        if (c.basis != null && c.basis !== exports.BASES.EXISTING_VALUE)
-            issues.push('answer to a proposed value: basis existing-value only');
+        if (c.basis != null && c.basis !== exports.BASES.EXISTING_VALUE && !isHandedOverBasis(c.basis))
+            issues.push('answer to a proposed value: basis existing-value, handed-over or handed-over-corrected only');
         for (const id of ids) {
             const pv = conv.proposedValues.find(p => p.candidateId === id);
             if (pv == null) {
@@ -30652,7 +30682,8 @@ function checkAnswerFor(content, target, conv) {
             }
             if (c.action === 'request-item' && (!['kept-aside', 'unmapped'].includes(pv.item.content.status) || pv.item.content.reason === exports.REASON_NOT_READ))
                 issues.push(`answer request-item: candidate ${id} is not kept-aside or unmapped`);
-            if (c.basis != null && isAsk(pv.item.content))
+            // 4.87.0: a hand-over sends an ask the professional checked (its box whole), so its skip names it
+            if (c.basis != null && !isHandedOverBasis(c.basis) && isAsk(pv.item.content))
                 issues.push(`answer: candidate ${id} is an ask, never answered by her app (4.77.0)`);
         }
         // 4.77.0: a confirm or correct that covers an ask names the asks of one box only, each with a proposal
@@ -31421,7 +31452,7 @@ function suggestedRowDays(conv, opts) {
         if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day)
             return null;
         // 4.72.0: never a day her app would refuse (a box after today, a row overlapping the nearest dated row above or below)
-        if (rowDayRefusal(conv, r.question.item.id, day, opts.today) != null)
+        if (dayRefusal(conv, r.question.item.id, day, opts.today, true) != null)
             return null;
         return day;
     };
@@ -31438,11 +31469,23 @@ function suggestedRowDays(conv, opts) {
 }
 /**
  * Why a day for a `which-row-date` would not be kept (4.66.0), null when it can be sent: a day that is not `YYYY-MM-DD`, a
- * box of the row after `today`, or a row that does not start after the nearest dated row above it ends, or end before the
- * nearest dated row below it starts (same attachment and page). Her app says so before sending; the contact checks again
- * (and the dates written on the row, which only it sees).
+ * box of the row after `today`, or a row that does not start after the nearest dated row above it starts, or a nearest dated
+ * row below it that does not start after it starts (same attachment and page; a row's start is the day of its column 1).
+ * Her app says so before sending; the contact checks again, with the dates written on the row, which only it sees.
+ *
+ * B-2026-12-02-17: rows may overlap on paper (a chart row run on past the next row's first days). Before, a row that did not
+ * start after the row above ends, or end before the row below starts, was refused here; now the contact judges such an
+ * overlap from the rows' written dates, and hands the day back when they do not back it. The pre-fill of `suggestedRowDays`
+ * still never offers a day that overlaps a neighbour (4.72.0).
  */
 function rowDayRefusal(conv, questionId, day, today) {
+    return dayRefusal(conv, questionId, day, today, false);
+}
+/**
+ * `rowDayRefusal`; with `strict` (the pre-fill, 4.72.0), a row that does not start after the nearest dated row above it ends,
+ * or end before the nearest dated row below it starts, is refused too.
+ */
+function dayRefusal(conv, questionId, day, today, strict) {
     const rows = gridRows(conv);
     const r = rows.find(x => x.question?.item.id === questionId);
     if (r == null || r.askedColumn == null)
@@ -31457,11 +31500,13 @@ function rowDayRefusal(conv, questionId, day, today) {
     const same = rows.filter(x => x !== r && x.attachmentId === r.attachmentId && x.page === r.page && (x.state === 'checking' || x.state === 'dated'));
     const above = same.filter(x => x.row < r.row).at(-1);
     const below = same.find(x => x.row > r.row);
+    // B-2026-12-02-17: a row's start, the day of its column 1
+    const start = (x, d) => boxDay(x, d, 1);
     const a = above == null ? null : span(above);
-    if (a != null && from <= a[1])
+    if (above != null && a != null && (strict ? from <= a[1] : start(r, day) <= start(above, above.day)))
         return 'overlaps-row-above';
     const b = below == null ? null : span(below);
-    if (b != null && to >= b[0])
+    if (below != null && b != null && (strict ? to >= b[0] : start(below, below.day) <= start(r, day)))
         return 'overlaps-row-below';
     return null;
 }
@@ -31744,7 +31789,8 @@ async function answerProposedValues(connection, rel, params) {
         const pv = conv.proposedValues.find(p => p.candidateId === id);
         if (pv == null || pv.state !== ANSWERED_STATE[params.action])
             return undefined;
-        return [...conv.answers].reverse().find(a => a.content.action === params.action && (a.content.candidateIds ?? []).includes(id));
+        // 4.87.0: with its basis too (a plain skip is not a hand-over's)
+        return [...conv.answers].reverse().find(a => a.content.action === params.action && (a.content.basis ?? null) === (params.basis ?? null) && (a.content.candidateIds ?? []).includes(id));
     };
     const present = (id) => conv.proposedValues.some(p => p.candidateId === id);
     const todo = wanted.filter(id => present(id) && doneBy(id) == null);
@@ -35721,7 +35767,8 @@ function addProvenanceOf(correction, p) {
     return { clientData, document: about };
 }
 /**
- * The candidates of `conv` already handed over: answered (`skip`) on the professional's side, with an `add` on `streamId`
+ * The candidates of `conv` already handed over: answered (`skip`, with `basis: handed-over` or `handed-over-corrected` since
+ * data-model 4.87.0, without it before: `ProposedValueView.handedOver` says which) on the professional's side, with an `add` on `streamId`
  * among `corrections` (current ones, trashed left out) for the same item and day holding the value as proposed or as
  * corrected. What the professional's screen says "sent to {name}" (pure).
  */
@@ -35804,8 +35851,13 @@ function utcDay(t) {
  * value as corrected): the professional's conversation is read again and the decision refused as `handOverRefusal` says;
  * her consent is read fresh first (`checkReaderCheckConsent`, throws `person-consent-required`). An accepted decision
  * becomes one `add` on `to.streamId`, written through `to.connection` unless that child already holds the same
- * (`sameAddCorrection`: a second run writes none twice). Then one `skip` answer on the professional's `sent` child for the
- * candidates sent (nothing was written on the professional's account), so the Reader can finish the document.
+ * (`sameAddCorrection`: a second run writes none twice). Then `skip` answers on the professional's `sent` child for the
+ * candidates sent (nothing was written on the professional's account), so the Reader can finish the document. 2.130.0
+ * (data-model 4.87.0, B-2026-12-09-15): one with `basis: handed-over` for the values sent as proposed (`confirm`), one with
+ * `handed-over-corrected` for those sent corrected (`correct`) or typed (`entries`); `answer` is the first written,
+ * `answers` every one. On a loaded pack before 4.87.0 (`handOverBasesKnown` false, checked before any add is written):
+ * one plain `skip`, as before, still valid. A Reader on an older hds-lib does not count such an answer (an unknown basis, R8): the value stays
+ * open and the document never reaches `done`, so the Reader is upgraded before any app sends them.
  *
  * 2.100.0, a Reader session's draft (plan 128 phase S, `readerSession.toDocumentConversation`): with `params.conversation`
  * that conversation is used as is, `readerConnection` and `readerRel` may be null, and no answer is written (`answer`
@@ -35850,6 +35902,7 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
         conv = (0, conversation_ts_1.conversationOf)(await (0, conversation_ts_1.listConversationItems)(readerConnection, streams, { about: params.about }), params.about);
     }
     const refused = [];
+    // `corrected` (4.87.0): sent as the professional changed or typed it, not as proposed
     const accepted = [];
     // D77 (2.98.0): values typed for boxes the Reader did not read, plain adds pointing at the box
     for (const entry of params.entries ?? []) {
@@ -35860,7 +35913,7 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
         }
         const pv = conv.proposedValues.find(p => p.candidateId === entry.candidateId);
         try {
-            accepted.push({ pv, event: correctionOfEnteredValue(pv.item, entry, { streamId: to.streamId, authorRole: to.authorRole, source: params.source ?? null }) });
+            accepted.push({ pv, event: correctionOfEnteredValue(pv.item, entry, { streamId: to.streamId, authorRole: to.authorRole, source: params.source ?? null }), corrected: true });
         }
         catch {
             refused.push({ candidateId: entry.candidateId, reason: 'invalid-correction' });
@@ -35900,20 +35953,22 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
                 date: (0, conversation_ts_1.answeredDateOf)(conv, pv.candidateId),
                 source: params.source ?? null
             });
-            accepted.push({ pv, event });
+            accepted.push({ pv, event, corrected: decision.action === 'correct' });
         }
         catch (e) {
             refused.push({ candidateId: decision.candidateId, reason: e?.innerObject?.reason === 'no-date' ? 'no-date' : 'invalid-correction' });
         }
     }
     if (accepted.length === 0)
-        return { answer: null, refused, sent: [] };
+        return { answer: null, answers: [], refused, sent: [] };
     // 2.103.2 (B-2026-12-02-19): a map keyed by anything but the anchors' attachment ids dropped every anchor silently
     const map = params.source?.attachments ?? {};
     const anchored = [...new Set(accepted.map(a => a.pv.item.content.anchor?.attachmentId).filter((id) => typeof id === 'string'))];
     if (Object.keys(map).length > 0 && anchored.length > 0 && !anchored.some(id => typeof map[id] === 'string')) {
         throw new errors_ts_1.HDSLibError(`handOverProposedValues: source.attachments matches none of the values' attachments (keys are the copy's attachment ids: ${anchored.join(', ')})`, { reason: 'source-attachments-mismatch', expected: anchored });
     }
+    // 4.87.0: decided before any add is written; an older pack refuses the bases, so the plain skip of before (still valid)
+    const withBasis = given == null && (0, conversation_ts_1.handOverBasesKnown)();
     const existing = (0, corrections_ts_1.currentCorrections)(await to.connection.apiOne('events.get', { streams: [to.streamId], types: [corrections_ts_1.ENTRY_CORRECTION], state: 'all', limit: 2000 }, 'events'));
     const sent = [];
     for (const a of accepted) {
@@ -35934,9 +35989,24 @@ async function handOverProposedValues(readerConnection, readerRel, params) {
         sent.push({ candidateId: a.pv.candidateId, correctionId: id });
     }
     if (given != null)
-        return { answer: null, refused, sent };
-    const answer = await (0, conversation_ts_1.answerProposedValues)(readerConnection, readerRel, { about: params.about, candidateIds: [...new Set(sent.map(s => s.candidateId))], action: 'skip', shownAt: params.shownAt });
-    return { answer, refused, sent };
+        return { answer: null, answers: [], refused, sent };
+    // 4.87.0 (B-2026-12-09-15): the skip says why, one answer per basis; a candidate sent corrected is never also "as proposed"
+    const correctedIds = new Set(accepted.filter(a => a.corrected).map(a => a.pv.candidateId));
+    const sentIds = [...new Set(sent.map(s => s.candidateId))];
+    const groups = withBasis
+        ? [
+            { basis: conversation_ts_1.BASES.HANDED_OVER, candidateIds: sentIds.filter(id => !correctedIds.has(id)) },
+            { basis: conversation_ts_1.BASES.HANDED_OVER_CORRECTED, candidateIds: sentIds.filter(id => correctedIds.has(id)) }
+        ]
+        : [{ candidateIds: sentIds }];
+    const answers = [];
+    for (const g of groups) {
+        if (g.candidateIds.length === 0)
+            continue;
+        const a = await (0, conversation_ts_1.answerProposedValues)(readerConnection, readerRel, { about: params.about, candidateIds: g.candidateIds, action: 'skip', ...(g.basis != null ? { basis: g.basis } : {}), shownAt: params.shownAt });
+        answers.push(a, ...(a.more ?? []));
+    }
+    return { answer: answers[0] ?? null, answers, refused, sent };
 }
 
 
@@ -60507,24 +60577,45 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(s([Q('q1', 1, 1, 'att1'), ...R(1, 20, 1, 'att1'), confirm('a1', 'q1', '2025-06-24'), ...A('p2', 1, 2, 'att1', [22, 7])]), { p2: '2025-07-22' });
   });
 
-  it('[CNVW13] 2.108.0 (4.73.0): rowDayRefusal: a dated row with no proposed value blocks an overlap by its asked box', () => {
+  it('[CNVW13] 2.108.0 (4.73.0): rowDayRefusal: a dated row with no proposed value starts at its column 1 by its asked box', () => {
+    // row 1 asked at column 3 on 10 September: its column 1 on 8 September
     const items = [item('q1', 'question', rowDate(1, 3)), confirm('a1', 'q1', '2026-09-10'), item('q2', 'question', rowDate(2)), ...undatedRow(2, 10)];
     const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-10', TODAY), 'overlaps-row-above');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-11', TODAY), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-08', TODAY), 'overlaps-row-above');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-09', TODAY), null);
   });
 
-  it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
+  it('[CNVW4] rowDayRefusal: a day after today, a row not starting after the row above starts, not a day', () => {
     const items = [item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'),
       item('q2', 'question', rowDate(2)), ...undatedRow(2, 30),
       item('q3', 'question', rowDate(3)), ...undatedRow(3, 10), confirm('a3', 'q3', '2026-11-10')];
     const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-29', TODAY), null);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-28', TODAY), 'overlaps-row-above');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-10-12', TODAY), 'overlaps-row-below');
+    // B-2026-12-02-17: a tail overlap is the contact's to judge (the dates written on the rows)
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-28', TODAY), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-02', TODAY), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-10-12', TODAY), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-01', TODAY), 'overlaps-row-above');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-08-20', TODAY), 'overlaps-row-above');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-11-29', TODAY), 'after-today');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '29.09.2026', TODAY), 'invalid-day');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'nope', '2026-09-29', TODAY), 'unknown-question');
+  });
+
+  it('[CNVW4b] B-2026-12-02-17: the row below must start after the row starts; the pre-fill still never overlaps a neighbour', () => {
+    const items = [item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'),
+      item('q2', 'question', rowDate(2)), ...undatedRow(2, 30),
+      item('q3', 'question', rowDate(3)), ...undatedRow(3, 10), confirm('a3', 'q3', '2026-10-01')];
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-15', TODAY), null, 'overlapping both neighbours\' days, between their starts');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-30', TODAY), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-10-01', TODAY), 'overlaps-row-below');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-10-05', TODAY), 'overlaps-row-below');
+    // the day after row 1 (29 September) runs row 2 into row 3's days: not pre-filled (4.72.0), though she may send it
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(conv, { today: TODAY }), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q2', '2026-09-29', TODAY), null);
+    // without row 3, it is
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items.slice(0, -12), DOC), { today: TODAY }), { q2: '2026-09-29' });
   });
 
   it('[CNVW5] at done an undated value goes with its row\'s question', () => {
@@ -62617,6 +62708,12 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     let c = await conv();
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state]), [['c1', 'skipped'], ['c2', 'skipped'], ['c3', 'open']]);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.answer.action, 'skip');
+    // B-2026-12-09-15 (data-model 4.87.0): the skip says why, one answer per basis; the state stays skipped
+    const bases = (cc) => cc.answers.map(a => [a.content.action, a.content.basis, a.content.candidateIds]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(bases(c), [['skip', 'handed-over', ['c1']], ['skip', 'handed-over-corrected', ['c2']]]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(out.answers.map(a => a.answerEventId), c.answers.map(a => a.id));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.answer.answerEventId, out.answers[0].answerEventId);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.handedOver]), [['c1', 'as-proposed'], ['c2', 'corrected'], ['c3', null]]);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, adds, CORR)].sort(), ['c1', 'c2']);
     // a second run (a retry after a failure) finds them
     const again = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
@@ -62624,6 +62721,89 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
     c = await conv();
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, adds, CORR).has('c3'), 'still open');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['c1', 'skipped', 'as-proposed'], ['c2', 'skipped', 'corrected'], ['c3', 'open', null]], 'the same after a second run');
+    // the value left open, set aside by the check's end: a plain skip, not handed over
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.answerProposedValues(pro, rel, { about: DOC, candidateIds: ['c3'], action: 'skip', shownAt: pro.clock });
+    c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]).at(-1), ['c3', 'skipped', null]);
+    // c2 handed over again as proposed: the latest answer decides
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c2', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to });
+    c = await conv();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(c.proposedValues.find(p => p.candidateId === 'c2').handedOver, 'as-proposed');
+  });
+
+  it('[HOV16] B-2026-12-09-15: the hand-over bases only on a skip of proposed values; an unknown basis never counts (an older reader)', () => {
+    const answer = { kind: 'answer', inReplyTo: 'p1', about: DOC, candidateIds: ['c1'] };
+    for (const basis of ['handed-over', 'handed-over-corrected']) {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem({ ...answer, action: 'skip', basis }), [], basis);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem({ ...answer, action: 'confirm', basis, written: [{ candidateId: 'c1', eventId: 'ev-9' }] }).length > 0, basis + ' with confirm');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem({ ...answer, action: 'duplicate', basis }).length > 0, basis + ' with duplicate');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem({ kind: 'answer', inReplyTo: 'q1', about: DOC, action: 'skip', basis }).length > 0, basis + ' without candidates');
+    }
+    const items = (content, extra = []) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.parseConversationItems([
+      { id: 'p1', type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ET_CONVERSATION, streamIds: ['r'], time: 1, created: 1, modified: 1, content: ferritin('c1') },
+      { id: 'q1', type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ET_CONVERSATION, streamIds: ['r'], time: 1, created: 1, modified: 1, content: { kind: 'question', about: DOC, code: 'which-unit', candidateId: 'c1', options: ['ug/L'] } },
+      ...extra,
+      { id: 'a1', type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ET_CONVERSATION, streamIds: ['s'], time: 2, created: 2, modified: 2, content }
+    ], { received: 'r', sent: 's' });
+    const view = (content) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items(content), DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([view({ ...answer, action: 'skip', basis: 'handed-over' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['skipped', 'as-proposed']]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([view({ ...answer, action: 'skip', basis: 'handed-over-corrected' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['skipped', 'corrected']]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([view({ ...answer, action: 'skip' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['skipped', null]], 'a plain skip');
+    // on the wrong action or target: never counts (R8)
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(view({ ...answer, action: 'duplicate', basis: 'handed-over' }).proposedValues[0].state, 'open');
+    const onQuestion = view({ kind: 'answer', inReplyTo: 'q1', about: DOC, candidateIds: ['c1'], action: 'skip', basis: 'handed-over' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(onQuestion.questions[0].state, 'open', 'never on a question');
+    // risk 1 (deploy order): a basis this version does not know is not counted, so the value stays open and nothing ends the
+    // work; a reader before data-model 4.87.0 reads `handed-over` the same way, hence readers upgrade before the writer
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([view({ ...answer, action: 'skip', basis: 'handed-over-later' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['open', null]]);
+    // rule 4 (Fable, data-model#200): the latest skip with a hand-over basis says it; a later plain skip does not take it back
+    const later = { id: 'a2', type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ET_CONVERSATION, streamIds: ['s'], time: 3, created: 3, modified: 3, content: { ...answer, action: 'skip' } };
+    const swept = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items({ ...answer, action: 'skip', basis: 'handed-over-corrected' }, []).concat(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.parseConversationItems([later], { received: 'r', sent: 's' })), DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([swept.proposedValues[0].state, swept.proposedValues[0].handedOver, swept.proposedValues[0].answer.id], ['skipped', 'corrected', 'a2']);
+    // checkAnswerFor: on a question or a proposed document, refused
+    const c = view({ ...answer, action: 'skip' });
+    const q = c.questions[0].item;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor({ kind: 'answer', inReplyTo: q.id, about: DOC, candidateIds: ['c1'], action: 'skip', basis: 'handed-over' }, q, c).length > 0);
+    const pv = c.proposedValues[0].item;
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor({ ...answer, inReplyTo: pv.id, action: 'skip', basis: 'handed-over-corrected' }, pv, c), []);
+  });
+
+  it('[HOV18] B-2026-12-09-15: handOverBasesKnown() is true on the 4.87.0 pack (its probe ids pass the pack\'s id patterns)', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok((0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.getModel)().eventTypes.getEventTypeDefinition(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ET_CONVERSATION) != null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem({ kind: 'answer', inReplyTo: 'probe', about: 'probe', action: 'skip', candidateIds: ['probe'] }), [], 'the probe without basis is a valid answer');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.handOverBasesKnown(), true);
+  });
+
+  it('[HOV17] B-2026-12-09-15: on a loaded pack without the hand-over bases (before data-model 4.87.0), one plain skip as before', async () => {
+    const { pro, rel, her, contact, conv } = await setup([ferritin('c1', 48), ferritin('c2', 84)]);
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 86 } }];
+    const ets = (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.getModel)().eventTypes;
+    const original = ets.getEventTypeDefinition;
+    const own = Object.hasOwn(ets, 'getEventTypeDefinition');
+    const strip = (o) => {
+      if (Array.isArray(o)) return o.map(strip);
+      if (o == null || typeof o !== 'object') return o;
+      const out = Object.fromEntries(Object.entries(o).map(([k, v]) => [k, strip(v)]));
+      if (Array.isArray(out.enum)) out.enum = out.enum.filter(v => v !== 'handed-over' && v !== 'handed-over-corrected');
+      return out;
+    };
+    ets.getEventTypeDefinition = function (type) { const d = original.call(this, type); return type === _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.ET_CONVERSATION ? strip(d) : d; };
+    try {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.handOverBasesKnown(), false);
+      const out = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.sent.length, 2);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.answers.length, 1);
+      const c = await conv();
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.answers.map(a => [a.content.action, a.content.basis, a.content.candidateIds]), [['skip', undefined, ['c1', 'c2']]]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['c1', 'skipped', null], ['c2', 'skipped', null]]);
+    } finally {
+      if (own) ets.getEventTypeDefinition = original;
+      else delete ets.getEventTypeDefinition;
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.handOverBasesKnown(), true, 'the pack of the tests lists them');
   });
 
   it('[HOV11] B-2026-12-01-24: an add sent before D76 (no provenance) is superseded by the one with it, never reused', async () => {
@@ -62700,7 +62880,7 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const decisions = [{ candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { candidateId: 'unknown', action: 'confirm' }];
     const source = { about: HER, attachments: { [view.values[0].anchor.attachmentId]: 'herAtt' } };
     const out = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(null, null, { about: HER, decisions, shownAt: at, engines: ENGINES, to, source, conversation });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([out.answer, out.refused, out.sent.length], [null, [{ candidateId: 'unknown', reason: 'unknown-candidate' }], 1]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([out.answer, out.answers, out.refused, out.sent.length], [null, [], [{ candidateId: 'unknown', reason: 'unknown-candidate' }], 1]);
     const add = her.events.get(out.sent[0].correctionId);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(add, { writer: true }), []);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([add.content.itemKey, add.content.corrected.content, add.time, add.content.about], ['body-blood-serum-glucose-fasting', 5.1, 1710244800, HER]);
@@ -62769,7 +62949,7 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       // her app applies it as a plain add: the trace only (no box, no curation without hdsExtraction)
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf(add, { document: { id: HER, attachments: [{ id: 'herAtt' }] }, counts: true }), { clientData: { related: { [add.id]: true } }, document: null });
       const c = await conv();
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state]), [['n-5', 'skipped']]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['n-5', 'skipped', 'corrected']], 'a typed value is sent corrected (4.87.0)');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, [...her.events.values()], CORR)], ['n-5']);
       // a second run writes nothing
       const again = await run();
