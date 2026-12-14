@@ -18,10 +18,16 @@ import {
   expand,
   executeHook,
   executeDisconnect,
+  userApiUrlOf,
+  hookVars,
+  HOOK_CAPABILITIES,
+  HOOK_NETWORK_ERROR_CODE,
+  DISCONNECT_TIMEOUT_MS,
   UnresolvedVariableError,
   HookInitiateError,
   HookOpenUrlError
 } from '../ts/appTemplates/hookExecutor.ts';
+import * as hdsLib from '../ts/index.ts';
 import { offerStreamsToCreate, offerStreamsToApiCalls } from '../ts/appTemplates/offerStreams.ts';
 
 const NOW = 1_800_000_000;
@@ -320,6 +326,230 @@ describe('[CONH] connectors: hook executor', function () {
     stubFetch(() => { throw new Error('must not be called'); });
     await executeDisconnect(embedHook, ctx());
     assert.equal(fetched.length, 0);
+  });
+
+  it('[CH08] userApiUrlOf: the account URL without the token (subdomain and dnsLess), query and hash dropped, trailing slash', () => {
+    assert.equal(userApiUrlOf(API_ENDPOINT), 'https://alice.core.test/');
+    assert.equal(userApiUrlOf('https://alice.core.test/'), 'https://alice.core.test/');
+    assert.equal(userApiUrlOf('https://tok@alice.api.datasafe.dev'), 'https://alice.api.datasafe.dev/');
+    assert.equal(userApiUrlOf('https://ckabc123@demo.datasafe.dev/alice/'), 'https://demo.datasafe.dev/alice/');
+    assert.equal(userApiUrlOf('https://ckabc123@demo.datasafe.dev/alice'), 'https://demo.datasafe.dev/alice/');
+    assert.equal(userApiUrlOf('https://tok@alice.core.test:8443/?auth=tok#frag'), 'https://alice.core.test:8443/');
+    // tokens with the odd characters Pryv allows in a token, a `:` (read as a password) and an `@` (two `@`)
+    for (const token of ["c!$&'()*+,;=._~-x", 'tok:secret', 'to@ken']) {
+      const out = userApiUrlOf(`https://${token}@alice.core.test/`);
+      assert.equal(out, 'https://alice.core.test/', token);
+      assert.ok(!out.includes('tok') && !out.includes('secret') && !out.includes('@'), token);
+    }
+  });
+
+  it('[CH09] userApiUrlOf refuses what is not an http(s) URL, or reads another host, without naming the input', () => {
+    const cases = [
+      ['not a url token-abc', 'token-abc'],
+      ['javascript:token-abc', 'token-abc'],
+      ['https://evil.test/token-abc@alice.core.test/', 'token-abc'],
+      ['https://evil.test?token-abc@alice.core.test/', 'token-abc'],
+      ['https://evil.test#token-abc@alice.core.test/', 'token-abc'],
+      // scheme-less: the token parses as the scheme, and must not reach the message
+      ['secrettoken:pw@alice.core.test/', 'secrettoken'],
+      // an `@` left in the path once the user info is cleared: another parser reads alice.core.test as the host
+      ['https://tok@evil.test/x@alice.core.test/', 'evil'],
+      ['https://tok@evil.test\\@alice.core.test/', 'evil']
+    ];
+    for (const [bad, secret] of cases) {
+      assert.throws(() => userApiUrlOf(bad), (e) => e instanceof TypeError && e.message.startsWith('userApiUrlOf: ') && !e.message.includes(secret), bad);
+    }
+  });
+
+  it('[CH14] userApiUrlOf pins: the parser resolves `..`, drops a default port, writes an IDN host in punycode', () => {
+    assert.equal(userApiUrlOf('https://tok@demo.datasafe.dev/alice/../bob/'), 'https://demo.datasafe.dev/bob/');
+    assert.equal(userApiUrlOf('https://tok@demo.datasafe.dev/alice/%2e%2e/bob'), 'https://demo.datasafe.dev/bob/');
+    assert.equal(userApiUrlOf('https://tok@alice.core.test:443/'), 'https://alice.core.test/');
+    assert.equal(userApiUrlOf('http://tok@alice.core.test:80/'), 'http://alice.core.test/');
+    assert.equal(userApiUrlOf('https://tok@alice.core.test:4443/'), 'https://alice.core.test:4443/');
+    assert.equal(userApiUrlOf('https://tok@bücher.example/'), 'https://xn--bcher-kva.example/');
+  });
+
+  it('[CH15] hookVars: the library variable set for apps that expand a template themselves; extra cannot override it', () => {
+    assert.deepEqual(hookVars(API_ENDPOINT, { returnUrl: RETURN_URL }),
+      { returnUrl: RETURN_URL, apiEndpoint: API_ENDPOINT, userApiUrl: 'https://alice.core.test/' });
+    assert.deepEqual(hookVars(API_ENDPOINT, { apiEndpoint: 'x', userApiUrl: 'https://evil.test/' }),
+      { apiEndpoint: API_ENDPOINT, userApiUrl: 'https://alice.core.test/' });
+    assert.deepEqual(hookVars('not a url', { userApiUrl: 'https://evil.test/' }), { apiEndpoint: 'not a url' });
+    assert.equal(expand('${userApiUrl}ehr/lastSync', hookVars('https://tok@demo.datasafe.dev/alice')), 'https://demo.datasafe.dev/alice/ehr/lastSync');
+    assert.equal(hdsLib.appTemplates.hookVars, hookVars);
+  });
+
+  it('[CH16] expand reads own variables only, never a prototype member', () => {
+    for (const name of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'valueOf']) {
+      assert.throws(() => expand('${' + name + '}', {}), (e) => e instanceof UnresolvedVariableError && e.variable === name, name);
+      assert.throws(() => expand('${' + name + '}', hookVars(API_ENDPOINT)), UnresolvedVariableError, name);
+    }
+    assert.equal(expand('${constructor}', { constructor: 'own' }), 'own');
+    // a non-string own value is not coerced (the declared type is Record<string, string>)
+    for (const value of [5, null, { a: 1 }, ['x'], true]) {
+      assert.throws(() => expand('${v}', { v: value }), (e) => e instanceof UnresolvedVariableError && e.variable === 'v', JSON.stringify(value));
+    }
+  });
+
+  it('[CH10] ${userApiUrl} is expanded in initiate url, auth and body, the open params, and disconnect; unresolved only when used with an unusable apiEndpoint', async () => {
+    const hook = {
+      initiate: { url: '${userApiUrl}adapter/ehr/initiate', auth: 'ApiEndpoint ${apiEndpoint}', body: { base: '${userApiUrl}' } },
+      open: { url: '${openUrl}', params: { account: '${userApiUrl}' } },
+      disconnect: { url: '${userApiUrl}adapter/ehr/revoke', auth: 'Bearer ${userApiUrl}' }
+    };
+    stubFetch(() => new Response(JSON.stringify({ openUrl: 'https://auth-us.test/adapter/ehr/pick' }), { status: 200 }));
+    const res = await executeHook(hook, ctx({ apiEndpoint: 'https://tok@demo.datasafe.dev/alice/' }));
+    assert.equal(fetched[0].url, 'https://demo.datasafe.dev/alice/adapter/ehr/initiate');
+    assert.equal(fetched[0].init.headers.Authorization, 'ApiEndpoint https://tok@demo.datasafe.dev/alice/');
+    assert.deepEqual(JSON.parse(fetched[0].init.body), { base: 'https://demo.datasafe.dev/alice/' });
+    assert.equal(new URL(res.finalUrl).searchParams.get('account'), 'https://demo.datasafe.dev/alice/');
+    stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+    await executeDisconnect(hook, ctx());
+    assert.equal(fetched[0].url, 'https://alice.core.test/adapter/ehr/revoke');
+    assert.equal(fetched[0].init.headers.Authorization, 'Bearer https://alice.core.test/');
+    // an apiEndpoint that gives no userApiUrl: unresolved where used, untouched elsewhere
+    stubFetch(() => { throw new Error('must not be called'); });
+    await assert.rejects(executeHook(hook, ctx({ apiEndpoint: 'https://evil.test/x@alice.core.test/' })),
+      (e) => e instanceof UnresolvedVariableError && e.variable === 'userApiUrl' && !e.message.includes('evil'));
+    assert.equal((await executeHook(embedHook, ctx({ apiEndpoint: 'not a url' }))).mode, 'iframe');
+  });
+
+  it('[CH11] the hookUserApiUrl capability is advertised, from the package entry too', () => {
+    assert.equal(HOOK_CAPABILITIES.hookUserApiUrl, true);
+    assert.ok(Object.isFrozen(HOOK_CAPABILITIES));
+    assert.equal(hdsLib.appTemplates.HOOK_CAPABILITIES.hookUserApiUrl, true);
+    assert.equal(hdsLib.appTemplates.userApiUrlOf(API_ENDPOINT), 'https://alice.core.test/');
+  });
+
+  it('[CH12] a non-OK initiate keeps the server error id (bridge errorObject.id, core error.id, code) and the status, never the message', async () => {
+    const cases = [
+      [400, { error: 'Region Unknown For This Patient', errorObject: { id: 'ehr-region-unknown' } }, 'ehr-region-unknown'],
+      [421, { error: { id: 'wrong-core', message: 'Wrong Core Message' } }, 'wrong-core'],
+      [503, { error: { id: 'api-unavailable', message: 'Down For Maintenance' } }, 'api-unavailable'],
+      [400, { error: 'Registry Invalid Message', code: 'ehr-registry-invalid' }, 'ehr-registry-invalid'],
+      [400, { error: 'lowercase-message', errorObject: { id: 'Not An Id!' } }, undefined],
+      [400, { errorObject: { id: 'a'.repeat(65) } }, undefined],
+      [500, 'Internal Server Error Page', undefined]
+    ];
+    for (const [status, body, code] of cases) {
+      stubFetch(() => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status }));
+      await assert.rejects(executeHook(miraHook, ctx()), (e) => {
+        assert.ok(e instanceof HookInitiateError);
+        assert.equal(e.status, status);
+        assert.equal(e.code, code, JSON.stringify(body));
+        assert.ok(!/Message|Maintenance|Unknown|Page/.test(e.message), e.message);
+        return true;
+      });
+    }
+    stubFetch(() => { throw new TypeError('Failed to fetch'); });
+    await assert.rejects(executeHook(miraHook, ctx()), (e) => e instanceof HookInitiateError && e.code === 'network' && e.code === HOOK_NETWORK_ERROR_CODE && e.status === undefined);
+  });
+
+  it('[CH13] executeDisconnect returns what the partner answered (revoked, error id, status) and never throws', async () => {
+    stubFetch(() => new Response(JSON.stringify({ revoked: true, connections: 1 }), { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: true });
+    stubFetch(() => new Response(JSON.stringify({ revoked: false, error: 'ehr-revocation-pending', connections: 1, failed: 1 }), { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: false, code: 'ehr-revocation-pending' });
+    stubFetch(() => new Response('', { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
+    stubFetch(() => new Response(JSON.stringify({ error: 'internal', errorObject: { id: 'credential-delete-failed' } }), { status: 400 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 400, code: 'credential-delete-failed' });
+    // on an error answer, a bare `error` string is a message, not an id
+    stubFetch(() => new Response(JSON.stringify({ error: 'internal' }), { status: 500 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 500 });
+    stubFetch(() => new Response(JSON.stringify({ error: { id: 'wrong-core', message: 'x' } }), { status: 421 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 421, code: 'wrong-core' });
+    stubFetch(() => { throw new TypeError('Failed to fetch'); });
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, code: 'network' });
+    stubFetch(() => { throw new Error('must not be called'); });
+    assert.deepEqual(await executeDisconnect(embedHook, ctx()), { ok: true });
+    assert.deepEqual(await executeDisconnect({ ...miraHook, disconnect: { url: '${nope}' } }, ctx()), { ok: false, code: 'unresolved-variable' });
+    assert.equal(fetched.length, 0);
+  });
+
+  it('[CH17] an error id: errorObject.id, then error.id, then code (initiate and disconnect)', async () => {
+    const all = { errorObject: { id: 'from-bridge' }, error: { id: 'from-core' }, code: 'from-code' };
+    const noBridge = { error: { id: 'from-core' }, code: 'from-code' };
+    for (const [body, code] of [[all, 'from-bridge'], [noBridge, 'from-core'], [{ code: 'from-code', error: 'msg' }, 'from-code']]) {
+      stubFetch(() => new Response(JSON.stringify(body), { status: 400 }));
+      await assert.rejects(executeHook(miraHook, ctx()), (e) => e.code === code);
+      assert.equal((await executeDisconnect(miraHook, ctx())).code, code);
+    }
+    // a 2xx disconnect: the structured ids still come before a bare `error` id
+    stubFetch(() => new Response(JSON.stringify({ revoked: false, error: 'bare-id', code: 'from-code' }), { status: 200 }));
+    assert.equal((await executeDisconnect(miraHook, ctx())).code, 'from-code');
+  });
+
+  it('[CH18] executeDisconnect is bounded in time, request and answer body, and still never throws', async function () {
+    this.timeout(5000);
+    assert.equal(DISCONNECT_TIMEOUT_MS, 30_000);
+    const onAbort = (signal, fail) => {
+      assert.ok(signal instanceof AbortSignal, 'the request carries a signal');
+      if (signal.aborted) fail(signal.reason);
+      signal.addEventListener('abort', () => fail(signal.reason));
+    };
+    // a request that never answers (as fetch does, it rejects when its signal aborts)
+    stubFetch((_url, init) => new Promise((_resolve, reject) => onAbort(init.signal, reject)));
+    let t0 = Date.now();
+    assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, code: 'network' });
+    assert.ok(Date.now() - t0 < 2000);
+    // an answer whose body stalls (as fetch does, the body errors when its signal aborts): unread, so no answer
+    stubFetch((_url, init) => new Response(new ReadableStream({ start (c) { c.enqueue(new TextEncoder().encode('{"revoked":')); onAbort(init.signal, (r) => c.error(r)); } }), { status: 200 }));
+    t0 = Date.now();
+    assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, status: 200, code: 'network' });
+    assert.ok(Date.now() - t0 < 2000);
+  });
+
+  it('[CH20] executeDisconnect never throws on an odd timeoutMs (default unless a finite number > 0, rounded, capped) nor without AbortSignal.timeout', async function () {
+    this.timeout(5000);
+    const realSetTimeout = globalThis.setTimeout;
+    const delays = [];
+    globalThis.setTimeout = (fn, ms, ...rest) => { delays.push(ms); return realSetTimeout(fn, ms, ...rest); };
+    try {
+      stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+      for (const [timeoutMs, expected] of [[-1, 30_000], [0, 30_000], [NaN, 30_000], [Infinity, 30_000], ['50', 30_000], [1.5, 2], [0.2, 1], [1e12, 120_000], [undefined, 30_000]]) {
+        delays.length = 0;
+        assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs })), { ok: true, status: 200, revoked: true }, String(timeoutMs));
+        assert.deepEqual(delays, [expected], String(timeoutMs));
+      }
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+    // an older WebView without AbortSignal.timeout: still bounded
+    const realTimeout = AbortSignal.timeout;
+    try {
+      AbortSignal.timeout = undefined;
+      stubFetch((_url, init) => new Promise((_resolve, reject) => {
+        assert.ok(init.signal instanceof AbortSignal);
+        init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+      }));
+      assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, code: 'network' });
+    } finally {
+      AbortSignal.timeout = realTimeout;
+    }
+    // neither AbortController: no signal, still answers
+    const realController = globalThis.AbortController;
+    try {
+      globalThis.AbortController = undefined;
+      stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+      assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: true, status: 200, revoked: true });
+      assert.equal(fetched[0].init.signal, undefined);
+    } finally {
+      globalThis.AbortController = realController;
+    }
+  });
+
+  it('[CH21] executeDisconnect: a body that cannot be read is no answer; an empty or non-JSON body read in full is no body', async () => {
+    const unreadable = { ok: true, status: 200, text: async () => { throw new TypeError('terminated'); }, json: async () => { throw new TypeError('terminated'); } };
+    stubFetch(() => unreadable);
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 200, code: 'network' });
+    stubFetch(() => new Response('', { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
+    stubFetch(() => new Response('OK, revoked', { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
+    stubFetch(() => new Response('<html>bad gateway</html>', { status: 502 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 502 });
   });
 });
 

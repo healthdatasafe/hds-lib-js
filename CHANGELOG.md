@@ -1,6 +1,48 @@
 # Changelog
 
-## [Unreleased]
+## [2.128.0] - 2026-12-14
+
+### Added
+
+- **Hook variable `${userApiUrl}`** (plan 133 G8): the account's API URL without its token, from the apiEndpoint through
+  `new URL` (user info, query and hash dropped, path kept with a trailing slash): `https://alice.api.datasafe.dev/`, or
+  `https://demo.datasafe.dev/alice/` on a dnsLess platform. Expanded in the initiate / disconnect `url`, `auth` and body
+  strings and the open params, by `executeHook` and `executeDisconnect`. The path is the parser's (`..` resolved, a
+  default port dropped, an IDN host in punycode). An apiEndpoint that is not http(s), or has an `@` outside its user info
+  (in the path once the user info is cleared, `\@` included, or anywhere without user info) gives none
+  (`UnresolvedVariableError('userApiUrl')` only where a template uses it).
+- `appTemplates.userApiUrlOf(apiEndpoint)`: the same value, for apps that expand a hook URL themselves (the webapp's
+  `lastSyncService`, the account app). Throws a `TypeError` with a fixed message, never the input nor a part of it (a
+  scheme-less `token:pw@host/` parses with the token as its scheme).
+- `appTemplates.hookVars(apiEndpoint, extra?)`: the variables `executeHook` / `executeDisconnect` use (`extra`, then
+  `apiEndpoint` and `userApiUrl`, which `extra` cannot override), for an app expanding a template with `expand`.
+- `appTemplates.HOOK_CAPABILITIES` (`{ hookUserApiUrl: true }`, frozen, typed `{ readonly hookUserApiUrl: true }`):
+  merged by an app into the capabilities it checks against a catalogue entry's `requiresCapability`, so builds on an older
+  hds-lib never offer an entry that needs `${userApiUrl}`.
+- `HookInitiateError.code` and `.status`: a non-OK initiate keeps the server's error id (a bridge's `errorObject.id`, the
+  core's `error.id` such as `wrong-core` / `api-unavailable`, or a top-level `code`), only when it matches
+  `^[a-z0-9-]{1,64}$`; the server's message is never kept. A fetch that rejects (offline, or the core's own 421/5xx,
+  which carry no CORS headers) has `code: 'network'` (`appTemplates.HOOK_NETWORK_ERROR_CODE`). `reason` is unchanged.
+
+### Changed
+
+- `executeDisconnect` resolves a `DisconnectResult` `{ ok, revoked?, code?, status? }` instead of `undefined`, read from
+  the answer (`revoked`, the error id; on a 2xx a bare `error` id such as the EHR bridge's `ehr-revocation-pending`).
+  It still never throws and still logs failures, so a caller that ignores the result behaves as before. Apps should
+  show `revoked: false` with `ehr-revocation-pending` / `ehr-disconnect-pending` as "disconnecting", not disconnected.
+- `executeDisconnect` is bounded in time: the request and its answer body abort after `HookContext.timeoutMs` (a finite
+  number > 0, rounded, at most 2 minutes; anything else means `appTemplates.DISCONNECT_TIMEOUT_MS`, 30 s), with an
+  `AbortController` and a timer (no `AbortSignal.timeout`, missing in older WebViews; no bound where `AbortController`
+  is missing), so a stalled partner never delays the local disconnect. A request with no answer, or an answer whose body
+  cannot be read (cut, or the timeout), gives `{ ok: false, code: 'network' }` (with the `status` when there was one);
+  an empty or non-JSON body read in full is no body, and `ok` follows the status (bridges answering 200 without a body).
+
+### Fixed
+
+- `expand` reads own variables only: `${constructor}`, `${toString}`, `${__proto__}` … were expanded from
+  `Object.prototype` (`function Object() …`, `[object Object]`); they are now `UnresolvedVariableError`.
+- `expand` refuses a non-string own value (`UnresolvedVariableError`), matching its declared `Record<string, string>`:
+  a number, `null`, an object or an array was coerced into the text (`5`, `null`, `[object Object]`).
 
 ### Security
 

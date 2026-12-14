@@ -27,6 +27,11 @@ export {
   expand,
   executeHook,
   executeDisconnect,
+  userApiUrlOf,
+  hookVars,
+  HOOK_CAPABILITIES,
+  DISCONNECT_TIMEOUT_MS,
+  HOOK_NETWORK_ERROR_CODE,
   UnresolvedVariableError,
   HookInitiateError,
   HookOpenUrlError
@@ -37,7 +42,8 @@ export type {
   HookResyncStep,
   HookDescriptor,
   HookContext,
-  HookResult
+  HookResult,
+  DisconnectResult
 } from './hookExecutor.ts';
 export { offerStreamsToCreate, offerStreamsToApiCalls } from './offerStreams.ts';
 export type { ModelStreams, StreamToCreate } from './offerStreams.ts';
