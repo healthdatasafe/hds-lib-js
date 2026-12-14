@@ -41,6 +41,8 @@ export interface HookContext {
   embeddable: boolean;
   /** Also open an `http:` URL (a local bridge in a development build). Default: `https:` only. */
   allowHttp?: boolean;
+  /** `executeDisconnect` only: how long to wait for the partner, request and answer body (default `DISCONNECT_TIMEOUT_MS`). */
+  timeoutMs?: number;
 }
 
 export interface HookResult {
@@ -64,9 +66,12 @@ export class UnresolvedVariableError extends Error {
  * entry needing a newer hook feature stays hidden from builds whose hds-lib lacks it.
  * - `hookUserApiUrl`: the `${userApiUrl}` template variable.
  */
-export const HOOK_CAPABILITIES: Readonly<Record<string, true>> = Object.freeze({
+export const HOOK_CAPABILITIES = Object.freeze({
   hookUserApiUrl: true
-});
+} as const);
+
+/** How long `executeDisconnect` waits for the partner (request and answer body) by default, in ms. */
+export const DISCONNECT_TIMEOUT_MS = 30_000;
 
 /** A server-given error id is kept only in this shape; the server's message never is. */
 const ERROR_CODE_PATTERN = /^[a-z0-9-]{1,64}$/;
@@ -98,7 +103,9 @@ export class HookInitiateError extends Error {
  * - `ok`: the disconnect step answered 2xx (also `true` when the hook has no disconnect step).
  * - `revoked`: the boolean `revoked` of the answer's body, when it has one.
  * - `code`: the answer's error id (same rules as `HookInitiateError.code`), `network` when
- *   the request got no answer, `unresolved-variable` when the step could not be built.
+ *   the request got no answer (timeout included: `HookContext.timeoutMs`, default 30 s),
+ *   `unresolved-variable` when the step could not be built. A body cut by the timeout reads
+ *   as no body.
  * - `status`: the HTTP status, when there was an answer.
  *
  * `revoked: false` with `code` `ehr-revocation-pending` (or `ehr-disconnect-pending`) means
@@ -116,9 +123,12 @@ export interface DisconnectResult {
  * The account's API base URL without its token, for `${userApiUrl}`: the apiEndpoint
  * parsed by `new URL`, user name and password cleared, query and hash dropped, the path
  * kept with a trailing slash (`https://<user>.<domain>/`, or `https://<host>/<user>/`
- * on a dnsLess platform). Throws (without the apiEndpoint in the message) when it is not
- * an http(s) URL or an `@` sits outside its user info (a URL another parser would read
- * with a different host).
+ * on a dnsLess platform). The path is the parser's (`..` segments resolved, default port
+ * dropped, an IDN host in punycode). Throws a `TypeError` with a fixed message (never the
+ * apiEndpoint, nor a part of it) when it is not an http(s) URL, or when an `@` sits
+ * outside its user info: in the path (`https://tok@evil.test/x@alice.core.test/`, or a
+ * `\@` read as `/@`), or anywhere when it has no user info (a URL another parser would
+ * read with a different host).
  */
 export function userApiUrlOf (apiEndpoint: string): string {
   let url: URL;
@@ -129,7 +139,8 @@ export function userApiUrlOf (apiEndpoint: string): string {
     throw new TypeError('userApiUrlOf: not a URL');
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-    throw new TypeError(`userApiUrlOf: scheme "${url.protocol}" refused`);
+    // not the scheme in the message: a scheme-less `token:pw@host/` parses with the token as its scheme
+    throw new TypeError('userApiUrlOf: not an http(s) URL');
   }
   if (apiEndpoint.includes('@') && url.username === '' && url.password === '') {
     throw new TypeError('userApiUrlOf: ambiguous apiEndpoint');
@@ -138,6 +149,9 @@ export function userApiUrlOf (apiEndpoint: string): string {
   url.password = '';
   url.search = '';
   url.hash = '';
+  if (url.pathname.includes('@')) {
+    throw new TypeError('userApiUrlOf: ambiguous apiEndpoint');
+  }
   if (!url.pathname.endsWith('/')) url.pathname += '/';
   return url.toString();
 }
@@ -157,28 +171,37 @@ const VARIABLE_PATTERN = /\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g;
 
 export function expand (template: string, vars: Record<string, string>): string {
   return template.replace(VARIABLE_PATTERN, (_match, name: string) => {
+    // own keys only: `${constructor}` must not expand to Object's prototype member
+    if (!Object.hasOwn(vars, name)) throw new UnresolvedVariableError(name);
     const val = vars[name];
-    if (val === undefined) throw new UnresolvedVariableError(name);
+    if (typeof val !== 'string') throw new UnresolvedVariableError(name);
     return val;
   });
 }
 
-/** The variables of a hook template; `userApiUrl` is absent (unresolved when used) if the apiEndpoint cannot give one. */
-function hookVars (ctx: HookContext): Record<string, string> {
-  const vars: Record<string, string> = {
-    apiEndpoint: ctx.apiEndpoint,
-    returnUrl: ctx.returnUrl
-  };
+/**
+ * The variables of a hook template, as `executeHook` / `executeDisconnect` build them, for
+ * an app that expands a hook template with its own code (`expand(template, hookVars(…))`):
+ * `extra` (e.g. `returnUrl`), then `apiEndpoint` and `userApiUrl`, which `extra` cannot
+ * override. `userApiUrl` is absent (unresolved when used) if the apiEndpoint gives none.
+ */
+export function hookVars (apiEndpoint: string, extra?: Record<string, string>): Record<string, string> {
+  const vars: Record<string, string> = { ...extra, apiEndpoint };
+  delete vars.userApiUrl;
   try {
-    vars.userApiUrl = userApiUrlOf(ctx.apiEndpoint);
+    vars.userApiUrl = userApiUrlOf(apiEndpoint);
   } catch {
     // left unset: a template using it throws UnresolvedVariableError('userApiUrl')
   }
   return vars;
 }
 
+function ctxVars (ctx: HookContext): Record<string, string> {
+  return hookVars(ctx.apiEndpoint, { returnUrl: ctx.returnUrl });
+}
+
 export async function executeHook (hook: HookDescriptor, ctx: HookContext): Promise<HookResult> {
-  const vars = hookVars(ctx);
+  const vars = ctxVars(ctx);
 
   const useResync = ctx.mode === 'resync' && hook.resync != null;
   const initiateStep: HookHttpStep | undefined = useResync ? hook.resync?.initiate : hook.initiate;
@@ -217,10 +240,12 @@ export async function executeHook (hook: HookDescriptor, ctx: HookContext): Prom
 export async function executeDisconnect (hook: HookDescriptor, ctx: HookContext): Promise<DisconnectResult> {
   const step = hook.disconnect;
   if (step == null) return { ok: true };
-  const vars = hookVars(ctx);
+  const vars = ctxVars(ctx);
+  // bounds the request and the answer's body: a stalled partner never delays the local disconnect
+  const signal = AbortSignal.timeout(ctx.timeoutMs ?? DISCONNECT_TIMEOUT_MS);
   let res: Response;
   try {
-    res = await runHttpStep(step, vars);
+    res = await runHttpStep(step, vars, signal);
   } catch (err) {
     logger.warn('hookExecutor: disconnect error (swallowed):', err);
     return { ok: false, code: err instanceof UnresolvedVariableError ? 'unresolved-variable' : HOOK_NETWORK_ERROR_CODE };
@@ -293,14 +318,14 @@ async function runInitiate (step: HookHttpStep, vars: Record<string, string>): P
   vars.openUrl = value;
 }
 
-async function runHttpStep (step: HookHttpStep, vars: Record<string, string>): Promise<Response> {
+async function runHttpStep (step: HookHttpStep, vars: Record<string, string>, signal?: AbortSignal): Promise<Response> {
   const method = step.method ?? 'POST';
   const url = expand(step.url, vars);
   const headers: Record<string, string> = {};
   if (step.body != null) headers['content-type'] = 'application/json';
   if (step.auth != null) headers['Authorization'] = expand(step.auth, vars);
   const body = step.body != null ? JSON.stringify(expandBody(step.body, vars)) : undefined;
-  return await fetch(url, { method, headers, body });
+  return await fetch(url, signal != null ? { method, headers, body, signal } : { method, headers, body });
 }
 
 function expandBody (body: Record<string, unknown>, vars: Record<string, string>): Record<string, unknown> {
