@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies**: `pryv`, `@pryv/socket.io`, `@pryv/monitor`, `@pryv/encryption` 3.23.0 → 3.25.0 (`@pryv/delegation`
+  3.24.0 and `@pryv/cmc` 3.29.0 unchanged, already current). hds-lib's own code is unchanged.
+  - 3.24.0, additive: request timeout and cancellation (pryv/lib-js#88, UPSTREAM B-2026-12-04-4):
+    `connection.options.timeoutMs` / `signal`, a last `{ signal, timeoutMs }` argument on `api`, `get`, `post`,
+    `getEventsStreamed`…, `new pryv.Service(url, customizations, { timeoutMs, signal })`, `pryv.TimeoutError`. Off by
+    default: nothing changes until a caller sets it (hds-lib sets none). Fixes `getEventsStreamed()` from a
+    `SignedConnection` (sent no DPoP proof) and a multi-byte character split between two chunks.
+  - 3.25.0, **behaviour change for sign-in**: the sign-in button and `AuthController` now send a poll proof (RFC 7636
+    `S256` `pollChallenge`) with every access request; on a core that supports it (open-pryv.io 2.0.0-rc.106 or later)
+    the access is delivered only to a poll that shows the verifier, which the button keeps in this page (and in
+    `sessionStorage` across a `returnURL` redirect). `pryv.connectFromKey(state.key, …)` in the page that ran the
+    button finds it on its own, so the HDS apps' pattern keeps working, provided the app uses the `pryv` hds-lib
+    re-exports (one copy of `pryv` in the bundle: the verifier is held per module instance). A flow that hands
+    `state.key` to another process (a backend calling `connectFromKey`) gets `PryvError` `poll-verifier-required`: set
+    `authRequest.pollProof: 'none'`, or start the request with `service.startAccessRequest(…, { pollProof: true })` and
+    pass `pollVerifier` along. `Service.startAccessRequest` / `pollAccessRequest` without options are unchanged
+    (opt-in). New error ids in `pryv.ERRORS`: `invalid-poll-verifier`, `poll-verifier-required`, `poll-url-mismatch`,
+    `poll-challenge-required`.
+
 ## [2.130.0] - 2026-12-14
 
 ### Changed
