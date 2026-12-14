@@ -2,9 +2,7 @@
 
 ## [Unreleased]
 
-To be released as 2.130.0. Needs data-model 4.87.0 (`answer.basis` `handed-over`, `handed-over-corrected`, data-model
-PR #200): until that pack is published, the hand-over tests fail against it (run them with `HDS_TEST_MODEL_BASE` on a local
-build of the data-model branch).
+## [2.130.0] - 2026-12-14
 
 ### Changed
 
