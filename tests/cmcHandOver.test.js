@@ -299,6 +299,12 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.deepStrictEqual(cv.checkAnswerFor({ ...answer, inReplyTo: pv.id, action: 'skip', basis: 'handed-over-corrected' }, pv, c), []);
   });
 
+  it('[HOV18] B-2026-12-09-15: handOverBasesKnown() is true on the 4.87.0 pack (its probe ids pass the pack\'s id patterns)', () => {
+    assert.ok(getModel().eventTypes.getEventTypeDefinition(cv.ET_CONVERSATION) != null);
+    assert.deepStrictEqual(cv.checkConversationItem({ kind: 'answer', inReplyTo: 'probe', about: 'probe', action: 'skip', candidateIds: ['probe'] }), [], 'the probe without basis is a valid answer');
+    assert.strictEqual(cv.handOverBasesKnown(), true);
+  });
+
   it('[HOV17] B-2026-12-09-15: on a loaded pack without the hand-over bases (before data-model 4.87.0), one plain skip as before', async () => {
     const { pro, rel, her, contact, conv } = await setup([ferritin('c1', 48), ferritin('c2', 84)]);
     await ho.setReaderCheckConsent(her, CORR, true);
