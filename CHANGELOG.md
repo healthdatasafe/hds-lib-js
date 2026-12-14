@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+Needs data-model 4.87.0 (`answer.basis` `handed-over`, `handed-over-corrected`, data-model PR #200): until that pack is
+published, `checkConversationItem` refuses the new bases against the published pack and the hand-over tests fail (run them with
+`HDS_TEST_MODEL_BASE` on a local build of the data-model branch).
+
+### Changed
+
+- **A hand-over says what it sent** (B-2026-12-09-15, plan 156 A-3; data-model 4.87.0, CONVERSATION.md § A value handed
+  over): `handOverProposedValues` answers the values it sent `skip` with `basis: handed-over` (a `confirm` decision: sent as
+  proposed) or `handed-over-corrected` (a `correct` decision, or a value typed for a box not read, `entries`), one answer per
+  basis, instead of one plain `skip`. The state stays `skipped`, so the Reader still finishes the document. It returns
+  `answers` (every answer written) beside `answer` (the first). With `conversation` (a Reader session's draft) nothing is
+  answered, as before (`answers: []`). What the check leaves open is untouched (the partner app's plain `skip`).
+- `BASES.HANDED_OVER`, `BASES.HANDED_OVER_CORRECTED`; `conversationOf` counts them on a `skip` of proposed values only
+  (`basisFits`), and `ProposedValueView.handedOver` (`'as-proposed' | 'corrected' | null`) says which, null for a plain skip.
+  `checkConversationItem` / `checkAnswerFor`: only with `skip`, on candidates, on proposed values (an `ask` included: a hand-over
+  sends a checked ask's box), never on a question or a proposed document. `answerProposedValues` takes them as `basis`; its
+  resume over `ANSWER_MAX` candidates matches the basis too (a plain skip is not a hand-over's).
+- **Release order** (R8: a version before this one does not count an unknown basis, so the value stays open and the document
+  never reaches `done`): data-model 4.87.0 on the cores, then the readers (hds-reader-engine re-pinned on this release, then
+  the apps), and only then the hand-over writers (Mater Fecunda, Easy-Monitor re-pinned).
+
 ## [2.128.0] - 2026-12-14
 
 ### Added
