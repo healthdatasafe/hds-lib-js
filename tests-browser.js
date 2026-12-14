@@ -23561,6 +23561,8 @@ exports.HDSService = HDSService;
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.MonitorScope = void 0;
 const patchedPryv_ts_1 = __webpack_require__(/*! ./patchedPryv.js */ "./ts/patchedPryv.ts");
+const LIVE_RETRY_MS = 5_000;
+const LIVE_RETRY_MAX_MS = 300_000;
 class MonitorScope {
     connection;
     config;
@@ -23571,13 +23573,23 @@ class MonitorScope {
     maxModified = 0;
     stopped = false;
     paused = false;
+    _liveState = 'idle';
+    /** Bumped by each attach, pause and stop: an attach in progress whose generation is not current stops. */
+    liveGeneration = 0;
+    retryTimer = null;
+    retryDelayMs;
     constructor(connection, config, callbacks) {
         this.connection = connection;
         this.config = config;
         this.callbacks = callbacks;
+        this.retryDelayMs = this.retryFirstMs();
     }
     get hasMoreOlder() {
         return this._hasMoreOlder;
+    }
+    /** The live updates' state (see `MonitorScopeLiveState`). */
+    get liveState() {
+        return this._liveState;
     }
     /**
      * Start progressive loading:
@@ -23659,9 +23671,12 @@ class MonitorScope {
      * `modifiedSince` trick. Used both during initial start() and on
      * resume() after a pause/visibilitychange cycle.
      */
-    async attachLiveMonitor() {
-        if (this.stopped)
+    async attachLiveMonitor(fromRetry = false) {
+        if (this.stopped || this.paused)
             return;
+        this.clearRetry();
+        const generation = ++this.liveGeneration;
+        const current = () => !this.stopped && !this.paused && this.liveGeneration === generation;
         const eventsGetScope = {
             fromTime: this.config.fromTime,
             modifiedSince: this.maxModified,
@@ -23672,7 +23687,68 @@ class MonitorScope {
         // returns nothing and the UI never updates.
         if (this.config.toTime != null)
             eventsGetScope.toTime = this.config.toTime;
-        this.monitor = new patchedPryv_ts_1.pryv.Monitor(this.connection, eventsGetScope)
+        this.setLiveState('connecting');
+        const P = patchedPryv_ts_1.pryv;
+        let monitor;
+        let socketMethod = null;
+        /** The last error the monitor emitted: why the socket did not open. */
+        let lastError = null;
+        try {
+            monitor = this.buildMonitor(eventsGetScope, (error) => {
+                lastError = error;
+                // the socket's transport gave up (`@pryv/monitor` drops its handle, then emits the error): nothing reopens it
+                if (current() && this._liveState === 'live' && socketMethod != null && socketMethod.socket == null) {
+                    this.liveFailed(monitor, error);
+                }
+            });
+            this.monitor = monitor;
+            // the first read (catch-up since maxModified), without update method: a failure rejects
+            await monitor.start();
+        }
+        catch (err) {
+            stopQuietly(monitor);
+            if (!current())
+                return; // paused, stopped or replaced meanwhile
+            if (this.monitor === monitor)
+                this.monitor = null;
+            if (fromRetry) {
+                this.liveFailed(null, err);
+                return;
+            }
+            this.setLiveState('idle');
+            throw err;
+        }
+        if (!current()) {
+            stopQuietly(monitor);
+            return;
+        }
+        // Added after start() (the first read is done, so the socket's catch-up read is the only one in flight). Its
+        // opening failure is only emitted as `error` (we listen to it), never thrown: check that the socket is there.
+        socketMethod = new P.Monitor.UpdateMethod.Socket();
+        monitor.addUpdateMethod(socketMethod);
+        try {
+            await socketMethod.ready(); // waits for the opening addUpdateMethod started; never rejects then
+        }
+        catch (err) {
+            lastError = err;
+        }
+        // the failed opening is emitted as `error` a few microtasks after ready() settles: let it arrive, for its reason
+        if (socketMethod.socket == null && lastError == null)
+            await new Promise(resolve => setTimeout(resolve, 0));
+        if (!current()) {
+            stopQuietly(monitor);
+            return;
+        }
+        if (socketMethod.socket == null) {
+            this.liveFailed(monitor, lastError ?? new Error('MonitorScope: the live updates\' socket did not open'));
+            return;
+        }
+        this.retryDelayMs = this.retryFirstMs();
+        this.setLiveState('live');
+    }
+    /** The live Monitor, wired to the callbacks; `onMonitorError` sees each error after `onError`. */
+    buildMonitor(eventsGetScope, onMonitorError) {
+        return new patchedPryv_ts_1.pryv.Monitor(this.connection, eventsGetScope)
             .on('event', (event) => {
             this.trackEvent(event);
             // Real-time updates: use onEvent for individual events
@@ -23691,10 +23767,44 @@ class MonitorScope {
         })
             .on('error', (error) => {
             this.callbacks.onError?.(error);
+            onMonitorError(error);
         });
-        // Start before adding Socket to avoid race condition
-        await this.monitor.start();
-        this.monitor.addUpdateMethod(new patchedPryv_ts_1.pryv.Monitor.UpdateMethod.Socket());
+    }
+    /** The live updates failed: drop this monitor and open them again after a wait that doubles (up to the max). */
+    liveFailed(monitor, error) {
+        this.liveGeneration++; // the failed attach's handlers say nothing more
+        if (monitor != null) {
+            if (this.monitor === monitor)
+                this.monitor = null;
+            stopQuietly(monitor);
+        }
+        const delay = this.retryDelayMs;
+        this.retryDelayMs = Math.min(delay * 2, this.retryMaxMs());
+        this.clearRetry();
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            // a failed retry plans the next one itself; anything else is reported
+            this.attachLiveMonitor(true).catch((err) => { this.callbacks.onError?.(err); });
+        }, delay);
+        this.setLiveState('retrying', error);
+    }
+    clearRetry() {
+        if (this.retryTimer != null) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
+    }
+    retryFirstMs() {
+        return positiveMs(this.config.liveRetryMs, LIVE_RETRY_MS);
+    }
+    retryMaxMs() {
+        return Math.max(positiveMs(this.config.liveRetryMaxMs, LIVE_RETRY_MAX_MS), this.retryFirstMs());
+    }
+    setLiveState(state, error) {
+        if (this._liveState === state && error == null)
+            return;
+        this._liveState = state;
+        this.callbacks.onLiveState?.(state, error);
     }
     /**
      * Pause the live monitor: closes the socket.io transport but preserves
@@ -23707,6 +23817,8 @@ class MonitorScope {
     pause() {
         if (this.stopped || this.paused)
             return;
+        this.liveGeneration++;
+        this.clearRetry();
         if (this.monitor) {
             try {
                 this.monitor.stop();
@@ -23715,6 +23827,7 @@ class MonitorScope {
             this.monitor = null;
         }
         this.paused = true;
+        this.setLiveState('paused');
     }
     /**
      * Resume after a pause: rebuilds the Monitor with the current
@@ -23741,7 +23854,8 @@ class MonitorScope {
      * postMessage) to surface the new events without waiting for the next
      * visibility-change cycle or user-driven action.
      *
-     * No-op if already stopped. If currently paused, stays paused.
+     * No-op if already stopped. If currently paused, stays paused. While
+     * `retrying`, opens the live updates at once.
      */
     async refresh() {
         if (this.stopped)
@@ -23788,10 +23902,14 @@ class MonitorScope {
      */
     stop() {
         this.stopped = true;
+        this.liveGeneration++;
+        this.clearRetry();
         if (this.monitor) {
-            this.monitor.stop();
+            // still starting: the attach in progress stops it once its first read is done
+            stopQuietly(this.monitor);
             this.monitor = null;
         }
+        this.setLiveState('stopped');
     }
     /** Deliver a batch of events via onEvents (preferred) or onEvent fallback */
     deliverEvents(events) {
@@ -23819,6 +23937,19 @@ class MonitorScope {
     }
 }
 exports.MonitorScope = MonitorScope;
+/** Stop a monitor, ignoring a monitor still starting (`@pryv/monitor` throws then) or already stopped. */
+function stopQuietly(monitor) {
+    try {
+        monitor?.stop();
+    }
+    catch (_) { /* still starting: its attach stops it once started */ }
+}
+/** `value` when it is a finite number > 0 (rounded, at least 1), else `fallback`. */
+function positiveMs(value, fallback) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)
+        return fallback;
+    return Math.max(Math.round(value), 1);
+}
 
 
 /***/ },
@@ -26330,6 +26461,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.getOrCreateBridgeAccess = getOrCreateBridgeAccess;
 exports.ensureBridgeAccess = ensureBridgeAccess;
+exports.addPermissions = addPermissions;
 const patchedPryv_ts_1 = __webpack_require__(/*! ../patchedPryv.js */ "./ts/patchedPryv.ts");
 const logger = __importStar(__webpack_require__(/*! ../logger.js */ "./ts/logger.ts"));
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
@@ -26569,7 +26701,11 @@ async function ensureBridgeAccess(connection, options) {
             await ensurePermissionStreams(connection, options.name, options.permissions);
             streamsEnsured = true;
         }
-        if (!options.updateIfDifferent || permissionsMatch(existing.permissions, options.permissions)) {
+        // addOnly: the target is what the server holds now plus what is asked, recomputed on every attempt
+        const target = options.addOnly
+            ? addPermissions(existing.permissions ?? [], options.permissions)
+            : options.permissions;
+        if (!options.updateIfDifferent || permissionsMatch(existing.permissions, target)) {
             return {
                 apiEndpoint: existing.apiEndpoint,
                 accessId: existing.id,
@@ -26580,7 +26716,7 @@ async function ensureBridgeAccess(connection, options) {
         // Update in place. Server merges clientData; we only send our new keys.
         // accesses.update's permissions schema is strict (rejects defaultName / name);
         // strip to canonical {streamId,level} | {feature,setting} regardless of caller input.
-        const cleanedPermissions = options.permissions.map((p) => {
+        const cleanedPermissions = target.map((p) => {
             if (p.streamId)
                 return { streamId: p.streamId, level: p.level };
             if (p.feature)
@@ -26608,6 +26744,75 @@ async function ensureBridgeAccess(connection, options) {
             }
             throw e;
         }
+    }
+}
+const LEVEL_RANK = { none: 0, read: 1, contribute: 2, manage: 3 };
+/** true when `held` on a stream allows what `wanted` asks on it */
+function levelCovers(held, wanted) {
+    if (held == null || wanted == null)
+        return false;
+    if (held === wanted || wanted === 'none')
+        return true;
+    if (wanted === 'create-only')
+        return held === 'contribute' || held === 'manage';
+    const h = LEVEL_RANK[held];
+    const w = LEVEL_RANK[wanted];
+    return h != null && w != null && h >= w;
+}
+/**
+ * The lowest level that allows both `held` and `wanted` (reading and creating together is contributing). A pair it
+ * cannot order (a level it does not know) keeps `held`: never narrowed.
+ */
+function higherLevel(held, wanted) {
+    if (wanted == null || levelCovers(held, wanted))
+        return held;
+    if (held === 'none' || levelCovers(wanted, held))
+        return wanted;
+    if ((held === 'create-only' && wanted === 'read') || (held === 'read' && wanted === 'create-only'))
+        return 'contribute';
+    return held;
+}
+/**
+ * `held` (an access's permissions as `accesses.get` returns them) with `requested` added, never narrowed:
+ * - every held permission is kept, a feature one ({ feature, setting }) as it is;
+ * - a requested stream the access holds no permission on is added, unless a held permission on `*` or on one of its
+ *   data-model ancestors already allows its level (a permission on a child stream overrides its parent's, so adding a
+ *   lower one would lower the child);
+ * - a stream in both gets the higher of the two levels (`create-only` with `read` gives `contribute`): a caller that
+ *   means to lower a level, or to remove a grant, sets the permissions without `addOnly`;
+ * - a requested feature the access holds is left at its held setting; one it does not hold is added.
+ */
+function addPermissions(held, requested) {
+    const result = held.map((p) => ({ ...p }));
+    for (const r of requested) {
+        if (typeof r?.streamId === 'string') {
+            const i = result.findIndex((h) => h.streamId === r.streamId && h.level != null);
+            if (i !== -1) {
+                result[i] = { ...result[i], level: higherLevel(result[i].level, r.level) };
+                continue;
+            }
+            const covering = r.streamId === '*' ? [] : ['*', ...modelAncestors(r.streamId)];
+            if (result.some((h) => covering.includes(h.streamId) && levelCovers(h.level, r.level)))
+                continue;
+            result.push(r);
+        }
+        else if (typeof r?.feature === 'string') {
+            if (!result.some((h) => h.feature === r.feature))
+                result.push(r);
+        }
+    }
+    return result;
+}
+/** A data-model stream's ancestors; none for a stream the model does not know, or when no model is loaded. */
+function modelAncestors(streamId) {
+    try {
+        const streams = (0, HDSModelInitAndSingleton_ts_1.getModel)().streams;
+        if (streams.getDataById(streamId, false) == null)
+            return [];
+        return streams.getParentsIds(streamId, false, []);
+    }
+    catch {
+        return [];
     }
 }
 /** Compare two permission arrays (order-independent) */
@@ -27757,12 +27962,23 @@ async function runHttpStep(step, vars, signal) {
     const body = step.body != null ? JSON.stringify(expandBody(step.body, vars)) : undefined;
     return await fetch(url, signal != null ? { method, headers, body, signal } : { method, headers, body });
 }
+/** A copy of the body with every string expanded, at any depth (arrays included); other leaves unchanged. */
 function expandBody(body, vars) {
-    const out = {};
-    for (const [k, v] of Object.entries(body)) {
-        out[k] = typeof v === 'string' ? expand(v, vars) : v;
+    return expandValue(body, vars);
+}
+function expandValue(value, vars) {
+    if (typeof value === 'string')
+        return expand(value, vars);
+    if (Array.isArray(value))
+        return value.map((v) => expandValue(v, vars));
+    if (value != null && typeof value === 'object') {
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null)
+            return value;
+        // fromEntries defines own keys: a `__proto__` key stays data, never the copy's prototype
+        return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, expandValue(v, vars)]));
     }
-    return out;
+    return value;
 }
 function appendParams(url, params, vars) {
     if (params == null || Object.keys(params).length === 0)
@@ -54715,7 +54931,9 @@ describe('[HDSDL] HDSSettings dynamic settings (dev API)', function () {
 "use strict";
 __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
-/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var events__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! events */ "./node_modules/events/events.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+
 
 
 
@@ -54752,14 +54970,14 @@ describe('[MSC] MonitorScope', () => {
   it('[MSC1] constructor sets config correctly', () => {
     const conn = createMockConnection();
     const config = { pageSize: 100, fromTime: thirtyDaysAgo, toTime: now };
-    const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, { onEvent: () => {} });
+    const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, { onEvent: () => {} });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.hasMoreOlder, false);
   });
 
   it('[MSC2] loadMore returns empty when hasMoreOlder is false', async () => {
     const conn = createMockConnection();
     const config = { pageSize: 100, fromTime: thirtyDaysAgo };
-    const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, { onEvent: () => {} });
+    const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, { onEvent: () => {} });
     const result = await ms.loadMore();
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(result, { events: [], hasMore: false });
   });
@@ -54768,7 +54986,7 @@ describe('[MSC] MonitorScope', () => {
     const conn = createMockConnection();
     const config = { pageSize: 100, fromTime: thirtyDaysAgo };
     const events = [];
-    const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, { onEvent: (e) => events.push(e) });
+    const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, { onEvent: (e) => events.push(e) });
     ms.stop();
     await ms.start();
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(events.length, 0);
@@ -54778,7 +54996,7 @@ describe('[MSC] MonitorScope', () => {
   it('[MSC4] stop is idempotent', () => {
     const conn = createMockConnection();
     const config = { pageSize: 100, fromTime: thirtyDaysAgo };
-    const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, { onEvent: () => {} });
+    const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, { onEvent: () => {} });
     ms.stop();
     ms.stop(); // should not throw
   });
@@ -54806,7 +55024,7 @@ describe('[MSC] MonitorScope', () => {
       let receivedStreams = null;
       const config = { pageSize: 100, fromTime: thirtyDaysAgo, toTime: now };
 
-      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, {
+      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, {
         onEvent: (e) => receivedEvents.push(e),
         onStreams: (s) => { receivedStreams = s; },
       });
@@ -54869,7 +55087,7 @@ describe('[MSC] MonitorScope', () => {
       const receivedEvents = [];
       const config = { pageSize, fromTime: now - 10000, toTime: now };
 
-      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, {
+      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, {
         onEvent: (e) => receivedEvents.push(e),
       });
 
@@ -54894,7 +55112,7 @@ describe('[MSC] MonitorScope', () => {
       const receivedEvents = [];
       const config = { pageSize: 100, fromTime: thirtyDaysAgo, toTime: now };
 
-      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, {
+      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, {
         onEvent: (e) => receivedEvents.push(e),
       });
 
@@ -54920,7 +55138,7 @@ describe('[MSC] MonitorScope', () => {
       const receivedEvents = [];
       const config = { pageSize: 100, fromTime: thirtyDaysAgo, toTime: now };
 
-      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, {
+      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, {
         onEvent: (e) => receivedEvents.push(e),
       });
 
@@ -54949,7 +55167,7 @@ describe('[MSC] MonitorScope', () => {
       const batches = [];
       const config = { pageSize: 100, fromTime: thirtyDaysAgo, toTime: now };
 
-      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, {
+      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, {
         onEvents: (events) => batches.push([...events]),
       });
 
@@ -54995,7 +55213,7 @@ describe('[MSC] MonitorScope', () => {
       const batchCount = { n: 0 };
       const config = { pageSize, fromTime: now - 10000, toTime: now };
 
-      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, {
+      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, {
         onEvents: (events) => { batchCount.n++; allReceived.push(...events); },
       });
 
@@ -55012,7 +55230,7 @@ describe('[MSC] MonitorScope', () => {
       let receivedError = null;
       const config = { pageSize: 100, fromTime: thirtyDaysAgo };
 
-      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.MonitorScope(conn, config, {
+      const ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config, {
         onEvent: () => {},
         onError: (e) => { receivedError = e; },
       });
@@ -55021,6 +55239,176 @@ describe('[MSC] MonitorScope', () => {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(receivedError, null);
       ms.stop();
     });
+  });
+});
+
+/**
+ * The live updates with the real `@pryv/monitor` Monitor and Socket update method, on a `pryv.Connection` whose
+ * reads and socket are stubbed (no network): `socket.open()` fails while `openFailures` > 0.
+ */
+function liveConnection (opts = {}) {
+  const conn = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.pryv.Connection('https://tok@live.test/');
+  const state = { openFailures: opts.openFailures ?? 0, opens: 0, sockets: [], catchUps: 0, events: opts.events ?? [] };
+  conn.api = async (calls) => calls.map(c => c.method === 'streams.get' ? { streams: [] } : { events: [] });
+  conn.get = async () => ({ streams: [] });
+  conn.getEventsStreamed = async (scope, forEach) => {
+    state.catchUps++;
+    for (const e of state.events) if (e.modified > scope.modifiedSince) forEach(e);
+    return {};
+  };
+  const handle = {
+    async open () {
+      state.opens++;
+      if (state.openFailures > 0) {
+        state.openFailures--;
+        throw new Error('socket.io: connect_error');
+      }
+      const socket = new events__WEBPACK_IMPORTED_MODULE_1__.EventEmitter();
+      socket._io = {};
+      socket.subscribe = async () => ({ ok: true });
+      socket.close = () => { socket.closed = true; };
+      state.sockets.push(socket);
+      return socket;
+    }
+  };
+  Object.defineProperty(conn, 'socket', { value: handle, configurable: true });
+  return { conn, state };
+}
+
+async function waitFor (check, what, timeoutMs = 2000) {
+  const end = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > end) throw new Error('timed out waiting for ' + what);
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+}
+
+describe('[MSL] MonitorScope live updates: the socket is checked, opened again on failure, its state surfaced', function () {
+  this.timeout(5000);
+  const now = Date.now() / 1000;
+  const config = (o = {}) => ({ pageSize: 100, fromTime: now - 86400, liveRetryMs: 10, liveRetryMaxMs: 40, ...o });
+  let ms = null;
+  afterEach(() => { ms?.stop(); ms = null; });
+
+  function track () {
+    const states = [];
+    const errors = [];
+    return {
+      states,
+      errors,
+      callbacks: {
+        onEvent: () => {},
+        onError: (e) => errors.push(e),
+        onLiveState: (s, e) => states.push(e != null ? s + ':' + e.message : s)
+      }
+    };
+  }
+
+  it('[MSL1] a socket that opens: live', async () => {
+    const { conn, state } = liveConnection();
+    const t = track();
+    ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config(), t.callbacks);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'idle');
+    await ms.start();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'live');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(t.states, ['connecting', 'live']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.opens, 1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(t.errors, []);
+    ms.stop();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'stopped');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.sockets[0].closed, true);
+  });
+
+  it('[MSL2] a socket that did not open (start() resolved anyway): retrying with the error, then live once it opens, with a catch-up read', async () => {
+    const { conn, state } = liveConnection({ openFailures: 2 });
+    const t = track();
+    ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config(), t.callbacks);
+    await ms.start();
+    // start() resolves (the live updates are not part of its contract) but says it is not live
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'retrying');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(t.errors[0].message, 'socket.io: connect_error'); // still reported to onError
+    const catchUpsBefore = state.catchUps;
+    state.events.push({ id: 'late', time: now, modified: now + 1 });
+    await waitFor(() => ms.liveState === 'live', 'live');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.opens, 3);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(t.states, [
+      'connecting', 'retrying:socket.io: connect_error',
+      'connecting', 'retrying:socket.io: connect_error',
+      'connecting', 'live'
+    ]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(state.catchUps > catchUpsBefore, 'each opening reads what changed meanwhile');
+  });
+
+  it('[MSL3] the wait doubles up to liveRetryMaxMs, and is reset once live', async () => {
+    const { conn, state } = liveConnection({ openFailures: 4 });
+    const at = [];
+    ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config(), { onEvent: () => {}, onLiveState: (s) => at.push([s, Date.now()]) });
+    await ms.start();
+    await waitFor(() => ms.liveState === 'live', 'live');
+    const waits = [];
+    for (let i = 0; i < at.length - 1; i++) {
+      if (at[i][0] === 'retrying') waits.push(at[i + 1][1] - at[i][1]);
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(waits.length, 4);
+    // lower bounds only (timers may fire late): 10, 20, 40, 40 (capped)
+    for (const [i, min] of [10, 20, 40, 40].entries()) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(waits[i] >= min - 2, `wait ${i}: ${waits[i]} ms < ${min}`);
+    // reset once live: a later failure waits liveRetryMs again
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.retryDelayMs, 10);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.opens, 5);
+  });
+
+  it('[MSL4] a transport that gives up once live: retrying, then live again on a new socket', async () => {
+    const { conn, state } = liveConnection();
+    const t = track();
+    ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config(), t.callbacks);
+    await ms.start();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'live');
+    // @pryv/socket.io tore its socket.io-client socket down after reconnect_failed, then emits `error`
+    state.sockets[0]._io = null;
+    state.sockets[0].emit('error', new Error('socket.io: reconnect_failed'));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'retrying');
+    await waitFor(() => ms.liveState === 'live', 'live again');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.opens, 2);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(t.states, ['connecting', 'live', 'retrying:socket.io: reconnect_failed', 'connecting', 'live']);
+  });
+
+  it('[MSL5] a read error while live is reported, not a failure of the live updates', async () => {
+    const { conn, state } = liveConnection();
+    const t = track();
+    ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config(), t.callbacks);
+    await ms.start();
+    state.sockets[0].emit('error', new Error('transient'));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'live');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(t.errors.at(-1).message, 'transient');
+  });
+
+  it('[MSL6] pause() and stop() end a planned retry; resume() opens again; refresh() opens at once', async () => {
+    const { conn, state } = liveConnection({ openFailures: 1 });
+    ms = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.MonitorScope(conn, config({ liveRetryMs: 30 }), { onEvent: () => {} });
+    await ms.start();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'retrying');
+    ms.pause();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'paused');
+    await new Promise(resolve => setTimeout(resolve, 80));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.opens, 1, 'no retry while paused');
+    await ms.resume();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'live');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.opens, 2);
+
+    state.openFailures = 1;
+    await ms.refresh();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'retrying');
+    await ms.refresh(); // at once, without waiting for the retry
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'live');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.opens, 4);
+
+    state.openFailures = 1;
+    await ms.refresh();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'retrying');
+    ms.stop();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(state.opens, 5, 'no retry once stopped');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(ms.liveState, 'stopped');
   });
 });
 
@@ -56783,6 +57171,189 @@ describe('[BAU] Bridge access update — missing permission streams', function (
       }
     );
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(conn.updates.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// [BAM] ensureBridgeAccess(updateIfDifferent, addOnly) adds, never replaces (B-2026-12-11-11).
+//
+// The webapp reads her access, then asks hds-lib to bring it to "held + added". hds-lib reads
+// the access again on its own; without addOnly it set the permissions to what the webapp sent,
+// so a grant added in between (another device or app) was dropped. With addOnly the requested
+// permissions are added to what the server holds at the update.
+// ---------------------------------------------------------------------------
+describe('[BAM] Bridge access update — add only', function () {
+  let pryv;
+
+  before(async function () {
+    const HDSLib = await Promise.resolve(/*! import() */).then(__webpack_require__.t.bind(__webpack_require__, /*! ../ts/index.ts */ "./ts/index.ts", 19));
+    await HDSLib.initHDSModel();
+    ({ pryv } = await Promise.resolve(/*! import() */).then(__webpack_require__.t.bind(__webpack_require__, /*! ../ts/patchedPryv.ts */ "./ts/patchedPryv.ts", 19)));
+  });
+
+  /**
+   * Connection stub holding one access whose permissions live "on the server": `server.permissions`
+   * is what `accesses.get` answers now. `onUpdate(n)` may throw (n = 0 for the first update).
+   */
+  function fakeConnection ({ permissions, existingStreams = [], onUpdate = null }) {
+    const server = { permissions };
+    const updates = [];
+    return {
+      server,
+      updates,
+      async apiOne (method) {
+        if (method === 'accesses.get') {
+          return [{ id: 'acc-1', name: 'bridge-x', apiEndpoint: 'https://tok@user.example.com/', permissions: server.permissions.map((p) => ({ ...p })) }];
+        }
+        if (method === 'streams.get') return existingStreams.map((id) => ({ id, children: [] }));
+        throw new Error('unexpected apiOne: ' + method);
+      },
+      async api (calls) {
+        return calls.map((c) => ({ stream: { id: c.params.id } }));
+      },
+      async updateAccess (id, update) {
+        if (onUpdate != null) onUpdate(updates.length, server);
+        updates.push({ id, update });
+        server.permissions = update.permissions;
+        return { id: id + ':1', apiEndpoint: 'https://tok@user.example.com/' };
+      }
+    };
+  }
+
+  const sorted = (perms) => [...perms].sort((a, b) => `${a.streamId ?? a.feature}`.localeCompare(`${b.streamId ?? b.feature}`));
+
+  it('[BAM01] a grant added elsewhere after the caller read the access is kept', async () => {
+    // the caller read [app-x]; since then another device added app-y
+    const conn = fakeConnection({
+      permissions: [{ streamId: 'app-x', level: 'manage' }, { streamId: 'app-y', level: 'read' }],
+      existingStreams: ['app-x', 'app-y', 'app-z']
+    });
+    const res = await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(conn, {
+      name: 'bridge-x',
+      permissions: [{ streamId: 'app-x', level: 'manage' }, { streamId: 'app-z', level: 'contribute' }],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.updated, true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(conn.updates.length, 1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(sorted(conn.updates[0].update.permissions), [
+      { streamId: 'app-x', level: 'manage' },
+      { streamId: 'app-y', level: 'read' },
+      { streamId: 'app-z', level: 'contribute' }
+    ]);
+  });
+
+  it('[BAM02] the requested permission is added, defaultName stripped; a held feature passes through', async () => {
+    const conn = fakeConnection({
+      permissions: [{ streamId: 'app-x', level: 'manage' }, { feature: 'selfRevoke', setting: 'forbidden' }],
+      existingStreams: ['app-x', 'app-z']
+    });
+    await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(conn, {
+      name: 'bridge-x',
+      permissions: [{ streamId: 'app-z', level: 'read', defaultName: 'Z' }],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(sorted(conn.updates[0].update.permissions), [
+      { streamId: 'app-x', level: 'manage' },
+      { streamId: 'app-z', level: 'read' },
+      { feature: 'selfRevoke', setting: 'forbidden' }
+    ]);
+  });
+
+  it('[BAM03] nothing changes: no update, also when less than held is asked', async () => {
+    const held = [{ streamId: 'app-x', level: 'manage' }, { streamId: 'app-y', level: 'read' }];
+    const conn = fakeConnection({ permissions: held, existingStreams: ['app-x', 'app-y'] });
+    const same = await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(conn, { name: 'bridge-x', permissions: held, updateIfDifferent: true, addOnly: true });
+    const less = await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(conn, { name: 'bridge-x', permissions: [{ streamId: 'app-x', level: 'read' }], updateIfDifferent: true, addOnly: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(same.updated, false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(less.updated, false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(conn.updates.length, 0);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(same.accessId, 'acc-1');
+  });
+
+  it('[BAM04] a stream in both gets the higher level, never a lower one', async () => {
+    const conn = fakeConnection({
+      permissions: [
+        { streamId: 'app-a', level: 'read' },
+        { streamId: 'app-b', level: 'manage' },
+        { streamId: 'app-c', level: 'create-only' },
+        { streamId: 'app-d', level: 'read' }
+      ],
+      existingStreams: ['app-a', 'app-b', 'app-c', 'app-d']
+    });
+    await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(conn, {
+      name: 'bridge-x',
+      permissions: [
+        { streamId: 'app-a', level: 'contribute' },
+        { streamId: 'app-b', level: 'read' },
+        { streamId: 'app-c', level: 'read' },
+        { streamId: 'app-d', level: 'create-only' }
+      ],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(sorted(conn.updates[0].update.permissions), [
+      { streamId: 'app-a', level: 'contribute' },
+      { streamId: 'app-b', level: 'manage' },
+      { streamId: 'app-c', level: 'contribute' },
+      { streamId: 'app-d', level: 'contribute' }
+    ]);
+  });
+
+  it('[BAM05] a child stream already allowed through `*` or a model ancestor is not added (it would override the parent)', async () => {
+    const conn = fakeConnection({ permissions: [{ streamId: 'body', level: 'manage' }], existingStreams: ['body', 'body-weight'] });
+    const res = await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(conn, {
+      name: 'bridge-x',
+      permissions: [{ streamId: 'body-weight', level: 'read' }],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.updated, false);
+    const star = fakeConnection({ permissions: [{ streamId: '*', level: 'contribute' }], existingStreams: ['app-x'] });
+    await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(star, { name: 'bridge-x', permissions: [{ streamId: 'app-x', level: 'contribute' }], updateIfDifferent: true, addOnly: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(star.updates.length, 0);
+    // asking more than the parent allows is added
+    const more = fakeConnection({ permissions: [{ streamId: 'body', level: 'read' }], existingStreams: ['body', 'body-weight'] });
+    await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(more, { name: 'bridge-x', permissions: [{ streamId: 'body-weight', level: 'manage' }], updateIfDifferent: true, addOnly: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(sorted(more.updates[0].update.permissions), [
+      { streamId: 'body', level: 'read' },
+      { streamId: 'body-weight', level: 'manage' }
+    ]);
+  });
+
+  it('[BAM06] a stale access id: the retry adds to what the server holds then, the grant written meanwhile included', async () => {
+    const conn = fakeConnection({
+      permissions: [{ streamId: 'app-x', level: 'manage' }],
+      existingStreams: ['app-x', 'app-y', 'app-z'],
+      onUpdate: (n, server) => {
+        if (n > 0 || server.raced) return;
+        server.raced = true;
+        server.permissions = [...server.permissions, { streamId: 'app-y', level: 'read' }];
+        throw new pryv.StaleAccessIdError('stale', { provided: 'acc-1' });
+      }
+    });
+    const res = await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(conn, {
+      name: 'bridge-x',
+      permissions: [{ streamId: 'app-z', level: 'read' }],
+      updateIfDifferent: true,
+      addOnly: true
+    });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.updated, true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(sorted(conn.server.permissions), [
+      { streamId: 'app-x', level: 'manage' },
+      { streamId: 'app-y', level: 'read' },
+      { streamId: 'app-z', level: 'read' }
+    ]);
+  });
+
+  it('[BAM07] without addOnly the access is set to exactly the permissions given (how a caller removes a grant)', async () => {
+    const conn = fakeConnection({
+      permissions: [{ streamId: 'app-x', level: 'manage' }, { streamId: 'app-y', level: 'read' }],
+      existingStreams: ['app-x', 'app-y']
+    });
+    await (0,_ts_appTemplates_bridgeAccess_ts__WEBPACK_IMPORTED_MODULE_1__.ensureBridgeAccess)(conn, { name: 'bridge-x', permissions: [{ streamId: 'app-x', level: 'read' }], updateIfDifferent: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.updates[0].update.permissions, [{ streamId: 'app-x', level: 'read' }]);
   });
 });
 
@@ -63063,16 +63634,38 @@ describe('[CMQT] coded-medication questionnaire template', function () {
 "use strict";
 __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
-/* harmony import */ var _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/appTemplates/connectors.ts */ "./ts/appTemplates/connectors.ts");
-/* harmony import */ var _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/appTemplates/hookExecutor.ts */ "./ts/appTemplates/hookExecutor.ts");
-/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
-/* harmony import */ var _ts_appTemplates_offerStreams_ts__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! ../ts/appTemplates/offerStreams.ts */ "./ts/appTemplates/offerStreams.ts");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
 /* eslint-disable no-template-curly-in-string */
 
 
 
-
-
+const {
+  connectorCmcAppCode,
+  connectorIdFromCmcAppCode,
+  findConnectorAccesses,
+  connectorAccessName,
+  syncStatusLeafFor,
+  connectorAccessRefusal,
+  getOrCreateConnectorAccess,
+  disconnectedStatusContent,
+  markConnectorDisconnected,
+  CONNECTOR_STATUS_TYPE,
+  CONNECTOR_ACCESS_EXPIRE_AFTER,
+  CONNECTOR_ACCESS_REUSE_MIN_SECONDS,
+  expand,
+  executeHook,
+  executeDisconnect,
+  userApiUrlOf,
+  hookVars,
+  HOOK_CAPABILITIES,
+  HOOK_NETWORK_ERROR_CODE,
+  DISCONNECT_TIMEOUT_MS,
+  UnresolvedVariableError,
+  HookInitiateError,
+  HookOpenUrlError,
+  offerStreamsToCreate,
+  offerStreamsToApiCalls
+} = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.appTemplates;
 
 const NOW = 1_800_000_000;
 
@@ -63093,17 +63686,17 @@ function fakeConnection (handler) {
 
 describe('[CONN] connectors: matching rule', function () {
   it('[CN01] maps catalogue ids and CMC app codes both ways', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorCmcAppCode)('bridge-mira'), 'hds-bridge-mira');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorCmcAppCode)('hds-webapp'), null);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorIdFromCmcAppCode)('hds-bridge-mira'), 'bridge-mira');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorIdFromCmcAppCode)('hds-collector'), null);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorIdFromCmcAppCode)(null), null);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessName)('bridge-mira'), 'bridge-mira-connect');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.syncStatusLeafFor)('bridge-mira'), 'sync-status-mira');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorCmcAppCode('bridge-mira'), 'hds-bridge-mira');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorCmcAppCode('hds-webapp'), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorIdFromCmcAppCode('hds-bridge-mira'), 'bridge-mira');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorIdFromCmcAppCode('hds-collector'), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorIdFromCmcAppCode(null), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorAccessName('bridge-mira'), 'bridge-mira-connect');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(syncStatusLeafFor('bridge-mira'), 'sync-status-mira');
   });
 
   it('[CN02b] a plain-access connector\'s access is `shared` (created without a type): it matches; personal never does', () => {
-    const found = (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.findConnectorAccesses)([
+    const found = findConnectorAccesses([
       { id: 's1', type: 'shared', name: 'bridge-tempdrop', created: 10 },
       { id: 'p1', type: 'personal', name: 'bridge-tempdrop', created: 20 },
       { id: 's2', type: 'shared', name: 'bridge-tempdrop-connect', created: 30 }
@@ -63126,10 +63719,10 @@ describe('[CONN] connectors: matching rule', function () {
       // a counterparty access is never a legacy match, whatever its name
       { id: 'l4', type: 'app', name: 'bridge-mira', clientData: { cmc: { role: 'counterparty', appCode: 'hds-collector' } } }
     ];
-    const found = (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.findConnectorAccesses)(accesses, 'bridge-mira', NOW);
+    const found = findConnectorAccesses(accesses, 'bridge-mira', NOW);
     // l2: bridge accesses are created without a type, so the core makes them `shared` (2.9.1)
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(found.map(f => [f.access.id, f.kind]), [['a2', 'cmc'], ['l1', 'legacy'], ['a1', 'cmc'], ['l2', 'legacy']]);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.findConnectorAccesses)(accesses, 'bridge-tempdrop', NOW), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(findConnectorAccesses(accesses, 'bridge-tempdrop', NOW), []);
   });
 });
 
@@ -63140,20 +63733,20 @@ describe('[CONA] connectors: connector access', function () {
   const exactPerms = [{ streamId: LEAF, level: 'read' }];
 
   it('[CA01] refuses anything but exactly read on the leaf (core-injected entries ignored), expiring with time left', () => {
-    const ok = { id: 'x', type: 'app', expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER, permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }, { feature: 'selfRevoke', setting: 'forbidden' }] };
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)(ok, LEAF, NOW), null);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, type: 'shared' }, LEAF, NOW), /type is shared/);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: NOW - 1 }, LEAF, NOW), 'expired');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, permissions: [{ streamId: LEAF, level: 'manage' }] }, LEAF, NOW), /not exactly read/);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: null }, LEAF, NOW), 'never expires');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_REUSE_MIN_SECONDS - 1 }, LEAF, NOW), /expires in less than/);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...ok, expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_REUSE_MIN_SECONDS }, LEAF, NOW), null);
+    const ok = { id: 'x', type: 'app', expires: NOW + CONNECTOR_ACCESS_EXPIRE_AFTER, permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }, { feature: 'selfRevoke', setting: 'forbidden' }] };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorAccessRefusal(ok, LEAF, NOW), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match(connectorAccessRefusal({ ...ok, type: 'shared' }, LEAF, NOW), /type is shared/);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorAccessRefusal({ ...ok, expires: NOW - 1 }, LEAF, NOW), 'expired');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match(connectorAccessRefusal({ ...ok, permissions: [{ streamId: LEAF, level: 'manage' }] }, LEAF, NOW), /not exactly read/);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorAccessRefusal({ ...ok, expires: null }, LEAF, NOW), 'never expires');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match(connectorAccessRefusal({ ...ok, expires: NOW + CONNECTOR_ACCESS_REUSE_MIN_SECONDS - 1 }, LEAF, NOW), /expires in less than/);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorAccessRefusal({ ...ok, expires: NOW + CONNECTOR_ACCESS_REUSE_MIN_SECONDS }, LEAF, NOW), null);
   });
 
   it('[CA01b] an updated access (`<id>:<serial>`) still has its own audit stream, named by the base id, ignored', () => {
-    const updated = { id: 'x:3', type: 'app', expires: NOW + _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER, permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }] };
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)(updated, LEAF, NOW), null);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.connectorAccessRefusal)({ ...updated, permissions: [...updated.permissions, { streamId: ':_audit:access-y', level: 'read' }] }, LEAF, NOW), /not exactly read/);
+    const updated = { id: 'x:3', type: 'app', expires: NOW + CONNECTOR_ACCESS_EXPIRE_AFTER, permissions: [{ streamId: LEAF, level: 'read' }, { streamId: ':_system:account', level: 'none' }, { streamId: ':_audit:access-x', level: 'read' }] };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(connectorAccessRefusal(updated, LEAF, NOW), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match(connectorAccessRefusal({ ...updated, permissions: [...updated.permissions, { streamId: ':_audit:access-y', level: 'read' }] }, LEAF, NOW), /not exactly read/);
   });
 
   it('[CA02] reuses an exact access, never a broader one, and creates beside a refused one', async () => {
@@ -63165,27 +63758,27 @@ describe('[CONA] connectors: connector access', function () {
       if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
       throw new Error('unexpected ' + method);
     });
-    const endpoint = await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF);
+    const endpoint = await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(endpoint, 'https://fresh@alice.core.test/');
     const create = conn.calls.find(c => c.method === 'accesses.create');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match(create.params.name, /^bridge-mira-connect-[0-9a-f]{4}$/);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(create.params.permissions, exactPerms);
 
     accesses.push({ id: 'e', type: 'app', name: 'bridge-mira-connect-00ff', apiEndpoint: 'https://exact@alice.core.test/', expires: nowSeconds() + 3000, permissions: exactPerms });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://exact@alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://exact@alice.core.test/');
   });
 
   it('[CA03] a new access carries expireAfter (one hour), read with expired ones listed', async () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER, 3600);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(CONNECTOR_ACCESS_EXPIRE_AFTER, 3600);
     const conn = fakeConnection((method, params) => {
       if (method === 'accesses.get') return { accesses: [] };
       if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
       throw new Error('unexpected ' + method);
     });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls, [
       { method: 'accesses.get', params: { includeExpired: true } },
-      { method: 'accesses.create', params: { type: 'app', name: 'bridge-mira-connect', permissions: exactPerms, expireAfter: _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER } }
+      { method: 'accesses.create', params: { type: 'app', name: 'bridge-mira-connect', permissions: exactPerms, expireAfter: CONNECTOR_ACCESS_EXPIRE_AFTER } }
     ]);
   });
 
@@ -63205,11 +63798,11 @@ describe('[CONA] connectors: connector access', function () {
       if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
       throw new Error('unexpected ' + method);
     });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls.filter(c => c.method === 'accesses.delete').map(c => c.params.id), ['old', 'legacy', 'ending', 'gone']);
     const create = conn.calls.find(c => c.method === 'accesses.create');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(create.params.name, 'bridge-mira-connect');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(create.params.expireAfter, _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_ACCESS_EXPIRE_AFTER);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(create.params.expireAfter, CONNECTOR_ACCESS_EXPIRE_AFTER);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(conn.calls.at(-1).method, 'accesses.create');
   });
 
@@ -63224,7 +63817,7 @@ describe('[CONA] connectors: connector access', function () {
       if (method === 'accesses.create') return { access: { id: 'n', name: params.name, token: 'fresh' } };
       throw new Error('unexpected ' + method);
     });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://fresh@alice.core.test/');
     const create = conn.calls.find(c => c.method === 'accesses.create');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls.filter(c => c.method === 'accesses.delete').map(c => c.params.id), ['refused', 'unknown']);
     // the refused one still holds the bare name
@@ -63239,7 +63832,7 @@ describe('[CONA] connectors: connector access', function () {
       if (method === 'accesses.get') return { accesses };
       throw new Error('unexpected ' + method);
     });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.getOrCreateConnectorAccess)(conn, 'bridge-mira', LEAF), 'https://valid@alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await getOrCreateConnectorAccess(conn, 'bridge-mira', LEAF), 'https://valid@alice.core.test/');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls.map(c => c.method), ['accesses.get']);
   });
 });
@@ -63248,9 +63841,9 @@ describe('[CONS] connectors: disconnected status', function () {
   const LEAF = 'sync-status-mira';
 
   it('[CS01] carries the schema fields only', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.disconnectedStatusContent)(null), { status: 'disconnected' });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.disconnectedStatusContent)({ status: 'bogus', connectedAt: 1 }), { status: 'disconnected' });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.disconnectedStatusContent)({
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(disconnectedStatusContent(null), { status: 'disconnected' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(disconnectedStatusContent({ status: 'bogus', connectedAt: 1 }), { status: 'disconnected' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(disconnectedStatusContent({
       status: 'active',
       connectedAt: 1.5,
       lastRunAt: 2,
@@ -63266,20 +63859,20 @@ describe('[CONS] connectors: disconnected status', function () {
       if (method === 'events.get') return { events: [{ id: 'e2', content: { status: 'active', connectedAt: 7 } }, { id: 'e1', content: {} }] };
       return {};
     });
-    const content = await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.markConnectorDisconnected)(conn, LEAF);
+    const content = await markConnectorDisconnected(conn, LEAF);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(content, { status: 'disconnected', connectedAt: 7 });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls[0].params, { streams: [LEAF], types: [_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_STATUS_TYPE], limit: 10 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls[0].params, { streams: [LEAF], types: [CONNECTOR_STATUS_TYPE], limit: 10 });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls[1], { method: 'events.update', params: { id: 'e2', update: { content } } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls[2], { method: 'events.delete', params: { id: 'e1' } });
   });
 
   it('[CS03] creates the event when there is none, and throws on an API error', async () => {
     const conn = fakeConnection((method) => (method === 'events.get' ? { events: [] } : { event: { id: 'n' } }));
-    await (0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.markConnectorDisconnected)(conn, LEAF);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls[1], { method: 'events.create', params: { streamIds: [LEAF], type: _ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.CONNECTOR_STATUS_TYPE, content: { status: 'disconnected' } } });
+    await markConnectorDisconnected(conn, LEAF);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.calls[1], { method: 'events.create', params: { streamIds: [LEAF], type: CONNECTOR_STATUS_TYPE, content: { status: 'disconnected' } } });
 
     const failing = fakeConnection(() => ({ error: { id: 'forbidden' } }));
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_connectors_ts__WEBPACK_IMPORTED_MODULE_1__.markConnectorDisconnected)(failing, LEAF), (e) => e.id === 'forbidden');
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(markConnectorDisconnected(failing, LEAF), (e) => e.id === 'forbidden');
   });
 });
 
@@ -63308,21 +63901,21 @@ describe('[CONH] connectors: hook executor', function () {
   afterEach(() => { globalThis.fetch = realFetch; });
 
   it('[CH01] expand substitutes variables and names an unknown one', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.expand)('${a}/${b}', { a: 'x', b: 'y' }), 'x/y');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.expand)('${nope}', {}), (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.UnresolvedVariableError && e.variable === 'nope');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(expand('${a}/${b}', { a: 'x', b: 'y' }), 'x/y');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => expand('${nope}', {}), (e) => e instanceof UnresolvedVariableError && e.variable === 'nope');
   });
 
   it('[CH02] embeds with expanded params, or redirects when not embeddable', async () => {
-    const embedded = await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(embedHook, ctx());
+    const embedded = await executeHook(embedHook, ctx());
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(embedded.mode, 'iframe');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(embedded.allowedOrigin, 'https://files.test');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(new URL(embedded.finalUrl).searchParams.get('apiEndpoint'), API_ENDPOINT);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(embedHook, ctx({ embeddable: false }))).mode, 'redirect');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((await executeHook(embedHook, ctx({ embeddable: false }))).mode, 'redirect');
   });
 
   it('[CH03] runs initiate (auth + expanded body) and opens the returned URL', async () => {
     stubFetch(() => new Response(JSON.stringify({ openUrl: 'https://partner.test/oauth?x=1' }), { status: 200 }));
-    const res = await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx());
+    const res = await executeHook(miraHook, ctx());
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].url, 'https://bridge.test/mira/initiate');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].init.headers.Authorization, 'ApiEndpoint ' + API_ENDPOINT);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(JSON.parse(fetched[0].init.body), { returnUrl: RETURN_URL, fixed: 1 });
@@ -63332,56 +63925,56 @@ describe('[CONH] connectors: hook executor', function () {
 
   it('[CH04] resync mode runs the resync initiate', async () => {
     stubFetch(() => new Response(JSON.stringify({ openUrl: 'https://partner.test/re' }), { status: 200 }));
-    const res = await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx({ mode: 'resync' }));
+    const res = await executeHook(miraHook, ctx({ mode: 'resync' }));
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].url, 'https://bridge.test/mira/resync');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.finalUrl, 'https://partner.test/re');
   });
 
   it('[CH05] initiate failures are HookInitiateError', async () => {
     stubFetch(() => new Response('boom', { status: 500 }));
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx()), _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HookInitiateError);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(miraHook, ctx()), HookInitiateError);
     stubFetch(() => { throw new Error('connect refused'); });
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx()), (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HookInitiateError && /connect refused/.test(e.reason));
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(miraHook, ctx()), (e) => e instanceof HookInitiateError && /connect refused/.test(e.reason));
     stubFetch(() => new Response(JSON.stringify({ other: 1 }), { status: 200 }));
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx()), /openUrl missing/);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(miraHook, ctx()), /openUrl missing/);
   });
 
   it('[CH07] the URL to open is https only (http when allowed), never javascript: or data:, and the error never names the URL', async () => {
     for (const openUrl of ['javascript:alert(document.domain)', 'data:text/html,<script>1</script>', 'ftp://bridge.test/x']) {
       stubFetch(() => new Response(JSON.stringify({ openUrl }), { status: 200 }));
-      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx({ allowHttp: true })), (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HookOpenUrlError && !e.message.includes(openUrl));
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(miraHook, ctx({ allowHttp: true })), (e) => e instanceof HookOpenUrlError && !e.message.includes(openUrl));
     }
     const httpHook = { open: { url: 'http://localhost:4000/connect', embed: true, params: { apiEndpoint: '${apiEndpoint}' } } };
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(httpHook, ctx()), (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HookOpenUrlError && e.protocol === 'http:' && !e.message.includes('token-abc'));
-    const allowed = await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(httpHook, ctx({ allowHttp: true }));
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(httpHook, ctx()), (e) => e instanceof HookOpenUrlError && e.protocol === 'http:' && !e.message.includes('token-abc'));
+    const allowed = await executeHook(httpHook, ctx({ allowHttp: true }));
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(allowed.allowedOrigin, 'http://localhost:4000');
     stubFetch(() => new Response(JSON.stringify({ openUrl: 'not a url token-abc' }), { status: 200 }));
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx()), (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HookOpenUrlError && e.protocol === 'none' && !e.message.includes('token-abc'));
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(miraHook, ctx()), (e) => e instanceof HookOpenUrlError && e.protocol === 'none' && !e.message.includes('token-abc'));
   });
 
   it('[CH06] disconnect is best-effort: posts with auth, swallows HTTP and network errors, no-op without a step', async () => {
     stubFetch(() => new Response('', { status: 503 }));
-    await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx());
+    await executeDisconnect(miraHook, ctx());
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].url, 'https://bridge.test/mira/revoke');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].init.method, 'POST');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].init.headers.Authorization, 'ApiEndpoint ' + API_ENDPOINT);
     stubFetch(() => { throw new Error('down'); });
-    await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx());
+    await executeDisconnect(miraHook, ctx());
     stubFetch(() => { throw new Error('must not be called'); });
-    await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(embedHook, ctx());
+    await executeDisconnect(embedHook, ctx());
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched.length, 0);
   });
 
   it('[CH08] userApiUrlOf: the account URL without the token (subdomain and dnsLess), query and hash dropped, trailing slash', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)(API_ENDPOINT), 'https://alice.core.test/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://alice.core.test/'), 'https://alice.core.test/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://tok@alice.api.datasafe.dev'), 'https://alice.api.datasafe.dev/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://ckabc123@demo.datasafe.dev/alice/'), 'https://demo.datasafe.dev/alice/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://ckabc123@demo.datasafe.dev/alice'), 'https://demo.datasafe.dev/alice/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://tok@alice.core.test:8443/?auth=tok#frag'), 'https://alice.core.test:8443/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf(API_ENDPOINT), 'https://alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://alice.core.test/'), 'https://alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://tok@alice.api.datasafe.dev'), 'https://alice.api.datasafe.dev/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://ckabc123@demo.datasafe.dev/alice/'), 'https://demo.datasafe.dev/alice/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://ckabc123@demo.datasafe.dev/alice'), 'https://demo.datasafe.dev/alice/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://tok@alice.core.test:8443/?auth=tok#frag'), 'https://alice.core.test:8443/');
     // tokens with the odd characters Pryv allows in a token, a `:` (read as a password) and an `@` (two `@`)
     for (const token of ["c!$&'()*+,;=._~-x", 'tok:secret', 'to@ken']) {
-      const out = (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)(`https://${token}@alice.core.test/`);
+      const out = userApiUrlOf(`https://${token}@alice.core.test/`);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(out, 'https://alice.core.test/', token);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!out.includes('tok') && !out.includes('secret') && !out.includes('@'), token);
     }
@@ -63401,38 +63994,38 @@ describe('[CONH] connectors: hook executor', function () {
       ['https://tok@evil.test\\@alice.core.test/', 'evil']
     ];
     for (const [bad, secret] of cases) {
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)(bad), (e) => e instanceof TypeError && e.message.startsWith('userApiUrlOf: ') && !e.message.includes(secret), bad);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => userApiUrlOf(bad), (e) => e instanceof TypeError && e.message.startsWith('userApiUrlOf: ') && !e.message.includes(secret), bad);
     }
   });
 
   it('[CH14] userApiUrlOf pins: the parser resolves `..`, drops a default port, writes an IDN host in punycode', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://tok@demo.datasafe.dev/alice/../bob/'), 'https://demo.datasafe.dev/bob/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://tok@demo.datasafe.dev/alice/%2e%2e/bob'), 'https://demo.datasafe.dev/bob/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://tok@alice.core.test:443/'), 'https://alice.core.test/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('http://tok@alice.core.test:80/'), 'http://alice.core.test/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://tok@alice.core.test:4443/'), 'https://alice.core.test:4443/');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.userApiUrlOf)('https://tok@bücher.example/'), 'https://xn--bcher-kva.example/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://tok@demo.datasafe.dev/alice/../bob/'), 'https://demo.datasafe.dev/bob/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://tok@demo.datasafe.dev/alice/%2e%2e/bob'), 'https://demo.datasafe.dev/bob/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://tok@alice.core.test:443/'), 'https://alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('http://tok@alice.core.test:80/'), 'http://alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://tok@alice.core.test:4443/'), 'https://alice.core.test:4443/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(userApiUrlOf('https://tok@bücher.example/'), 'https://xn--bcher-kva.example/');
   });
 
   it('[CH15] hookVars: the library variable set for apps that expand a template themselves; extra cannot override it', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.hookVars)(API_ENDPOINT, { returnUrl: RETURN_URL }),
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(hookVars(API_ENDPOINT, { returnUrl: RETURN_URL }),
       { returnUrl: RETURN_URL, apiEndpoint: API_ENDPOINT, userApiUrl: 'https://alice.core.test/' });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.hookVars)(API_ENDPOINT, { apiEndpoint: 'x', userApiUrl: 'https://evil.test/' }),
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(hookVars(API_ENDPOINT, { apiEndpoint: 'x', userApiUrl: 'https://evil.test/' }),
       { apiEndpoint: API_ENDPOINT, userApiUrl: 'https://alice.core.test/' });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.hookVars)('not a url', { userApiUrl: 'https://evil.test/' }), { apiEndpoint: 'not a url' });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.expand)('${userApiUrl}ehr/lastSync', (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.hookVars)('https://tok@demo.datasafe.dev/alice')), 'https://demo.datasafe.dev/alice/ehr/lastSync');
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.appTemplates.hookVars, _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.hookVars);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(hookVars('not a url', { userApiUrl: 'https://evil.test/' }), { apiEndpoint: 'not a url' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(expand('${userApiUrl}ehr/lastSync', hookVars('https://tok@demo.datasafe.dev/alice')), 'https://demo.datasafe.dev/alice/ehr/lastSync');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.appTemplates.hookVars, hookVars);
   });
 
   it('[CH16] expand reads own variables only, never a prototype member', () => {
     for (const name of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'valueOf']) {
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.expand)('${' + name + '}', {}), (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.UnresolvedVariableError && e.variable === name, name);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.expand)('${' + name + '}', (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.hookVars)(API_ENDPOINT)), _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.UnresolvedVariableError, name);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => expand('${' + name + '}', {}), (e) => e instanceof UnresolvedVariableError && e.variable === name, name);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => expand('${' + name + '}', hookVars(API_ENDPOINT)), UnresolvedVariableError, name);
     }
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.expand)('${constructor}', { constructor: 'own' }), 'own');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(expand('${constructor}', { constructor: 'own' }), 'own');
     // a non-string own value is not coerced (the declared type is Record<string, string>)
     for (const value of [5, null, { a: 1 }, ['x'], true]) {
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.expand)('${v}', { v: value }), (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.UnresolvedVariableError && e.variable === 'v', JSON.stringify(value));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => expand('${v}', { v: value }), (e) => e instanceof UnresolvedVariableError && e.variable === 'v', JSON.stringify(value));
     }
   });
 
@@ -63443,27 +64036,27 @@ describe('[CONH] connectors: hook executor', function () {
       disconnect: { url: '${userApiUrl}adapter/ehr/revoke', auth: 'Bearer ${userApiUrl}' }
     };
     stubFetch(() => new Response(JSON.stringify({ openUrl: 'https://auth-us.test/adapter/ehr/pick' }), { status: 200 }));
-    const res = await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(hook, ctx({ apiEndpoint: 'https://tok@demo.datasafe.dev/alice/' }));
+    const res = await executeHook(hook, ctx({ apiEndpoint: 'https://tok@demo.datasafe.dev/alice/' }));
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].url, 'https://demo.datasafe.dev/alice/adapter/ehr/initiate');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].init.headers.Authorization, 'ApiEndpoint https://tok@demo.datasafe.dev/alice/');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(JSON.parse(fetched[0].init.body), { base: 'https://demo.datasafe.dev/alice/' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(new URL(res.finalUrl).searchParams.get('account'), 'https://demo.datasafe.dev/alice/');
     stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
-    await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(hook, ctx());
+    await executeDisconnect(hook, ctx());
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].url, 'https://alice.core.test/adapter/ehr/revoke');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].init.headers.Authorization, 'Bearer https://alice.core.test/');
     // an apiEndpoint that gives no userApiUrl: unresolved where used, untouched elsewhere
     stubFetch(() => { throw new Error('must not be called'); });
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(hook, ctx({ apiEndpoint: 'https://evil.test/x@alice.core.test/' })),
-      (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.UnresolvedVariableError && e.variable === 'userApiUrl' && !e.message.includes('evil'));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(embedHook, ctx({ apiEndpoint: 'not a url' }))).mode, 'iframe');
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(hook, ctx({ apiEndpoint: 'https://evil.test/x@alice.core.test/' })),
+      (e) => e instanceof UnresolvedVariableError && e.variable === 'userApiUrl' && !e.message.includes('evil'));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((await executeHook(embedHook, ctx({ apiEndpoint: 'not a url' }))).mode, 'iframe');
   });
 
   it('[CH11] the hookUserApiUrl capability is advertised, from the package entry too', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HOOK_CAPABILITIES.hookUserApiUrl, true);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(Object.isFrozen(_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HOOK_CAPABILITIES));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.appTemplates.HOOK_CAPABILITIES.hookUserApiUrl, true);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.appTemplates.userApiUrlOf(API_ENDPOINT), 'https://alice.core.test/');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(HOOK_CAPABILITIES.hookUserApiUrl, true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(Object.isFrozen(HOOK_CAPABILITIES));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.appTemplates.HOOK_CAPABILITIES.hookUserApiUrl, true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.appTemplates.userApiUrlOf(API_ENDPOINT), 'https://alice.core.test/');
   });
 
   it('[CH12] a non-OK initiate keeps the server error id (bridge errorObject.id, core error.id, code) and the status, never the message', async () => {
@@ -63478,8 +64071,8 @@ describe('[CONH] connectors: hook executor', function () {
     ];
     for (const [status, body, code] of cases) {
       stubFetch(() => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status }));
-      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx()), (e) => {
-        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HookInitiateError);
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(miraHook, ctx()), (e) => {
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(e instanceof HookInitiateError);
         _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(e.status, status);
         _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(e.code, code, JSON.stringify(body));
         _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(!/Message|Maintenance|Unknown|Page/.test(e.message), e.message);
@@ -63487,28 +64080,28 @@ describe('[CONH] connectors: hook executor', function () {
       });
     }
     stubFetch(() => { throw new TypeError('Failed to fetch'); });
-    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx()), (e) => e instanceof _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HookInitiateError && e.code === 'network' && e.code === _ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.HOOK_NETWORK_ERROR_CODE && e.status === undefined);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(miraHook, ctx()), (e) => e instanceof HookInitiateError && e.code === 'network' && e.code === HOOK_NETWORK_ERROR_CODE && e.status === undefined);
   });
 
   it('[CH13] executeDisconnect returns what the partner answered (revoked, error id, status) and never throws', async () => {
     stubFetch(() => new Response(JSON.stringify({ revoked: true, connections: 1 }), { status: 200 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: true, status: 200, revoked: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: true });
     stubFetch(() => new Response(JSON.stringify({ revoked: false, error: 'ehr-revocation-pending', connections: 1, failed: 1 }), { status: 200 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: true, status: 200, revoked: false, code: 'ehr-revocation-pending' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: false, code: 'ehr-revocation-pending' });
     stubFetch(() => new Response('', { status: 200 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: true, status: 200 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
     stubFetch(() => new Response(JSON.stringify({ error: 'internal', errorObject: { id: 'credential-delete-failed' } }), { status: 400 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: false, status: 400, code: 'credential-delete-failed' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 400, code: 'credential-delete-failed' });
     // on an error answer, a bare `error` string is a message, not an id
     stubFetch(() => new Response(JSON.stringify({ error: 'internal' }), { status: 500 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: false, status: 500 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 500 });
     stubFetch(() => new Response(JSON.stringify({ error: { id: 'wrong-core', message: 'x' } }), { status: 421 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: false, status: 421, code: 'wrong-core' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 421, code: 'wrong-core' });
     stubFetch(() => { throw new TypeError('Failed to fetch'); });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: false, code: 'network' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, code: 'network' });
     stubFetch(() => { throw new Error('must not be called'); });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(embedHook, ctx()), { ok: true });
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)({ ...miraHook, disconnect: { url: '${nope}' } }, ctx()), { ok: false, code: 'unresolved-variable' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(embedHook, ctx()), { ok: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect({ ...miraHook, disconnect: { url: '${nope}' } }, ctx()), { ok: false, code: 'unresolved-variable' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched.length, 0);
   });
 
@@ -63517,17 +64110,17 @@ describe('[CONH] connectors: hook executor', function () {
     const noBridge = { error: { id: 'from-core' }, code: 'from-code' };
     for (const [body, code] of [[all, 'from-bridge'], [noBridge, 'from-core'], [{ code: 'from-code', error: 'msg' }, 'from-code']]) {
       stubFetch(() => new Response(JSON.stringify(body), { status: 400 }));
-      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects((0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeHook)(miraHook, ctx()), (e) => e.code === code);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx())).code, code);
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(miraHook, ctx()), (e) => e.code === code);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((await executeDisconnect(miraHook, ctx())).code, code);
     }
     // a 2xx disconnect: the structured ids still come before a bare `error` id
     stubFetch(() => new Response(JSON.stringify({ revoked: false, error: 'bare-id', code: 'from-code' }), { status: 200 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx())).code, 'from-code');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((await executeDisconnect(miraHook, ctx())).code, 'from-code');
   });
 
   it('[CH18] executeDisconnect is bounded in time, request and answer body, and still never throws', async function () {
     this.timeout(5000);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.DISCONNECT_TIMEOUT_MS, 30_000);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(DISCONNECT_TIMEOUT_MS, 30_000);
     const onAbort = (signal, fail) => {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(signal instanceof AbortSignal, 'the request carries a signal');
       if (signal.aborted) fail(signal.reason);
@@ -63536,12 +64129,12 @@ describe('[CONH] connectors: hook executor', function () {
     // a request that never answers (as fetch does, it rejects when its signal aborts)
     stubFetch((_url, init) => new Promise((_resolve, reject) => onAbort(init.signal, reject)));
     let t0 = Date.now();
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx({ timeoutMs: 50 })), { ok: false, code: 'network' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, code: 'network' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(Date.now() - t0 < 2000);
     // an answer whose body stalls (as fetch does, the body errors when its signal aborts): unread, so no answer
     stubFetch((_url, init) => new Response(new ReadableStream({ start (c) { c.enqueue(new TextEncoder().encode('{"revoked":')); onAbort(init.signal, (r) => c.error(r)); } }), { status: 200 }));
     t0 = Date.now();
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx({ timeoutMs: 50 })), { ok: false, status: 200, code: 'network' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, status: 200, code: 'network' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(Date.now() - t0 < 2000);
   });
 
@@ -63554,7 +64147,7 @@ describe('[CONH] connectors: hook executor', function () {
       stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
       for (const [timeoutMs, expected] of [[-1, 30_000], [0, 30_000], [NaN, 30_000], [Infinity, 30_000], ['50', 30_000], [1.5, 2], [0.2, 1], [1e12, 120_000], [undefined, 30_000]]) {
         delays.length = 0;
-        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx({ timeoutMs })), { ok: true, status: 200, revoked: true }, String(timeoutMs));
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs })), { ok: true, status: 200, revoked: true }, String(timeoutMs));
         _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(delays, [expected], String(timeoutMs));
       }
     } finally {
@@ -63568,7 +64161,7 @@ describe('[CONH] connectors: hook executor', function () {
         _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(init.signal instanceof AbortSignal);
         init.signal.addEventListener('abort', () => reject(new Error('aborted')));
       }));
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx({ timeoutMs: 50 })), { ok: false, code: 'network' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: false, code: 'network' });
     } finally {
       AbortSignal.timeout = realTimeout;
     }
@@ -63577,7 +64170,7 @@ describe('[CONH] connectors: hook executor', function () {
     try {
       globalThis.AbortController = undefined;
       stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx({ timeoutMs: 50 })), { ok: true, status: 200, revoked: true });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx({ timeoutMs: 50 })), { ok: true, status: 200, revoked: true });
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].init.signal, undefined);
     } finally {
       globalThis.AbortController = realController;
@@ -63587,13 +64180,53 @@ describe('[CONH] connectors: hook executor', function () {
   it('[CH21] executeDisconnect: a body that cannot be read is no answer; an empty or non-JSON body read in full is no body', async () => {
     const unreadable = { ok: true, status: 200, text: async () => { throw new TypeError('terminated'); }, json: async () => { throw new TypeError('terminated'); } };
     stubFetch(() => unreadable);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: false, status: 200, code: 'network' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 200, code: 'network' });
     stubFetch(() => new Response('', { status: 200 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: true, status: 200 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
     stubFetch(() => new Response('OK, revoked', { status: 200 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: true, status: 200 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
     stubFetch(() => new Response('<html>bad gateway</html>', { status: 502 }));
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await (0,_ts_appTemplates_hookExecutor_ts__WEBPACK_IMPORTED_MODULE_2__.executeDisconnect)(miraHook, ctx()), { ok: false, status: 502 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 502 });
+  });
+
+  it('[CH22] the body is expanded at any depth, arrays included; other leaves unchanged; the hook is not modified', async () => {
+    const body = {
+      top: '${returnUrl}',
+      nested: { a: { b: '${apiEndpoint}', n: 2, ok: true, none: null } },
+      list: ['${userApiUrl}', 7, { deep: ['x-${returnUrl}'] }, [['${returnUrl}']]],
+      empty: {},
+      emptyList: []
+    };
+    const before = JSON.stringify(body);
+    const hook = { initiate: { url: 'https://bridge.test/i', body }, open: { url: '${openUrl}' }, disconnect: { url: 'https://bridge.test/r', body } };
+    const expected = {
+      top: RETURN_URL,
+      nested: { a: { b: API_ENDPOINT, n: 2, ok: true, none: null } },
+      list: ['https://alice.core.test/', 7, { deep: ['x-' + RETURN_URL] }, [[RETURN_URL]]],
+      empty: {},
+      emptyList: []
+    };
+    stubFetch(() => new Response(JSON.stringify({ openUrl: 'https://partner.test/o' }), { status: 200 }));
+    await executeHook(hook, ctx());
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(JSON.parse(fetched[0].init.body), expected);
+    stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+    await executeDisconnect(hook, ctx());
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(JSON.parse(fetched[0].init.body), expected);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(JSON.stringify(body), before);
+  });
+
+  it('[CH23] a nested unresolved variable is refused before any request; a nested `__proto__` key stays data', async () => {
+    stubFetch(() => { throw new Error('must not be called'); });
+    const hook = { initiate: { url: 'https://bridge.test/i', body: { a: [{ b: '${nope}' }] } }, open: { url: '${openUrl}' } };
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(executeHook(hook, ctx()), (e) => e instanceof UnresolvedVariableError && e.variable === 'nope');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched.length, 0);
+    const disconnect = await executeDisconnect({ open: { url: 'https://x.test' }, disconnect: { url: 'https://bridge.test/r', body: { a: { b: ['${nope}'] } } } }, ctx());
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(disconnect, { ok: false, code: 'unresolved-variable' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched.length, 0);
+    stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+    const protoBody = JSON.parse('{"a":{"__proto__":{"x":"${returnUrl}"}}}');
+    await executeDisconnect({ open: { url: 'https://x.test' }, disconnect: { url: 'https://bridge.test/r', body: protoBody } }, ctx());
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched[0].init.body, '{"a":{"__proto__":{"x":"' + RETURN_URL + '"}}}');
   });
 });
 
@@ -63616,20 +64249,20 @@ describe('[CONO] connectors: offer streams', function () {
   };
 
   it('[CO01] creates ancestors first, keeps granted unknown roots, skips system streams', () => {
-    const streams = (0,_ts_appTemplates_offerStreams_ts__WEBPACK_IMPORTED_MODULE_4__.offerStreamsToCreate)([
+    const streams = offerStreamsToCreate([
       { streamId: 'body-temperature-basal' },
       { streamId: 'sync-status-mira' },
       { streamId: 'bridge-mira' },
       { streamId: ':_cmc:apps:hds-patient' }
     ], model);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(streams.map(s => s.id), ['body', 'body-temperature', 'body-temperature-basal', 'sync-status', 'sync-status-mira', 'bridge-mira']);
-    const calls = (0,_ts_appTemplates_offerStreams_ts__WEBPACK_IMPORTED_MODULE_4__.offerStreamsToApiCalls)(streams);
+    const calls = offerStreamsToApiCalls(streams);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(calls[0], { method: 'streams.create', params: { id: 'body', name: 'Body' } });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(calls[1].params, { id: 'body-temperature', name: 'Temperature', parentId: 'body' });
   });
 
   it('[CO02] puts an app tree under its base: the HDS Reader grant gives hds-reader/ with its three streams', () => {
-    const streams = (0,_ts_appTemplates_offerStreams_ts__WEBPACK_IMPORTED_MODULE_4__.offerStreamsToCreate)([
+    const streams = offerStreamsToCreate([
       { streamId: 'hds-reader-inbox', level: 'read', defaultName: 'Reader inbox' },
       { streamId: 'hds-reader-dialogue', level: 'contribute' },
       { streamId: 'hds-reader-app', level: 'contribute', defaultName: 'Reader app' }
@@ -63643,7 +64276,7 @@ describe('[CONO] connectors: offer streams', function () {
   });
 
   it('[CO04] an offered share child goes under document-shares, named by its id, whatever defaultName says', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_offerStreams_ts__WEBPACK_IMPORTED_MODULE_4__.offerStreamsToCreate)([
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(offerStreamsToCreate([
       { streamId: 'share-rrrrrrrrrrrr', level: 'contribute', defaultName: 'Clinic X' },
       { streamId: 'share-ssssssssssss', level: 'read' },
       { streamId: 'share-notone' }
@@ -63657,12 +64290,12 @@ describe('[CONO] connectors: offer streams', function () {
 
   it('[CO03] the app-tree rule needs an unknown {base}-app, never moves model streams, and leaves other roots alone', () => {
     // no `-app` granted: unknown roots stay at the root (bridge-mira)
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_appTemplates_offerStreams_ts__WEBPACK_IMPORTED_MODULE_4__.offerStreamsToCreate)([{ streamId: 'bridge-mira' }, { streamId: 'bridge-mira-x' }], model).map(s => s.parentId), [undefined, undefined]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(offerStreamsToCreate([{ streamId: 'bridge-mira' }, { streamId: 'bridge-mira-x' }], model).map(s => s.parentId), [undefined, undefined]);
     // a base the model knows is never a base: `body-app` does not put `body-x` under the clinical `body`
-    const known = (0,_ts_appTemplates_offerStreams_ts__WEBPACK_IMPORTED_MODULE_4__.offerStreamsToCreate)([{ streamId: 'body-app' }, { streamId: 'body-x' }], model);
+    const known = offerStreamsToCreate([{ streamId: 'body-app' }, { streamId: 'body-x' }], model);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(known.map(s => [s.id, s.parentId]), [['body-app', undefined], ['body-x', undefined]]);
     // a granted base stays granted at the root; a model stream with the prefix keeps its model parent
-    const granted = (0,_ts_appTemplates_offerStreams_ts__WEBPACK_IMPORTED_MODULE_4__.offerStreamsToCreate)([{ streamId: 'sync-status-mira' }, { streamId: 'sync-app' }, { streamId: 'sync', defaultName: 'Sync' }], model);
+    const granted = offerStreamsToCreate([{ streamId: 'sync-status-mira' }, { streamId: 'sync-app' }, { streamId: 'sync', defaultName: 'Sync' }], model);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(granted.map(s => [s.id, s.parentId]), [['sync-status', undefined], ['sync-status-mira', 'sync-status'], ['sync', undefined], ['sync-app', 'sync']]);
     // the base, added ahead of its `-app` stream, keeps its own name once granted
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(granted.find(s => s.id === 'sync').name, 'Sync');
