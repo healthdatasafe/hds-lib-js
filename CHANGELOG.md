@@ -6,8 +6,15 @@ To be released as 2.130.0. Needs data-model 4.87.0 (`answer.basis` `handed-over`
 PR #200): until that pack is published, the hand-over tests fail against it (run them with `HDS_TEST_MODEL_BASE` on a local
 build of the data-model branch).
 
-### Changed (2.130.0)
+### Changed
 
+- **`rowDayRefusal`** (B-2026-12-02-17, rows that overlap on paper): no longer refuses a row whose days overlap the tail of
+  the nearest dated row above or the head of the row below. It refuses a row that does not start after the row above starts,
+  and a row below that does not start after it starts (a row's start: the day of its column 1); `after-today` and
+  `invalid-day` as before, the codes unchanged. A chart row may run on past the next row's first days: the contact judges such
+  an overlap from the dates written on the rows and hands the day back when they do not back it. `suggestedRowDays` still
+  never pre-fills a day that overlaps a neighbour (4.72.0, its own stricter check). Apps showing `overlaps-row-above` /
+  `overlaps-row-below` may want new wording ("starts before the row above starts").
 - **A hand-over says what it sent** (B-2026-12-09-15, plan 156 A-3; data-model 4.87.0, CONVERSATION.md § A value handed
   over): `handOverProposedValues` answers the values it sent `skip` with `basis: handed-over` (a `confirm` decision: sent as
   proposed) or `handed-over-corrected` (a `correct` decision, or a value typed for a box not read, `entries`), one answer per
@@ -26,6 +33,44 @@ build of the data-model branch).
 - **Release order** (R8: a version before this one does not count an unknown basis, so the value stays open and the document
   never reaches `done`): data-model 4.87.0 on the cores, then the readers (hds-reader-engine re-pinned on this release, then
   the apps), and only then the hand-over writers (Mater Fecunda, Easy-Monitor re-pinned).
+
+## [2.129.0] - 2026-12-14
+
+### Added
+
+- **`ensureBridgeAccess(…, { updateIfDifferent: true, addOnly: true })`** (B-2026-12-11-11): adds the requested
+  permissions to those the access holds on the server, read just before the update (and again on a stale-id retry),
+  instead of replacing them. A grant added elsewhere (another device or app) after the caller read the access is kept.
+  Nothing held is removed or lowered: a stream in both gets the higher level (`create-only` with `read` gives
+  `contribute`), a requested stream that `*` or a data-model ancestor already allows at its level is not added (a
+  child's permission overrides its parent's), a held feature keeps its setting. Nothing to add: no update. Without
+  `addOnly` the access is set to exactly the permissions given, as before (how a caller removes a grant).
+- `MonitorScope.liveState` and the callback `onLiveState(state, error?)` (type `MonitorScopeLiveState`): `idle`,
+  `connecting`, `live`, `retrying` (with the error), `paused`, `stopped`. Config `liveRetryMs` (default 5 000) and
+  `liveRetryMaxMs` (default 300 000).
+
+### Fixed
+
+- `MonitorScope` checks that its live updates opened (B-2026-12-09-7). With `@pryv/monitor` 3.23.0 the socket update
+  method's opening failure is only emitted as `error` once someone listens to it (MonitorScope does), so `start()`,
+  `resume()` and `refresh()` resolved with no socket and no live update ever came. Now a socket that did not open, or
+  whose transport gave up later (`reconnect_failed`), drops that monitor and opens a new one after a wait (`liveRetryMs`,
+  doubling up to `liveRetryMaxMs`, reset once live), whose first read catches up what changed meanwhile. The error still
+  goes to `onError`; `liveState` is `retrying` meanwhile. `pause()` and `stop()` end a planned retry; `refresh()` opens
+  at once. A read error while live is still only reported. `stop()` no longer throws on a monitor still starting, and a
+  monitor started by an attach that `pause()` / `refresh()` / `stop()` replaced meanwhile is stopped once started.
+- Hook bodies are expanded at any depth (B-2026-12-14-5): `executeHook` / `executeDisconnect` expanded the top-level
+  strings of a step's `body` only, so `{ a: { b: '${apiEndpoint}' } }` was sent literally. Strings in nested objects and
+  arrays are expanded now; numbers, booleans and `null` are unchanged, an unresolved nested variable is
+  `UnresolvedVariableError` before any request, and a `__proto__` key in the body stays data.
+
+### Tests
+
+- Browser test page: no more `Uncaught TypeError: self[opt] is not a function` at load (`mocha.setup({ ignoreLeaks })`,
+  an option mocha dropped; leak checking is off by default) nor the `favicon.ico` 404.
+- `tests/connectors.test.js` imports from `../ts/index.ts` (`appTemplates`), as the other suites do. [CH22], [CH23]: nested
+  body expansion. [MSL1]-[MSL6]: MonitorScope live updates with the real `@pryv/monitor` Monitor and Socket update
+  method on stubbed reads and socket.
 
 ## [2.128.0] - 2026-12-14
 

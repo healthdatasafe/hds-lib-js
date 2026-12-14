@@ -346,24 +346,45 @@ describe('[CNV-W] a dated grid read in one pass (4.66.0)', () => {
     assert.deepStrictEqual(s([Q('q1', 1, 1, 'att1'), ...R(1, 20, 1, 'att1'), confirm('a1', 'q1', '2025-06-24'), ...A('p2', 1, 2, 'att1', [22, 7])]), { p2: '2025-07-22' });
   });
 
-  it('[CNVW13] 2.108.0 (4.73.0): rowDayRefusal: a dated row with no proposed value blocks an overlap by its asked box', () => {
+  it('[CNVW13] 2.108.0 (4.73.0): rowDayRefusal: a dated row with no proposed value starts at its column 1 by its asked box', () => {
+    // row 1 asked at column 3 on 10 September: its column 1 on 8 September
     const items = [item('q1', 'question', rowDate(1, 3)), confirm('a1', 'q1', '2026-09-10'), item('q2', 'question', rowDate(2)), ...undatedRow(2, 10)];
     const conv = cv.conversationOf(items, DOC);
-    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-10', TODAY), 'overlaps-row-above');
-    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-11', TODAY), null);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-08', TODAY), 'overlaps-row-above');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-09', TODAY), null);
   });
 
-  it('[CNVW4] rowDayRefusal: a day after today, overlapping the row above or below, not a day', () => {
+  it('[CNVW4] rowDayRefusal: a day after today, a row not starting after the row above starts, not a day', () => {
     const items = [item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'),
       item('q2', 'question', rowDate(2)), ...undatedRow(2, 30),
       item('q3', 'question', rowDate(3)), ...undatedRow(3, 10), confirm('a3', 'q3', '2026-11-10')];
     const conv = cv.conversationOf(items, DOC);
     assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-29', TODAY), null);
-    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-28', TODAY), 'overlaps-row-above');
-    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-10-12', TODAY), 'overlaps-row-below');
+    // B-2026-12-02-17: a tail overlap is the contact's to judge (the dates written on the rows)
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-28', TODAY), null);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-02', TODAY), null);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-10-12', TODAY), null);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-01', TODAY), 'overlaps-row-above');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-08-20', TODAY), 'overlaps-row-above');
     assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-11-29', TODAY), 'after-today');
     assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '29.09.2026', TODAY), 'invalid-day');
     assert.strictEqual(cv.rowDayRefusal(conv, 'nope', '2026-09-29', TODAY), 'unknown-question');
+  });
+
+  it('[CNVW4b] B-2026-12-02-17: the row below must start after the row starts; the pre-fill still never overlaps a neighbour', () => {
+    const items = [item('q1', 'question', rowDate(1)), ...undatedRow(1, 28), confirm('a1', 'q1', '2026-09-01'),
+      item('q2', 'question', rowDate(2)), ...undatedRow(2, 30),
+      item('q3', 'question', rowDate(3)), ...undatedRow(3, 10), confirm('a3', 'q3', '2026-10-01')];
+    const conv = cv.conversationOf(items, DOC);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-15', TODAY), null, 'overlapping both neighbours\' days, between their starts');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-30', TODAY), null);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-10-01', TODAY), 'overlaps-row-below');
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-10-05', TODAY), 'overlaps-row-below');
+    // the day after row 1 (29 September) runs row 2 into row 3's days: not pre-filled (4.72.0), though she may send it
+    assert.deepStrictEqual(cv.suggestedRowDays(conv, { today: TODAY }), {});
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q2', '2026-09-29', TODAY), null);
+    // without row 3, it is
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(items.slice(0, -12), DOC), { today: TODAY }), { q2: '2026-09-29' });
   });
 
   it('[CNVW5] at done an undated value goes with its row\'s question', () => {

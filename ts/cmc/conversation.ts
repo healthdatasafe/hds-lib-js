@@ -2071,7 +2071,7 @@ export function suggestedRowDays (conv: DocumentConversation, opts: { today: str
     // an answered row: only when the rule gives another day than hers
     if (r.state !== 'asked' && r.state !== 'day-not-kept' && day === r.day) return null;
     // 4.72.0: never a day her app would refuse (a box after today, a row overlapping the nearest dated row above or below)
-    if (rowDayRefusal(conv, (r.question as QuestionView).item.id, day, opts.today) != null) return null;
+    if (dayRefusal(conv, (r.question as QuestionView).item.id, day, opts.today, true) != null) return null;
     return day;
   };
   for (const r of rows) {
@@ -2088,11 +2088,24 @@ export type RowDayRefusal = 'unknown-question' | 'invalid-day' | 'after-today' |
 
 /**
  * Why a day for a `which-row-date` would not be kept (4.66.0), null when it can be sent: a day that is not `YYYY-MM-DD`, a
- * box of the row after `today`, or a row that does not start after the nearest dated row above it ends, or end before the
- * nearest dated row below it starts (same attachment and page). Her app says so before sending; the contact checks again
- * (and the dates written on the row, which only it sees).
+ * box of the row after `today`, or a row that does not start after the nearest dated row above it starts, or a nearest dated
+ * row below it that does not start after it starts (same attachment and page; a row's start is the day of its column 1).
+ * Her app says so before sending; the contact checks again, with the dates written on the row, which only it sees.
+ *
+ * B-2026-12-02-17: rows may overlap on paper (a chart row run on past the next row's first days). Before, a row that did not
+ * start after the row above ends, or end before the row below starts, was refused here; now the contact judges such an
+ * overlap from the rows' written dates, and hands the day back when they do not back it. The pre-fill of `suggestedRowDays`
+ * still never offers a day that overlaps a neighbour (4.72.0).
  */
 export function rowDayRefusal (conv: DocumentConversation, questionId: string, day: string, today: string): RowDayRefusal | null {
+  return dayRefusal(conv, questionId, day, today, false);
+}
+
+/**
+ * `rowDayRefusal`; with `strict` (the pre-fill, 4.72.0), a row that does not start after the nearest dated row above it ends,
+ * or end before the nearest dated row below it starts, is refused too.
+ */
+function dayRefusal (conv: DocumentConversation, questionId: string, day: string, today: string, strict: boolean): RowDayRefusal | null {
   const rows = gridRows(conv);
   const r = rows.find(x => x.question?.item.id === questionId);
   if (r == null || r.askedColumn == null) return 'unknown-question';
@@ -2104,10 +2117,12 @@ export function rowDayRefusal (conv: DocumentConversation, questionId: string, d
   const same = rows.filter(x => x !== r && x.attachmentId === r.attachmentId && x.page === r.page && (x.state === 'checking' || x.state === 'dated'));
   const above = same.filter(x => x.row < r.row).at(-1);
   const below = same.find(x => x.row > r.row);
+  // B-2026-12-02-17: a row's start, the day of its column 1
+  const start = (x: GridRow, d: string): string => boxDay(x, d, 1);
   const a = above == null ? null : span(above);
-  if (a != null && from <= a[1]) return 'overlaps-row-above';
+  if (above != null && a != null && (strict ? from <= a[1] : start(r, day) <= start(above, above.day as string))) return 'overlaps-row-above';
   const b = below == null ? null : span(below);
-  if (b != null && to >= b[0]) return 'overlaps-row-below';
+  if (below != null && b != null && (strict ? to >= b[0] : start(below, below.day as string) <= start(r, day))) return 'overlaps-row-below';
   return null;
 }
 

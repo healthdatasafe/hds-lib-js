@@ -7,7 +7,9 @@ import { pryv } from './patchedPryv.ts';
  * - Fetches events in pages of `pageSize` (default 200), newest first
  * - Each page triggers onEvents callback → React renders progressively
  * - Continues paging until fromTime boundary reached or all events loaded
- * - Then starts Monitor for real-time updates
+ * - Then starts Monitor for real-time updates; checks that its socket opened,
+ *   and opens it again with a growing wait when it did not or when its
+ *   transport gave up (`liveState`, `onLiveState`)
  *
  * Load more: On-demand older events beyond fromTime (scroll-up)
  */
@@ -23,7 +25,25 @@ export interface MonitorScopeConfig {
   fromTime: number;
   /** End of time window (unix timestamp, seconds). Defaults to now. */
   toTime?: number;
+  /** First wait before opening the live updates again after they failed, in ms (default 5 000); doubles on each failure. */
+  liveRetryMs?: number;
+  /** Longest wait between two openings of the live updates, in ms (default 300 000). */
+  liveRetryMaxMs?: number;
 }
+
+/**
+ * The live (socket.io) updates, as `MonitorScope.liveState` and `onLiveState` report them:
+ * - `idle`: not started yet (or the live monitor's first read failed: `start()` / `resume()` / `refresh()` rejected);
+ * - `connecting`: the live monitor is reading, then opening its socket;
+ * - `live`: subscribed, changes arrive;
+ * - `retrying`: the socket could not open, or its transport gave up; opened again after a wait (`liveRetryMs`,
+ *   doubling up to `liveRetryMaxMs`), with a catch-up read of what changed meanwhile;
+ * - `paused` / `stopped`: after `pause()` / `stop()`.
+ */
+export type MonitorScopeLiveState = 'idle' | 'connecting' | 'live' | 'retrying' | 'paused' | 'stopped';
+
+const LIVE_RETRY_MS = 5_000;
+const LIVE_RETRY_MAX_MS = 300_000;
 
 export interface MonitorScopeCallbacks {
   /** Called with a batch of events (preferred — allows efficient bulk ingestion) */
@@ -33,6 +53,8 @@ export interface MonitorScopeCallbacks {
   onEventDelete?: (event: { id: string }) => void;
   onStreams?: (streams: Stream[]) => void;
   onError?: (error: Error) => void;
+  /** The live updates' state changed (see `MonitorScopeLiveState`); `error` says why on `retrying`. */
+  onLiveState?: (state: MonitorScopeLiveState, error?: Error) => void;
 }
 
 export class MonitorScope {
@@ -45,15 +67,26 @@ export class MonitorScope {
   private maxModified: number = 0;
   private stopped: boolean = false;
   private paused: boolean = false;
+  private _liveState: MonitorScopeLiveState = 'idle';
+  /** Bumped by each attach, pause and stop: an attach in progress whose generation is not current stops. */
+  private liveGeneration: number = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryDelayMs: number;
 
   constructor (connection: Connection, config: MonitorScopeConfig, callbacks: MonitorScopeCallbacks) {
     this.connection = connection;
     this.config = config;
     this.callbacks = callbacks;
+    this.retryDelayMs = this.retryFirstMs();
   }
 
   get hasMoreOlder (): boolean {
     return this._hasMoreOlder;
+  }
+
+  /** The live updates' state (see `MonitorScopeLiveState`). */
+  get liveState (): MonitorScopeLiveState {
+    return this._liveState;
   }
 
   /**
@@ -140,8 +173,11 @@ export class MonitorScope {
    * `modifiedSince` trick. Used both during initial start() and on
    * resume() after a pause/visibilitychange cycle.
    */
-  private async attachLiveMonitor (): Promise<void> {
-    if (this.stopped) return;
+  private async attachLiveMonitor (fromRetry: boolean = false): Promise<void> {
+    if (this.stopped || this.paused) return;
+    this.clearRetry();
+    const generation = ++this.liveGeneration;
+    const current = (): boolean => !this.stopped && !this.paused && this.liveGeneration === generation;
     const eventsGetScope: any = {
       fromTime: this.config.fromTime,
       modifiedSince: this.maxModified,
@@ -152,7 +188,59 @@ export class MonitorScope {
     // returns nothing and the UI never updates.
     if (this.config.toTime != null) eventsGetScope.toTime = this.config.toTime;
 
-    this.monitor = new (pryv as any).Monitor(this.connection, eventsGetScope)
+    this.setLiveState('connecting');
+    const P = pryv as any;
+    let monitor: any;
+    let socketMethod: any = null;
+    /** The last error the monitor emitted: why the socket did not open. */
+    let lastError: Error | null = null;
+    try {
+      monitor = this.buildMonitor(eventsGetScope, (error: Error) => {
+        lastError = error;
+        // the socket's transport gave up (`@pryv/monitor` drops its handle, then emits the error): nothing reopens it
+        if (current() && this._liveState === 'live' && socketMethod != null && socketMethod.socket == null) {
+          this.liveFailed(monitor, error);
+        }
+      });
+      this.monitor = monitor;
+      // the first read (catch-up since maxModified), without update method: a failure rejects
+      await monitor.start();
+    } catch (err) {
+      stopQuietly(monitor);
+      if (!current()) return; // paused, stopped or replaced meanwhile
+      if (this.monitor === monitor) this.monitor = null;
+      if (fromRetry) {
+        this.liveFailed(null, err as Error);
+        return;
+      }
+      this.setLiveState('idle');
+      throw err;
+    }
+    if (!current()) { stopQuietly(monitor); return; }
+
+    // Added after start() (the first read is done, so the socket's catch-up read is the only one in flight). Its
+    // opening failure is only emitted as `error` (we listen to it), never thrown: check that the socket is there.
+    socketMethod = new P.Monitor.UpdateMethod.Socket();
+    monitor.addUpdateMethod(socketMethod);
+    try {
+      await socketMethod.ready(); // waits for the opening addUpdateMethod started; never rejects then
+    } catch (err) {
+      lastError = err as Error;
+    }
+    // the failed opening is emitted as `error` a few microtasks after ready() settles: let it arrive, for its reason
+    if (socketMethod.socket == null && lastError == null) await new Promise(resolve => setTimeout(resolve, 0));
+    if (!current()) { stopQuietly(monitor); return; }
+    if (socketMethod.socket == null) {
+      this.liveFailed(monitor, lastError ?? new Error('MonitorScope: the live updates\' socket did not open'));
+      return;
+    }
+    this.retryDelayMs = this.retryFirstMs();
+    this.setLiveState('live');
+  }
+
+  /** The live Monitor, wired to the callbacks; `onMonitorError` sees each error after `onError`. */
+  private buildMonitor (eventsGetScope: any, onMonitorError: (error: Error) => void): any {
+    return new (pryv as any).Monitor(this.connection, eventsGetScope)
       .on('event', (event: Event) => {
         this.trackEvent(event);
         // Real-time updates: use onEvent for individual events
@@ -170,11 +258,47 @@ export class MonitorScope {
       })
       .on('error', (error: Error) => {
         this.callbacks.onError?.(error);
+        onMonitorError(error);
       });
+  }
 
-    // Start before adding Socket to avoid race condition
-    await this.monitor.start();
-    this.monitor.addUpdateMethod(new (pryv as any).Monitor.UpdateMethod.Socket());
+  /** The live updates failed: drop this monitor and open them again after a wait that doubles (up to the max). */
+  private liveFailed (monitor: any, error: Error): void {
+    this.liveGeneration++; // the failed attach's handlers say nothing more
+    if (monitor != null) {
+      if (this.monitor === monitor) this.monitor = null;
+      stopQuietly(monitor);
+    }
+    const delay = this.retryDelayMs;
+    this.retryDelayMs = Math.min(delay * 2, this.retryMaxMs());
+    this.clearRetry();
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      // a failed retry plans the next one itself; anything else is reported
+      this.attachLiveMonitor(true).catch((err: Error) => { this.callbacks.onError?.(err); });
+    }, delay);
+    this.setLiveState('retrying', error);
+  }
+
+  private clearRetry (): void {
+    if (this.retryTimer != null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private retryFirstMs (): number {
+    return positiveMs(this.config.liveRetryMs, LIVE_RETRY_MS);
+  }
+
+  private retryMaxMs (): number {
+    return Math.max(positiveMs(this.config.liveRetryMaxMs, LIVE_RETRY_MAX_MS), this.retryFirstMs());
+  }
+
+  private setLiveState (state: MonitorScopeLiveState, error?: Error): void {
+    if (this._liveState === state && error == null) return;
+    this._liveState = state;
+    this.callbacks.onLiveState?.(state, error);
   }
 
   /**
@@ -187,11 +311,14 @@ export class MonitorScope {
    */
   pause (): void {
     if (this.stopped || this.paused) return;
+    this.liveGeneration++;
+    this.clearRetry();
     if (this.monitor) {
       try { this.monitor.stop(); } catch (_) { /* ignore */ }
       this.monitor = null;
     }
     this.paused = true;
+    this.setLiveState('paused');
   }
 
   /**
@@ -219,7 +346,8 @@ export class MonitorScope {
    * postMessage) to surface the new events without waiting for the next
    * visibility-change cycle or user-driven action.
    *
-   * No-op if already stopped. If currently paused, stays paused.
+   * No-op if already stopped. If currently paused, stays paused. While
+   * `retrying`, opens the live updates at once.
    */
   async refresh (): Promise<void> {
     if (this.stopped) return;
@@ -266,10 +394,14 @@ export class MonitorScope {
    */
   stop (): void {
     this.stopped = true;
+    this.liveGeneration++;
+    this.clearRetry();
     if (this.monitor) {
-      this.monitor.stop();
+      // still starting: the attach in progress stops it once its first read is done
+      stopQuietly(this.monitor);
       this.monitor = null;
     }
+    this.setLiveState('stopped');
   }
 
   /** Deliver a batch of events via onEvents (preferred) or onEvent fallback */
@@ -296,4 +428,15 @@ export class MonitorScope {
       this.maxModified = mod;
     }
   }
+}
+
+/** Stop a monitor, ignoring a monitor still starting (`@pryv/monitor` throws then) or already stopped. */
+function stopQuietly (monitor: any): void {
+  try { monitor?.stop(); } catch (_) { /* still starting: its attach stops it once started */ }
+}
+
+/** `value` when it is a finite number > 0 (rounded, at least 1), else `fallback`. */
+function positiveMs (value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.max(Math.round(value), 1);
 }

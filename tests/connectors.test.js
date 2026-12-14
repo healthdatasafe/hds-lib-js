@@ -1,6 +1,8 @@
 /* eslint-disable no-template-curly-in-string */
 import { assert } from './test-utils/deps-node.js';
-import {
+import * as hdsLib from '../ts/index.ts';
+
+const {
   connectorCmcAppCode,
   connectorIdFromCmcAppCode,
   findConnectorAccesses,
@@ -12,9 +14,7 @@ import {
   markConnectorDisconnected,
   CONNECTOR_STATUS_TYPE,
   CONNECTOR_ACCESS_EXPIRE_AFTER,
-  CONNECTOR_ACCESS_REUSE_MIN_SECONDS
-} from '../ts/appTemplates/connectors.ts';
-import {
+  CONNECTOR_ACCESS_REUSE_MIN_SECONDS,
   expand,
   executeHook,
   executeDisconnect,
@@ -25,10 +25,10 @@ import {
   DISCONNECT_TIMEOUT_MS,
   UnresolvedVariableError,
   HookInitiateError,
-  HookOpenUrlError
-} from '../ts/appTemplates/hookExecutor.ts';
-import * as hdsLib from '../ts/index.ts';
-import { offerStreamsToCreate, offerStreamsToApiCalls } from '../ts/appTemplates/offerStreams.ts';
+  HookOpenUrlError,
+  offerStreamsToCreate,
+  offerStreamsToApiCalls
+} = hdsLib.appTemplates;
 
 const NOW = 1_800_000_000;
 
@@ -550,6 +550,46 @@ describe('[CONH] connectors: hook executor', function () {
     assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
     stubFetch(() => new Response('<html>bad gateway</html>', { status: 502 }));
     assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 502 });
+  });
+
+  it('[CH22] the body is expanded at any depth, arrays included; other leaves unchanged; the hook is not modified', async () => {
+    const body = {
+      top: '${returnUrl}',
+      nested: { a: { b: '${apiEndpoint}', n: 2, ok: true, none: null } },
+      list: ['${userApiUrl}', 7, { deep: ['x-${returnUrl}'] }, [['${returnUrl}']]],
+      empty: {},
+      emptyList: []
+    };
+    const before = JSON.stringify(body);
+    const hook = { initiate: { url: 'https://bridge.test/i', body }, open: { url: '${openUrl}' }, disconnect: { url: 'https://bridge.test/r', body } };
+    const expected = {
+      top: RETURN_URL,
+      nested: { a: { b: API_ENDPOINT, n: 2, ok: true, none: null } },
+      list: ['https://alice.core.test/', 7, { deep: ['x-' + RETURN_URL] }, [[RETURN_URL]]],
+      empty: {},
+      emptyList: []
+    };
+    stubFetch(() => new Response(JSON.stringify({ openUrl: 'https://partner.test/o' }), { status: 200 }));
+    await executeHook(hook, ctx());
+    assert.deepEqual(JSON.parse(fetched[0].init.body), expected);
+    stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+    await executeDisconnect(hook, ctx());
+    assert.deepEqual(JSON.parse(fetched[0].init.body), expected);
+    assert.equal(JSON.stringify(body), before);
+  });
+
+  it('[CH23] a nested unresolved variable is refused before any request; a nested `__proto__` key stays data', async () => {
+    stubFetch(() => { throw new Error('must not be called'); });
+    const hook = { initiate: { url: 'https://bridge.test/i', body: { a: [{ b: '${nope}' }] } }, open: { url: '${openUrl}' } };
+    await assert.rejects(executeHook(hook, ctx()), (e) => e instanceof UnresolvedVariableError && e.variable === 'nope');
+    assert.equal(fetched.length, 0);
+    const disconnect = await executeDisconnect({ open: { url: 'https://x.test' }, disconnect: { url: 'https://bridge.test/r', body: { a: { b: ['${nope}'] } } } }, ctx());
+    assert.deepEqual(disconnect, { ok: false, code: 'unresolved-variable' });
+    assert.equal(fetched.length, 0);
+    stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+    const protoBody = JSON.parse('{"a":{"__proto__":{"x":"${returnUrl}"}}}');
+    await executeDisconnect({ open: { url: 'https://x.test' }, disconnect: { url: 'https://bridge.test/r', body: protoBody } }, ctx());
+    assert.equal(fetched[0].init.body, '{"a":{"__proto__":{"x":"' + RETURN_URL + '"}}}');
   });
 });
 

@@ -374,12 +374,21 @@ async function runHttpStep (step: HookHttpStep, vars: Record<string, string>, si
   return await fetch(url, signal != null ? { method, headers, body, signal } : { method, headers, body });
 }
 
+/** A copy of the body with every string expanded, at any depth (arrays included); other leaves unchanged. */
 function expandBody (body: Record<string, unknown>, vars: Record<string, string>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(body)) {
-    out[k] = typeof v === 'string' ? expand(v, vars) : v;
+  return expandValue(body, vars) as Record<string, unknown>;
+}
+
+function expandValue (value: unknown, vars: Record<string, string>): unknown {
+  if (typeof value === 'string') return expand(value, vars);
+  if (Array.isArray(value)) return value.map((v) => expandValue(v, vars));
+  if (value != null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    // fromEntries defines own keys: a `__proto__` key stays data, never the copy's prototype
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, expandValue(v, vars)]));
   }
-  return out;
+  return value;
 }
 
 function appendParams (url: string, params: Record<string, string> | undefined, vars: Record<string, string>): string {
