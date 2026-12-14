@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **`rowDayRefusal`** (B-2026-12-02-17, rows that overlap on paper): no longer refuses a row whose days overlap the tail of
+  the nearest dated row above or the head of the row below. It refuses a row that does not start after the row above starts,
+  and a row below that does not start after it starts (a row's start: the day of its column 1); `after-today` and
+  `invalid-day` as before, the codes unchanged. A chart row may run on past the next row's first days: the contact judges such
+  an overlap from the dates written on the rows and hands the day back when they do not back it. `suggestedRowDays` still
+  never pre-fills a day that overlaps a neighbour (4.72.0, its own stricter check). Apps showing `overlaps-row-above` /
+  `overlaps-row-below` may want new wording ("starts before the row above starts").
+
 ## [2.129.0] - 2026-12-14
 
 ### Added
