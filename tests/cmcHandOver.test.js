@@ -238,6 +238,12 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     let c = await conv();
     assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state]), [['c1', 'skipped'], ['c2', 'skipped'], ['c3', 'open']]);
     assert.strictEqual(out.answer.action, 'skip');
+    // B-2026-12-09-15 (data-model 4.87.0): the skip says why, one answer per basis; the state stays skipped
+    const bases = (cc) => cc.answers.map(a => [a.content.action, a.content.basis, a.content.candidateIds]);
+    assert.deepStrictEqual(bases(c), [['skip', 'handed-over', ['c1']], ['skip', 'handed-over-corrected', ['c2']]]);
+    assert.deepStrictEqual(out.answers.map(a => a.answerEventId), c.answers.map(a => a.id));
+    assert.strictEqual(out.answer.answerEventId, out.answers[0].answerEventId);
+    assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.handedOver]), [['c1', 'as-proposed'], ['c2', 'corrected'], ['c3', null]]);
     assert.deepStrictEqual([...ho.sentCandidates(c, adds, CORR)].sort(), ['c1', 'c2']);
     // a second run (a retry after a failure) finds them
     const again = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
@@ -245,6 +251,89 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.strictEqual([...her.events.values()].filter(e => e.type === 'correction/entry-v1').length, 2);
     c = await conv();
     assert.ok(!ho.sentCandidates(c, adds, CORR).has('c3'), 'still open');
+    assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['c1', 'skipped', 'as-proposed'], ['c2', 'skipped', 'corrected'], ['c3', 'open', null]], 'the same after a second run');
+    // the value left open, set aside by the check's end: a plain skip, not handed over
+    await cv.answerProposedValues(pro, rel, { about: DOC, candidateIds: ['c3'], action: 'skip', shownAt: pro.clock });
+    c = await conv();
+    assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]).at(-1), ['c3', 'skipped', null]);
+    // c2 handed over again as proposed: the latest answer decides
+    await ho.handOverProposedValues(pro, rel, { about: DOC, decisions: [{ candidateId: 'c2', action: 'confirm' }], shownAt: pro.clock, engines: ENGINES, to });
+    c = await conv();
+    assert.strictEqual(c.proposedValues.find(p => p.candidateId === 'c2').handedOver, 'as-proposed');
+  });
+
+  it('[HOV16] B-2026-12-09-15: the hand-over bases only on a skip of proposed values; an unknown basis never counts (an older reader)', () => {
+    const answer = { kind: 'answer', inReplyTo: 'p1', about: DOC, candidateIds: ['c1'] };
+    for (const basis of ['handed-over', 'handed-over-corrected']) {
+      assert.deepStrictEqual(cv.checkConversationItem({ ...answer, action: 'skip', basis }), [], basis);
+      assert.ok(cv.checkConversationItem({ ...answer, action: 'confirm', basis, written: [{ candidateId: 'c1', eventId: 'ev-9' }] }).length > 0, basis + ' with confirm');
+      assert.ok(cv.checkConversationItem({ ...answer, action: 'duplicate', basis }).length > 0, basis + ' with duplicate');
+      assert.ok(cv.checkConversationItem({ kind: 'answer', inReplyTo: 'q1', about: DOC, action: 'skip', basis }).length > 0, basis + ' without candidates');
+    }
+    const items = (content, extra = []) => cv.parseConversationItems([
+      { id: 'p1', type: cv.ET_CONVERSATION, streamIds: ['r'], time: 1, created: 1, modified: 1, content: ferritin('c1') },
+      { id: 'q1', type: cv.ET_CONVERSATION, streamIds: ['r'], time: 1, created: 1, modified: 1, content: { kind: 'question', about: DOC, code: 'which-unit', candidateId: 'c1', options: ['ug/L'] } },
+      ...extra,
+      { id: 'a1', type: cv.ET_CONVERSATION, streamIds: ['s'], time: 2, created: 2, modified: 2, content }
+    ], { received: 'r', sent: 's' });
+    const view = (content) => cv.conversationOf(items(content), DOC);
+    assert.deepStrictEqual([view({ ...answer, action: 'skip', basis: 'handed-over' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['skipped', 'as-proposed']]);
+    assert.deepStrictEqual([view({ ...answer, action: 'skip', basis: 'handed-over-corrected' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['skipped', 'corrected']]);
+    assert.deepStrictEqual([view({ ...answer, action: 'skip' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['skipped', null]], 'a plain skip');
+    // on the wrong action or target: never counts (R8)
+    assert.strictEqual(view({ ...answer, action: 'duplicate', basis: 'handed-over' }).proposedValues[0].state, 'open');
+    const onQuestion = view({ kind: 'answer', inReplyTo: 'q1', about: DOC, candidateIds: ['c1'], action: 'skip', basis: 'handed-over' });
+    assert.strictEqual(onQuestion.questions[0].state, 'open', 'never on a question');
+    // risk 1 (deploy order): a basis this version does not know is not counted, so the value stays open and nothing ends the
+    // work; a reader before data-model 4.87.0 reads `handed-over` the same way, hence readers upgrade before the writer
+    assert.deepStrictEqual([view({ ...answer, action: 'skip', basis: 'handed-over-later' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['open', null]]);
+    // rule 4 (Fable, data-model#200): the latest skip with a hand-over basis says it; a later plain skip does not take it back
+    const later = { id: 'a2', type: cv.ET_CONVERSATION, streamIds: ['s'], time: 3, created: 3, modified: 3, content: { ...answer, action: 'skip' } };
+    const swept = cv.conversationOf(items({ ...answer, action: 'skip', basis: 'handed-over-corrected' }, []).concat(cv.parseConversationItems([later], { received: 'r', sent: 's' })), DOC);
+    assert.deepStrictEqual([swept.proposedValues[0].state, swept.proposedValues[0].handedOver, swept.proposedValues[0].answer.id], ['skipped', 'corrected', 'a2']);
+    // checkAnswerFor: on a question or a proposed document, refused
+    const c = view({ ...answer, action: 'skip' });
+    const q = c.questions[0].item;
+    assert.ok(cv.checkAnswerFor({ kind: 'answer', inReplyTo: q.id, about: DOC, candidateIds: ['c1'], action: 'skip', basis: 'handed-over' }, q, c).length > 0);
+    const pv = c.proposedValues[0].item;
+    assert.deepStrictEqual(cv.checkAnswerFor({ ...answer, inReplyTo: pv.id, action: 'skip', basis: 'handed-over-corrected' }, pv, c), []);
+  });
+
+  it('[HOV18] B-2026-12-09-15: handOverBasesKnown() is true on the 4.87.0 pack (its probe ids pass the pack\'s id patterns)', () => {
+    assert.ok(getModel().eventTypes.getEventTypeDefinition(cv.ET_CONVERSATION) != null);
+    assert.deepStrictEqual(cv.checkConversationItem({ kind: 'answer', inReplyTo: 'probe', about: 'probe', action: 'skip', candidateIds: ['probe'] }), [], 'the probe without basis is a valid answer');
+    assert.strictEqual(cv.handOverBasesKnown(), true);
+  });
+
+  it('[HOV17] B-2026-12-09-15: on a loaded pack without the hand-over bases (before data-model 4.87.0), one plain skip as before', async () => {
+    const { pro, rel, her, contact, conv } = await setup([ferritin('c1', 48), ferritin('c2', 84)]);
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 86 } }];
+    const ets = getModel().eventTypes;
+    const original = ets.getEventTypeDefinition;
+    const own = Object.hasOwn(ets, 'getEventTypeDefinition');
+    const strip = (o) => {
+      if (Array.isArray(o)) return o.map(strip);
+      if (o == null || typeof o !== 'object') return o;
+      const out = Object.fromEntries(Object.entries(o).map(([k, v]) => [k, strip(v)]));
+      if (Array.isArray(out.enum)) out.enum = out.enum.filter(v => v !== 'handed-over' && v !== 'handed-over-corrected');
+      return out;
+    };
+    ets.getEventTypeDefinition = function (type) { const d = original.call(this, type); return type === cv.ET_CONVERSATION ? strip(d) : d; };
+    try {
+      assert.strictEqual(cv.handOverBasesKnown(), false);
+      const out = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+      assert.strictEqual(out.sent.length, 2);
+      assert.strictEqual(out.answers.length, 1);
+      const c = await conv();
+      assert.deepStrictEqual(c.answers.map(a => [a.content.action, a.content.basis, a.content.candidateIds]), [['skip', undefined, ['c1', 'c2']]]);
+      assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['c1', 'skipped', null], ['c2', 'skipped', null]]);
+    } finally {
+      if (own) ets.getEventTypeDefinition = original;
+      else delete ets.getEventTypeDefinition;
+    }
+    assert.strictEqual(cv.handOverBasesKnown(), true, 'the pack of the tests lists them');
   });
 
   it('[HOV11] B-2026-12-01-24: an add sent before D76 (no provenance) is superseded by the one with it, never reused', async () => {
@@ -321,7 +410,7 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     const decisions = [{ candidateId: 'cUHmS_nHpq3c2k93CecMXIZ', action: 'confirm' }, { candidateId: 'unknown', action: 'confirm' }];
     const source = { about: HER, attachments: { [view.values[0].anchor.attachmentId]: 'herAtt' } };
     const out = await ho.handOverProposedValues(null, null, { about: HER, decisions, shownAt: at, engines: ENGINES, to, source, conversation });
-    assert.deepStrictEqual([out.answer, out.refused, out.sent.length], [null, [{ candidateId: 'unknown', reason: 'unknown-candidate' }], 1]);
+    assert.deepStrictEqual([out.answer, out.answers, out.refused, out.sent.length], [null, [], [{ candidateId: 'unknown', reason: 'unknown-candidate' }], 1]);
     const add = her.events.get(out.sent[0].correctionId);
     assert.deepStrictEqual(corrections.checkCorrection(add, { writer: true }), []);
     assert.deepStrictEqual([add.content.itemKey, add.content.corrected.content, add.time, add.content.about], ['body-blood-serum-glucose-fasting', 5.1, 1710244800, HER]);
@@ -390,7 +479,7 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       // her app applies it as a plain add: the trace only (no box, no curation without hdsExtraction)
       assert.deepStrictEqual(ho.addProvenanceOf(add, { document: { id: HER, attachments: [{ id: 'herAtt' }] }, counts: true }), { clientData: { related: { [add.id]: true } }, document: null });
       const c = await conv();
-      assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state]), [['n-5', 'skipped']]);
+      assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['n-5', 'skipped', 'corrected']], 'a typed value is sent corrected (4.87.0)');
       assert.deepStrictEqual([...ho.sentCandidates(c, [...her.events.values()], CORR)], ['n-5']);
       // a second run writes nothing
       const again = await run();

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.130.0] - 2026-12-14
+
 ### Changed
 
 - **`rowDayRefusal`** (B-2026-12-02-17, rows that overlap on paper): no longer refuses a row whose days overlap the tail of
@@ -11,6 +13,24 @@
   an overlap from the dates written on the rows and hands the day back when they do not back it. `suggestedRowDays` still
   never pre-fills a day that overlaps a neighbour (4.72.0, its own stricter check). Apps showing `overlaps-row-above` /
   `overlaps-row-below` may want new wording ("starts before the row above starts").
+- **A hand-over says what it sent** (B-2026-12-09-15, plan 156 A-3; data-model 4.87.0, CONVERSATION.md § A value handed
+  over): `handOverProposedValues` answers the values it sent `skip` with `basis: handed-over` (a `confirm` decision: sent as
+  proposed) or `handed-over-corrected` (a `correct` decision, or a value typed for a box not read, `entries`), one answer per
+  basis, instead of one plain `skip`. The state stays `skipped`, so the Reader still finishes the document. It returns
+  `answers` (every answer written) beside `answer` (the first). With `conversation` (a Reader session's draft) nothing is
+  answered, as before (`answers: []`). What the check leaves open is untouched (the partner app's plain `skip`). On a
+  loaded pack that does not list the bases (before 4.87.0; `handOverBasesKnown()`, checked before any add is written), one
+  plain `skip` as before, still conformant.
+- `BASES.HANDED_OVER`, `BASES.HANDED_OVER_CORRECTED`, `handOverBasesKnown()`; `conversationOf` counts them on a `skip` of
+  proposed values only (`basisFits`), and `ProposedValueView.handedOver` (`'as-proposed' | 'corrected' | null`) says which:
+  among the value's counting skips, the latest with a hand-over basis (a later plain skip, an end-of-check sweep or an older
+  device, does not take it back); null when none.
+  `checkConversationItem` / `checkAnswerFor`: only with `skip`, on candidates, on proposed values (an `ask` included: a hand-over
+  sends a checked ask's box), never on a question or a proposed document. `answerProposedValues` takes them as `basis`; its
+  resume over `ANSWER_MAX` candidates matches the basis too (a plain skip is not a hand-over's).
+- **Release order** (R8: a version before this one does not count an unknown basis, so the value stays open and the document
+  never reaches `done`): data-model 4.87.0 on the cores, then the readers (hds-reader-engine re-pinned on this release, then
+  the apps), and only then the hand-over writers (Mater Fecunda, Easy-Monitor re-pinned).
 
 ## [2.129.0] - 2026-12-14
 

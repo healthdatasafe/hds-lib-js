@@ -796,6 +796,12 @@ export interface ProposedValueView {
   writtenEventId: string | null;
   /** The candidate that replaces it (`replaces`), when re-proposed after a question. */
   replacedBy: string | null;
+  /**
+   * 2.130.0 (data-model 4.87.0, B-2026-12-09-15): `skipped` by a professional's hand-over, the value sent to the person as proposed
+   * (`basis: handed-over`) or corrected (`handed-over-corrected`); null otherwise (a plain `skip` included). The state stays
+   * `skipped`. Set by `conversationOf`; a view built elsewhere (a Reader session's draft) may leave it out.
+   */
+  handedOver?: 'as-proposed' | 'corrected' | null;
 }
 
 export interface QuestionView {
@@ -944,7 +950,7 @@ export function conversationOf (items: ConversationItem[], about: string): Docum
     const writing = onIt.find(a => WRITING_ACTIONS.has(a.content.action) && (a.content.written ?? []).some((w: any) => w?.candidateId === candidateId));
     if (writing) {
       const w = writing.content.written.find((x: any) => x?.candidateId === candidateId);
-      return { item, candidateId, state: writing.content.action === 'correct' ? 'corrected' : 'confirmed', answer: writing, writtenEventId: w.eventId, replacedBy: null };
+      return { item, candidateId, state: writing.content.action === 'correct' ? 'corrected' : 'confirmed', answer: writing, writtenEventId: w.eventId, replacedBy: null, handedOver: null };
     }
     const latest = onIt.filter(a => a.content.action !== 'confirm' && a.content.action !== 'correct').at(-1) ?? null;
     const replacement = replacedBy.get(candidateId) ?? null;
@@ -953,7 +959,11 @@ export function conversationOf (items: ConversationItem[], about: string): Docum
     else if (latest?.content.action === 'skip') state = 'skipped';
     else if (latest?.content.action === 'request-item') state = 'requested';
     else if (latest?.content.action === 'duplicate') state = 'duplicate';
-    return { item, candidateId, state, answer: latest, writtenEventId: null, replacedBy: replacement };
+    // 4.87.0 (Fable, data-model#200): among its counting skips, the latest with a hand-over basis says it; a later plain
+    // skip (an end-of-check sweep, an older device) does not take it back
+    const handOverSkip = onIt.filter(a => a.content.action === 'skip' && isHandedOverBasis(a.content.basis)).at(-1);
+    const handedOver = state === 'skipped' && handOverSkip != null ? HANDED_OVER_OF[handOverSkip.content.basis] : null;
+    return { item, candidateId, state, answer: latest, writtenEventId: null, replacedBy: replacement, handedOver };
   });
 
   const questions: QuestionView[] = mine.filter(i => i.kind === 'question').map(item => {
@@ -1017,15 +1027,39 @@ export function conversationOf (items: ConversationItem[], about: string): Docum
 const WRITING_ACTIONS = new Set(['confirm', 'correct']);
 const TIME_PRECISIONS = new Set(['day', 'month', 'year', 'unknown']);
 
-/** The automatic answers' bases (R3): `profile-match` confirms `is-this-yours`, `existing-value` marks proposed values `duplicate`. */
-export const BASES = { PROFILE_MATCH: 'profile-match', EXISTING_VALUE: 'existing-value', NOT_PENDING: 'not-pending' } as const;
+/**
+ * The answers' bases (R3): `profile-match` confirms `is-this-yours`, `existing-value` marks proposed values `duplicate`,
+ * `not-pending` skips a proposed document; 2.130.0 (data-model 4.87.0, B-2026-12-09-15): `handed-over` / `handed-over-corrected`
+ * skip proposed values a professional's hand-over sent to the person, as proposed or corrected (§ A value handed over).
+ */
+export const BASES = {
+  PROFILE_MATCH: 'profile-match',
+  EXISTING_VALUE: 'existing-value',
+  NOT_PENDING: 'not-pending',
+  HANDED_OVER: 'handed-over',
+  HANDED_OVER_CORRECTED: 'handed-over-corrected'
+} as const;
+
+/** The hand-over bases (4.87.0), by what they say of the value sent. */
+const HANDED_OVER_OF: Record<string, 'as-proposed' | 'corrected'> = { [BASES.HANDED_OVER]: 'as-proposed', [BASES.HANDED_OVER_CORRECTED]: 'corrected' };
+const isHandedOverBasis = (basis: unknown): boolean => basis === BASES.HANDED_OVER || basis === BASES.HANDED_OVER_CORRECTED;
 
 /** R3 / R8: an answer's `basis` fits what it answers; an unknown one, or one on the wrong target, never counts. */
 function basisFits (answer: Record<string, any>, target: ConversationItem): boolean {
   if (answer.basis === BASES.PROFILE_MATCH) return answer.action === 'confirm' && target.kind === 'question' && target.content.code === QUESTION_CODES.IS_THIS_YOURS;
   if (answer.basis === BASES.EXISTING_VALUE) return answer.action === 'duplicate' && target.kind === 'proposed-value';
   if (answer.basis === BASES.NOT_PENDING) return answer.action === 'skip' && target.kind === 'proposed-document';
+  if (isHandedOverBasis(answer.basis)) return answer.action === 'skip' && target.kind === 'proposed-value';
   return false;
+}
+
+/**
+ * 2.130.0: whether the loaded pack lists the hand-over bases (data-model 4.87.0): a `skip` of a proposed value with each passes the
+ * pack's schema. False on an older pack (or none loaded): a hand-over then answers a plain `skip`, still conformant.
+ */
+export function handOverBasesKnown (): boolean {
+  const probe = { kind: 'answer', inReplyTo: 'probe', about: 'probe', action: 'skip', candidateIds: ['probe'] };
+  return [BASES.HANDED_OVER, BASES.HANDED_OVER_CORRECTED].every(basis => checkConversationItem({ ...probe, basis }).length === 0);
 }
 
 /**
@@ -1199,6 +1233,7 @@ export function checkConversationItem (content: Record<string, any>): string[] {
     for (const w of c.written ?? []) if (!(c.candidateIds ?? []).includes(w.candidateId)) issues.push(`answer: written ${w.candidateId} is not in candidateIds`);
     if (c.basis === BASES.PROFILE_MATCH && c.action !== 'confirm') issues.push('answer: basis profile-match only with confirm');
     if (c.basis === BASES.EXISTING_VALUE && (c.action !== 'duplicate' || n === 0)) issues.push('answer: basis existing-value only with duplicate, on candidates');
+    if (isHandedOverBasis(c.basis) && (c.action !== 'skip' || n === 0)) issues.push(`answer: basis ${c.basis} only with skip, on candidates`);
     if (c.timePrecision === 'unknown' && c.time != null) issues.push('answer: no time with timePrecision unknown');
     if (c.time != null && c.timePrecision == null) issues.push('answer: time needs timePrecision');
   }
@@ -1250,12 +1285,13 @@ export function checkAnswerFor (content: Record<string, any>, target: Conversati
     if (ids.length === 0) issues.push('answer to a proposed value: candidateIds is required');
     if (ids[0] !== target.content.candidateId) issues.push('answer: a batch starts with the candidate it replies to');
     if ((c.action === 'confirm' || c.action === 'correct') && (c.written == null || c.written.length === 0)) issues.push(`answer ${c.action}: written is required`);
-    if (c.basis != null && c.basis !== BASES.EXISTING_VALUE) issues.push('answer to a proposed value: basis existing-value only');
+    if (c.basis != null && c.basis !== BASES.EXISTING_VALUE && !isHandedOverBasis(c.basis)) issues.push('answer to a proposed value: basis existing-value, handed-over or handed-over-corrected only');
     for (const id of ids) {
       const pv = conv.proposedValues.find(p => p.candidateId === id);
       if (pv == null) { issues.push(`answer: candidate ${id} is not a proposed value of the document`); continue; }
       if (c.action === 'request-item' && (!['kept-aside', 'unmapped'].includes(pv.item.content.status) || pv.item.content.reason === REASON_NOT_READ)) issues.push(`answer request-item: candidate ${id} is not kept-aside or unmapped`);
-      if (c.basis != null && isAsk(pv.item.content)) issues.push(`answer: candidate ${id} is an ask, never answered by her app (4.77.0)`);
+      // 4.87.0: a hand-over sends an ask the professional checked (its box whole), so its skip names it
+      if (c.basis != null && !isHandedOverBasis(c.basis) && isAsk(pv.item.content)) issues.push(`answer: candidate ${id} is an ask, never answered by her app (4.77.0)`);
     }
     // 4.77.0: a confirm or correct that covers an ask names the asks of one box only, each with a proposal
     if (c.action === 'confirm' || c.action === 'correct') {
@@ -2355,7 +2391,7 @@ export async function answerQuestion (
 export async function answerProposedValues (
   connection: pryv.Connection,
   rel: ConversationRelationship,
-  params: { about: string; candidateIds: string[]; action: 'skip' | 'request-item' | 'duplicate'; shownAt?: number; basis?: 'existing-value'; note?: string }
+  params: { about: string; candidateIds: string[]; action: 'skip' | 'request-item' | 'duplicate'; shownAt?: number; basis?: 'existing-value' | 'handed-over' | 'handed-over-corrected'; note?: string }
 ): Promise<AnswerWritten & { more?: AnswerWritten[] }> {
   const { streams, collectorStreamId } = await personSide(connection, rel, 'answerProposedValues');
   const read = async (): Promise<DocumentConversation> => conversationOf(await listConversationItems(connection, streams, { about: params.about }), params.about);
@@ -2380,7 +2416,8 @@ export async function answerProposedValues (
   const doneBy = (id: string): ConversationItem | undefined => {
     const pv = conv.proposedValues.find(p => p.candidateId === id);
     if (pv == null || pv.state !== ANSWERED_STATE[params.action]) return undefined;
-    return [...conv.answers].reverse().find(a => a.content.action === params.action && (a.content.candidateIds ?? []).includes(id));
+    // 4.87.0: with its basis too (a plain skip is not a hand-over's)
+    return [...conv.answers].reverse().find(a => a.content.action === params.action && (a.content.basis ?? null) === (params.basis ?? null) && (a.content.candidateIds ?? []).includes(id));
   };
   const present = (id: string): boolean => conv.proposedValues.some(p => p.candidateId === id);
   const todo = wanted.filter(id => present(id) && doneBy(id) == null);
