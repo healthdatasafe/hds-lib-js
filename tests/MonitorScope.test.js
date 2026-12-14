@@ -1,5 +1,6 @@
 import { assert } from './test-utils/deps-node.js';
-import { MonitorScope } from '../ts/index.ts';
+import { EventEmitter } from 'events';
+import { MonitorScope, pryv } from '../ts/index.ts';
 
 // Mock connection that simulates Pryv API responses
 function createMockConnection (responses = {}) {
@@ -303,5 +304,175 @@ describe('[MSC] MonitorScope', () => {
       assert.strictEqual(receivedError, null);
       ms.stop();
     });
+  });
+});
+
+/**
+ * The live updates with the real `@pryv/monitor` Monitor and Socket update method, on a `pryv.Connection` whose
+ * reads and socket are stubbed (no network): `socket.open()` fails while `openFailures` > 0.
+ */
+function liveConnection (opts = {}) {
+  const conn = new pryv.Connection('https://tok@live.test/');
+  const state = { openFailures: opts.openFailures ?? 0, opens: 0, sockets: [], catchUps: 0, events: opts.events ?? [] };
+  conn.api = async (calls) => calls.map(c => c.method === 'streams.get' ? { streams: [] } : { events: [] });
+  conn.get = async () => ({ streams: [] });
+  conn.getEventsStreamed = async (scope, forEach) => {
+    state.catchUps++;
+    for (const e of state.events) if (e.modified > scope.modifiedSince) forEach(e);
+    return {};
+  };
+  const handle = {
+    async open () {
+      state.opens++;
+      if (state.openFailures > 0) {
+        state.openFailures--;
+        throw new Error('socket.io: connect_error');
+      }
+      const socket = new EventEmitter();
+      socket._io = {};
+      socket.subscribe = async () => ({ ok: true });
+      socket.close = () => { socket.closed = true; };
+      state.sockets.push(socket);
+      return socket;
+    }
+  };
+  Object.defineProperty(conn, 'socket', { value: handle, configurable: true });
+  return { conn, state };
+}
+
+async function waitFor (check, what, timeoutMs = 2000) {
+  const end = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > end) throw new Error('timed out waiting for ' + what);
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+}
+
+describe('[MSL] MonitorScope live updates: the socket is checked, opened again on failure, its state surfaced', function () {
+  this.timeout(5000);
+  const now = Date.now() / 1000;
+  const config = (o = {}) => ({ pageSize: 100, fromTime: now - 86400, liveRetryMs: 10, liveRetryMaxMs: 40, ...o });
+  let ms = null;
+  afterEach(() => { ms?.stop(); ms = null; });
+
+  function track () {
+    const states = [];
+    const errors = [];
+    return {
+      states,
+      errors,
+      callbacks: {
+        onEvent: () => {},
+        onError: (e) => errors.push(e),
+        onLiveState: (s, e) => states.push(e != null ? s + ':' + e.message : s)
+      }
+    };
+  }
+
+  it('[MSL1] a socket that opens: live', async () => {
+    const { conn, state } = liveConnection();
+    const t = track();
+    ms = new MonitorScope(conn, config(), t.callbacks);
+    assert.strictEqual(ms.liveState, 'idle');
+    await ms.start();
+    assert.strictEqual(ms.liveState, 'live');
+    assert.deepStrictEqual(t.states, ['connecting', 'live']);
+    assert.strictEqual(state.opens, 1);
+    assert.deepStrictEqual(t.errors, []);
+    ms.stop();
+    assert.strictEqual(ms.liveState, 'stopped');
+    assert.strictEqual(state.sockets[0].closed, true);
+  });
+
+  it('[MSL2] a socket that did not open (start() resolved anyway): retrying with the error, then live once it opens, with a catch-up read', async () => {
+    const { conn, state } = liveConnection({ openFailures: 2 });
+    const t = track();
+    ms = new MonitorScope(conn, config(), t.callbacks);
+    await ms.start();
+    // start() resolves (the live updates are not part of its contract) but says it is not live
+    assert.strictEqual(ms.liveState, 'retrying');
+    assert.strictEqual(t.errors[0].message, 'socket.io: connect_error'); // still reported to onError
+    const catchUpsBefore = state.catchUps;
+    state.events.push({ id: 'late', time: now, modified: now + 1 });
+    await waitFor(() => ms.liveState === 'live', 'live');
+    assert.strictEqual(state.opens, 3);
+    assert.deepStrictEqual(t.states, [
+      'connecting', 'retrying:socket.io: connect_error',
+      'connecting', 'retrying:socket.io: connect_error',
+      'connecting', 'live'
+    ]);
+    assert.ok(state.catchUps > catchUpsBefore, 'each opening reads what changed meanwhile');
+  });
+
+  it('[MSL3] the wait doubles up to liveRetryMaxMs, and is reset once live', async () => {
+    const { conn, state } = liveConnection({ openFailures: 4 });
+    const at = [];
+    ms = new MonitorScope(conn, config(), { onEvent: () => {}, onLiveState: (s) => at.push([s, Date.now()]) });
+    await ms.start();
+    await waitFor(() => ms.liveState === 'live', 'live');
+    const waits = [];
+    for (let i = 0; i < at.length - 1; i++) {
+      if (at[i][0] === 'retrying') waits.push(at[i + 1][1] - at[i][1]);
+    }
+    assert.strictEqual(waits.length, 4);
+    // lower bounds only (timers may fire late): 10, 20, 40, 40 (capped)
+    for (const [i, min] of [10, 20, 40, 40].entries()) assert.ok(waits[i] >= min - 2, `wait ${i}: ${waits[i]} ms < ${min}`);
+    // reset once live: a later failure waits liveRetryMs again
+    assert.strictEqual(ms.retryDelayMs, 10);
+    assert.strictEqual(state.opens, 5);
+  });
+
+  it('[MSL4] a transport that gives up once live: retrying, then live again on a new socket', async () => {
+    const { conn, state } = liveConnection();
+    const t = track();
+    ms = new MonitorScope(conn, config(), t.callbacks);
+    await ms.start();
+    assert.strictEqual(ms.liveState, 'live');
+    // @pryv/socket.io tore its socket.io-client socket down after reconnect_failed, then emits `error`
+    state.sockets[0]._io = null;
+    state.sockets[0].emit('error', new Error('socket.io: reconnect_failed'));
+    assert.strictEqual(ms.liveState, 'retrying');
+    await waitFor(() => ms.liveState === 'live', 'live again');
+    assert.strictEqual(state.opens, 2);
+    assert.deepStrictEqual(t.states, ['connecting', 'live', 'retrying:socket.io: reconnect_failed', 'connecting', 'live']);
+  });
+
+  it('[MSL5] a read error while live is reported, not a failure of the live updates', async () => {
+    const { conn, state } = liveConnection();
+    const t = track();
+    ms = new MonitorScope(conn, config(), t.callbacks);
+    await ms.start();
+    state.sockets[0].emit('error', new Error('transient'));
+    assert.strictEqual(ms.liveState, 'live');
+    assert.strictEqual(t.errors.at(-1).message, 'transient');
+  });
+
+  it('[MSL6] pause() and stop() end a planned retry; resume() opens again; refresh() opens at once', async () => {
+    const { conn, state } = liveConnection({ openFailures: 1 });
+    ms = new MonitorScope(conn, config({ liveRetryMs: 30 }), { onEvent: () => {} });
+    await ms.start();
+    assert.strictEqual(ms.liveState, 'retrying');
+    ms.pause();
+    assert.strictEqual(ms.liveState, 'paused');
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.strictEqual(state.opens, 1, 'no retry while paused');
+    await ms.resume();
+    assert.strictEqual(ms.liveState, 'live');
+    assert.strictEqual(state.opens, 2);
+
+    state.openFailures = 1;
+    await ms.refresh();
+    assert.strictEqual(ms.liveState, 'retrying');
+    await ms.refresh(); // at once, without waiting for the retry
+    assert.strictEqual(ms.liveState, 'live');
+    assert.strictEqual(state.opens, 4);
+
+    state.openFailures = 1;
+    await ms.refresh();
+    assert.strictEqual(ms.liveState, 'retrying');
+    ms.stop();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.strictEqual(state.opens, 5, 'no retry once stopped');
+    assert.strictEqual(ms.liveState, 'stopped');
   });
 });

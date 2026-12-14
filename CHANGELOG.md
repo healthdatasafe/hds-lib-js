@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [2.129.0] - 2026-12-14
 
 ## [2.129.0] - 2026-12-14
 
@@ -13,6 +13,32 @@
   `contribute`), a requested stream that `*` or a data-model ancestor already allows at its level is not added (a
   child's permission overrides its parent's), a held feature keeps its setting. Nothing to add: no update. Without
   `addOnly` the access is set to exactly the permissions given, as before (how a caller removes a grant).
+- `MonitorScope.liveState` and the callback `onLiveState(state, error?)` (type `MonitorScopeLiveState`): `idle`,
+  `connecting`, `live`, `retrying` (with the error), `paused`, `stopped`. Config `liveRetryMs` (default 5 000) and
+  `liveRetryMaxMs` (default 300 000).
+
+### Fixed
+
+- `MonitorScope` checks that its live updates opened (B-2026-12-09-7). With `@pryv/monitor` 3.23.0 the socket update
+  method's opening failure is only emitted as `error` once someone listens to it (MonitorScope does), so `start()`,
+  `resume()` and `refresh()` resolved with no socket and no live update ever came. Now a socket that did not open, or
+  whose transport gave up later (`reconnect_failed`), drops that monitor and opens a new one after a wait (`liveRetryMs`,
+  doubling up to `liveRetryMaxMs`, reset once live), whose first read catches up what changed meanwhile. The error still
+  goes to `onError`; `liveState` is `retrying` meanwhile. `pause()` and `stop()` end a planned retry; `refresh()` opens
+  at once. A read error while live is still only reported. `stop()` no longer throws on a monitor still starting, and a
+  monitor started by an attach that `pause()` / `refresh()` / `stop()` replaced meanwhile is stopped once started.
+- Hook bodies are expanded at any depth (B-2026-12-14-5): `executeHook` / `executeDisconnect` expanded the top-level
+  strings of a step's `body` only, so `{ a: { b: '${apiEndpoint}' } }` was sent literally. Strings in nested objects and
+  arrays are expanded now; numbers, booleans and `null` are unchanged, an unresolved nested variable is
+  `UnresolvedVariableError` before any request, and a `__proto__` key in the body stays data.
+
+### Tests
+
+- Browser test page: no more `Uncaught TypeError: self[opt] is not a function` at load (`mocha.setup({ ignoreLeaks })`,
+  an option mocha dropped; leak checking is off by default) nor the `favicon.ico` 404.
+- `tests/connectors.test.js` imports from `../ts/index.ts` (`appTemplates`), as the other suites do. [CH22], [CH23]: nested
+  body expansion. [MSL1]-[MSL6]: MonitorScope live updates with the real `@pryv/monitor` Monitor and Socket update
+  method on stubbed reads and socket.
 
 ## [2.128.0] - 2026-12-14
 
