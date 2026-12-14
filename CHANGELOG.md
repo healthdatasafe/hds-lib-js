@@ -2,20 +2,24 @@
 
 ## [Unreleased]
 
-Needs data-model 4.87.0 (`answer.basis` `handed-over`, `handed-over-corrected`, data-model PR #200): until that pack is
-published, `checkConversationItem` refuses the new bases against the published pack and the hand-over tests fail (run them with
-`HDS_TEST_MODEL_BASE` on a local build of the data-model branch).
+To be released as 2.130.0. Needs data-model 4.87.0 (`answer.basis` `handed-over`, `handed-over-corrected`, data-model
+PR #200): until that pack is published, the hand-over tests fail against it (run them with `HDS_TEST_MODEL_BASE` on a local
+build of the data-model branch).
 
-### Changed
+### Changed (2.130.0)
 
 - **A hand-over says what it sent** (B-2026-12-09-15, plan 156 A-3; data-model 4.87.0, CONVERSATION.md § A value handed
   over): `handOverProposedValues` answers the values it sent `skip` with `basis: handed-over` (a `confirm` decision: sent as
   proposed) or `handed-over-corrected` (a `correct` decision, or a value typed for a box not read, `entries`), one answer per
   basis, instead of one plain `skip`. The state stays `skipped`, so the Reader still finishes the document. It returns
   `answers` (every answer written) beside `answer` (the first). With `conversation` (a Reader session's draft) nothing is
-  answered, as before (`answers: []`). What the check leaves open is untouched (the partner app's plain `skip`).
-- `BASES.HANDED_OVER`, `BASES.HANDED_OVER_CORRECTED`; `conversationOf` counts them on a `skip` of proposed values only
-  (`basisFits`), and `ProposedValueView.handedOver` (`'as-proposed' | 'corrected' | null`) says which, null for a plain skip.
+  answered, as before (`answers: []`). What the check leaves open is untouched (the partner app's plain `skip`). On a
+  loaded pack that does not list the bases (before 4.87.0; `handOverBasesKnown()`, checked before any add is written), one
+  plain `skip` as before, still conformant.
+- `BASES.HANDED_OVER`, `BASES.HANDED_OVER_CORRECTED`, `handOverBasesKnown()`; `conversationOf` counts them on a `skip` of
+  proposed values only (`basisFits`), and `ProposedValueView.handedOver` (`'as-proposed' | 'corrected' | null`) says which:
+  among the value's counting skips, the latest with a hand-over basis (a later plain skip, an end-of-check sweep or an older
+  device, does not take it back); null when none.
   `checkConversationItem` / `checkAnswerFor`: only with `skip`, on candidates, on proposed values (an `ask` included: a hand-over
   sends a checked ask's box), never on a question or a proposed document. `answerProposedValues` takes them as `basis`; its
   resume over `ANSWER_MAX` candidates matches the basis too (a plain skip is not a hand-over's).

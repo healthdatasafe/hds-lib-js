@@ -797,7 +797,7 @@ export interface ProposedValueView {
   /** The candidate that replaces it (`replaces`), when re-proposed after a question. */
   replacedBy: string | null;
   /**
-   * Data-model 4.87.0, B-2026-12-09-15: `skipped` by a professional's hand-over, the value sent to the person as proposed
+   * 2.130.0 (data-model 4.87.0, B-2026-12-09-15): `skipped` by a professional's hand-over, the value sent to the person as proposed
    * (`basis: handed-over`) or corrected (`handed-over-corrected`); null otherwise (a plain `skip` included). The state stays
    * `skipped`. Set by `conversationOf`; a view built elsewhere (a Reader session's draft) may leave it out.
    */
@@ -959,7 +959,10 @@ export function conversationOf (items: ConversationItem[], about: string): Docum
     else if (latest?.content.action === 'skip') state = 'skipped';
     else if (latest?.content.action === 'request-item') state = 'requested';
     else if (latest?.content.action === 'duplicate') state = 'duplicate';
-    const handedOver = state === 'skipped' ? HANDED_OVER_OF[latest?.content.basis as string] ?? null : null;
+    // 4.87.0 (Fable, data-model#200): among its counting skips, the latest with a hand-over basis says it; a later plain
+    // skip (an end-of-check sweep, an older device) does not take it back
+    const handOverSkip = onIt.filter(a => a.content.action === 'skip' && isHandedOverBasis(a.content.basis)).at(-1);
+    const handedOver = state === 'skipped' && handOverSkip != null ? HANDED_OVER_OF[handOverSkip.content.basis] : null;
     return { item, candidateId, state, answer: latest, writtenEventId: null, replacedBy: replacement, handedOver };
   });
 
@@ -1026,7 +1029,7 @@ const TIME_PRECISIONS = new Set(['day', 'month', 'year', 'unknown']);
 
 /**
  * The answers' bases (R3): `profile-match` confirms `is-this-yours`, `existing-value` marks proposed values `duplicate`,
- * `not-pending` skips a proposed document; data-model 4.87.0 (B-2026-12-09-15): `handed-over` / `handed-over-corrected`
+ * `not-pending` skips a proposed document; 2.130.0 (data-model 4.87.0, B-2026-12-09-15): `handed-over` / `handed-over-corrected`
  * skip proposed values a professional's hand-over sent to the person, as proposed or corrected (§ A value handed over).
  */
 export const BASES = {
@@ -1048,6 +1051,15 @@ function basisFits (answer: Record<string, any>, target: ConversationItem): bool
   if (answer.basis === BASES.NOT_PENDING) return answer.action === 'skip' && target.kind === 'proposed-document';
   if (isHandedOverBasis(answer.basis)) return answer.action === 'skip' && target.kind === 'proposed-value';
   return false;
+}
+
+/**
+ * 2.130.0: whether the loaded pack lists the hand-over bases (data-model 4.87.0): a `skip` of a proposed value with each passes the
+ * pack's schema. False on an older pack (or none loaded): a hand-over then answers a plain `skip`, still conformant.
+ */
+export function handOverBasesKnown (): boolean {
+  const probe = { kind: 'answer', inReplyTo: 'probe', about: 'probe', action: 'skip', candidateIds: ['probe'] };
+  return [BASES.HANDED_OVER, BASES.HANDED_OVER_CORRECTED].every(basis => checkConversationItem({ ...probe, basis }).length === 0);
 }
 
 /**

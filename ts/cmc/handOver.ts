@@ -7,7 +7,7 @@
  * - The professional's own HDS account is the person of a conversation with the Reader (CONVERSATION.md): the picture is
  *   a document of the professional's, the draft lands on the professional's `received` child, the professional answers on
  *   its `sent` child. A value handed over is answered `skip` there: nothing was written on the professional's account.
- *   Data-model 4.87.0 (B-2026-12-09-15): that `skip` says why, `basis: handed-over` (sent as proposed) or
+ *   2.130.0 (data-model 4.87.0, B-2026-12-09-15): that `skip` says why, `basis: handed-over` (sent as proposed) or
  *   `handed-over-corrected` (sent corrected, or typed for a box not read), so the Reader tells it from a value set aside.
  * - The professional is also a CMC contact of hers (it invited her, she accepted): `read` on her items and its own `corr-`
  *   child of `entry-corrections` (CORRECTIONS.md). A checked value goes to her as one `correction/entry-v1` `add` on that
@@ -28,7 +28,7 @@ import { ENTRY_CORRECTION, PROFESSIONAL_ROLES, buildCorrection, currentCorrectio
 import type { CorrectionLike, ProfessionalRole } from '../HDSModel/corrections.ts';
 import { isCorrectionStreamId } from './correctionIds.ts';
 import {
-  BASES, CONFIRMABLE_STATUSES, answerProposedValues, answeredDateOf, askCoverRefusal, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows,
+  BASES, CONFIRMABLE_STATUSES, answerProposedValues, handOverBasesKnown, answeredDateOf, askCoverRefusal, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows,
   holdsProposedValue, isAsk, isStamp, listConversationItems, onComparedDay, proposalRefusal, stampsNotShown
 } from './conversation.ts';
 import { CURATION_KEY } from './curation.ts';
@@ -573,10 +573,11 @@ export interface HandOverTarget {
  * her consent is read fresh first (`checkReaderCheckConsent`, throws `person-consent-required`). An accepted decision
  * becomes one `add` on `to.streamId`, written through `to.connection` unless that child already holds the same
  * (`sameAddCorrection`: a second run writes none twice). Then `skip` answers on the professional's `sent` child for the
- * candidates sent (nothing was written on the professional's account), so the Reader can finish the document. Data-model
- * 4.87.0 (B-2026-12-09-15): one with `basis: handed-over` for the values sent as proposed (`confirm`), one with
+ * candidates sent (nothing was written on the professional's account), so the Reader can finish the document. 2.130.0
+ * (data-model 4.87.0, B-2026-12-09-15): one with `basis: handed-over` for the values sent as proposed (`confirm`), one with
  * `handed-over-corrected` for those sent corrected (`correct`) or typed (`entries`); `answer` is the first written,
- * `answers` every one. A Reader on an older hds-lib does not count such an answer (an unknown basis, R8): the value stays
+ * `answers` every one. On a loaded pack before 4.87.0 (`handOverBasesKnown` false, checked before any add is written):
+ * one plain `skip`, as before, still valid. A Reader on an older hds-lib does not count such an answer (an unknown basis, R8): the value stays
  * open and the document never reaches `done`, so the Reader is upgraded before any app sends them.
  *
  * 2.100.0, a Reader session's draft (plan 128 phase S, `readerSession.toDocumentConversation`): with `params.conversation`
@@ -670,6 +671,8 @@ export async function handOverProposedValues (
   if (Object.keys(map).length > 0 && anchored.length > 0 && !anchored.some(id => typeof map[id] === 'string')) {
     throw new HDSLibError(`handOverProposedValues: source.attachments matches none of the values' attachments (keys are the copy's attachment ids: ${anchored.join(', ')})`, { reason: 'source-attachments-mismatch', expected: anchored });
   }
+  // 4.87.0: decided before any add is written; an older pack refuses the bases, so the plain skip of before (still valid)
+  const withBasis = given == null && handOverBasesKnown();
   const existing =currentCorrections(await to.connection.apiOne('events.get', { streams: [to.streamId], types: [ENTRY_CORRECTION], state: 'all', limit: 2000 } as any, 'events') as CorrectionLike[]);
   const sent: Array<{ candidateId: string; correctionId: string }> = [];
   for (const a of accepted) {
@@ -690,14 +693,16 @@ export async function handOverProposedValues (
   // 4.87.0 (B-2026-12-09-15): the skip says why, one answer per basis; a candidate sent corrected is never also "as proposed"
   const correctedIds = new Set(accepted.filter(a => a.corrected).map(a => a.pv.candidateId));
   const sentIds = [...new Set(sent.map(s => s.candidateId))];
-  const groups: Array<{ basis: 'handed-over' | 'handed-over-corrected'; candidateIds: string[] }> = [
-    { basis: BASES.HANDED_OVER, candidateIds: sentIds.filter(id => !correctedIds.has(id)) },
-    { basis: BASES.HANDED_OVER_CORRECTED, candidateIds: sentIds.filter(id => correctedIds.has(id)) }
-  ];
+  const groups: Array<{ basis?: 'handed-over' | 'handed-over-corrected'; candidateIds: string[] }> = withBasis
+    ? [
+        { basis: BASES.HANDED_OVER, candidateIds: sentIds.filter(id => !correctedIds.has(id)) },
+        { basis: BASES.HANDED_OVER_CORRECTED, candidateIds: sentIds.filter(id => correctedIds.has(id)) }
+      ]
+    : [{ candidateIds: sentIds }];
   const answers: AnswerWritten[] = [];
   for (const g of groups) {
     if (g.candidateIds.length === 0) continue;
-    const a = await answerProposedValues(readerConnection!, readerRel!, { about: params.about, candidateIds: g.candidateIds, action: 'skip', basis: g.basis, shownAt: params.shownAt });
+    const a = await answerProposedValues(readerConnection!, readerRel!, { about: params.about, candidateIds: g.candidateIds, action: 'skip', ...(g.basis != null ? { basis: g.basis } : {}), shownAt: params.shownAt });
     answers.push(a, ...(a.more ?? []));
   }
   return { answer: answers[0] ?? null, answers, refused, sent };

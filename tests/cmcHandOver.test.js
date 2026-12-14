@@ -287,12 +287,47 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     // risk 1 (deploy order): a basis this version does not know is not counted, so the value stays open and nothing ends the
     // work; a reader before data-model 4.87.0 reads `handed-over` the same way, hence readers upgrade before the writer
     assert.deepStrictEqual([view({ ...answer, action: 'skip', basis: 'handed-over-later' }).proposedValues[0]].map(p => [p.state, p.handedOver]), [['open', null]]);
+    // rule 4 (Fable, data-model#200): the latest skip with a hand-over basis says it; a later plain skip does not take it back
+    const later = { id: 'a2', type: cv.ET_CONVERSATION, streamIds: ['s'], time: 3, created: 3, modified: 3, content: { ...answer, action: 'skip' } };
+    const swept = cv.conversationOf(items({ ...answer, action: 'skip', basis: 'handed-over-corrected' }, []).concat(cv.parseConversationItems([later], { received: 'r', sent: 's' })), DOC);
+    assert.deepStrictEqual([swept.proposedValues[0].state, swept.proposedValues[0].handedOver, swept.proposedValues[0].answer.id], ['skipped', 'corrected', 'a2']);
     // checkAnswerFor: on a question or a proposed document, refused
     const c = view({ ...answer, action: 'skip' });
     const q = c.questions[0].item;
     assert.ok(cv.checkAnswerFor({ kind: 'answer', inReplyTo: q.id, about: DOC, candidateIds: ['c1'], action: 'skip', basis: 'handed-over' }, q, c).length > 0);
     const pv = c.proposedValues[0].item;
     assert.deepStrictEqual(cv.checkAnswerFor({ ...answer, inReplyTo: pv.id, action: 'skip', basis: 'handed-over-corrected' }, pv, c), []);
+  });
+
+  it('[HOV17] B-2026-12-09-15: on a loaded pack without the hand-over bases (before data-model 4.87.0), one plain skip as before', async () => {
+    const { pro, rel, her, contact, conv } = await setup([ferritin('c1', 48), ferritin('c2', 84)]);
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'health-educator' };
+    const decisions = [{ candidateId: 'c1', action: 'confirm' }, { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-ferritin', type: 'concentration/ug-l', content: 86 } }];
+    const ets = getModel().eventTypes;
+    const original = ets.getEventTypeDefinition;
+    const own = Object.hasOwn(ets, 'getEventTypeDefinition');
+    const strip = (o) => {
+      if (Array.isArray(o)) return o.map(strip);
+      if (o == null || typeof o !== 'object') return o;
+      const out = Object.fromEntries(Object.entries(o).map(([k, v]) => [k, strip(v)]));
+      if (Array.isArray(out.enum)) out.enum = out.enum.filter(v => v !== 'handed-over' && v !== 'handed-over-corrected');
+      return out;
+    };
+    ets.getEventTypeDefinition = function (type) { const d = original.call(this, type); return type === cv.ET_CONVERSATION ? strip(d) : d; };
+    try {
+      assert.strictEqual(cv.handOverBasesKnown(), false);
+      const out = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+      assert.strictEqual(out.sent.length, 2);
+      assert.strictEqual(out.answers.length, 1);
+      const c = await conv();
+      assert.deepStrictEqual(c.answers.map(a => [a.content.action, a.content.basis, a.content.candidateIds]), [['skip', undefined, ['c1', 'c2']]]);
+      assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['c1', 'skipped', null], ['c2', 'skipped', null]]);
+    } finally {
+      if (own) ets.getEventTypeDefinition = original;
+      else delete ets.getEventTypeDefinition;
+    }
+    assert.strictEqual(cv.handOverBasesKnown(), true, 'the pack of the tests lists them');
   });
 
   it('[HOV11] B-2026-12-01-24: an add sent before D76 (no provenance) is superseded by the one with it, never reused', async () => {
