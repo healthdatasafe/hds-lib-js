@@ -18,10 +18,14 @@ import {
   expand,
   executeHook,
   executeDisconnect,
+  userApiUrlOf,
+  HOOK_CAPABILITIES,
+  HOOK_NETWORK_ERROR_CODE,
   UnresolvedVariableError,
   HookInitiateError,
   HookOpenUrlError
 } from '../ts/appTemplates/hookExecutor.ts';
+import * as hdsLib from '../ts/index.ts';
 import { offerStreamsToCreate, offerStreamsToApiCalls } from '../ts/appTemplates/offerStreams.ts';
 
 const NOW = 1_800_000_000;
@@ -319,6 +323,103 @@ describe('[CONH] connectors: hook executor', function () {
     await executeDisconnect(miraHook, ctx());
     stubFetch(() => { throw new Error('must not be called'); });
     await executeDisconnect(embedHook, ctx());
+    assert.equal(fetched.length, 0);
+  });
+
+  it('[CH08] userApiUrlOf: the account URL without the token (subdomain and dnsLess), query and hash dropped, trailing slash', () => {
+    assert.equal(userApiUrlOf(API_ENDPOINT), 'https://alice.core.test/');
+    assert.equal(userApiUrlOf('https://alice.core.test/'), 'https://alice.core.test/');
+    assert.equal(userApiUrlOf('https://tok@alice.api.datasafe.dev'), 'https://alice.api.datasafe.dev/');
+    assert.equal(userApiUrlOf('https://ckabc123@demo.datasafe.dev/alice/'), 'https://demo.datasafe.dev/alice/');
+    assert.equal(userApiUrlOf('https://ckabc123@demo.datasafe.dev/alice'), 'https://demo.datasafe.dev/alice/');
+    assert.equal(userApiUrlOf('https://tok@alice.core.test:8443/?auth=tok#frag'), 'https://alice.core.test:8443/');
+    // tokens with the odd characters Pryv allows in a token, a `:` (read as a password) and an `@` (two `@`)
+    for (const token of ["c!$&'()*+,;=._~-x", 'tok:secret', 'to@ken']) {
+      const out = userApiUrlOf(`https://${token}@alice.core.test/`);
+      assert.equal(out, 'https://alice.core.test/', token);
+      assert.ok(!out.includes('tok') && !out.includes('secret') && !out.includes('@'), token);
+    }
+  });
+
+  it('[CH09] userApiUrlOf refuses what is not an http(s) URL, or reads another host, without naming the input', () => {
+    for (const bad of ['not a url token-abc', 'javascript:token-abc', 'https://evil.test/token-abc@alice.core.test/', 'https://evil.test?token-abc@alice.core.test/', 'https://evil.test#token-abc@alice.core.test/']) {
+      assert.throws(() => userApiUrlOf(bad), (e) => e instanceof TypeError && e.message.startsWith('userApiUrlOf: ') && !e.message.includes('token-abc'), bad);
+    }
+  });
+
+  it('[CH10] ${userApiUrl} is expanded in initiate url, auth and body, the open params, and disconnect; unresolved only when used with an unusable apiEndpoint', async () => {
+    const hook = {
+      initiate: { url: '${userApiUrl}adapter/ehr/initiate', auth: 'ApiEndpoint ${apiEndpoint}', body: { base: '${userApiUrl}' } },
+      open: { url: '${openUrl}', params: { account: '${userApiUrl}' } },
+      disconnect: { url: '${userApiUrl}adapter/ehr/revoke', auth: 'Bearer ${userApiUrl}' }
+    };
+    stubFetch(() => new Response(JSON.stringify({ openUrl: 'https://auth-us.test/adapter/ehr/pick' }), { status: 200 }));
+    const res = await executeHook(hook, ctx({ apiEndpoint: 'https://tok@demo.datasafe.dev/alice/' }));
+    assert.equal(fetched[0].url, 'https://demo.datasafe.dev/alice/adapter/ehr/initiate');
+    assert.equal(fetched[0].init.headers.Authorization, 'ApiEndpoint https://tok@demo.datasafe.dev/alice/');
+    assert.deepEqual(JSON.parse(fetched[0].init.body), { base: 'https://demo.datasafe.dev/alice/' });
+    assert.equal(new URL(res.finalUrl).searchParams.get('account'), 'https://demo.datasafe.dev/alice/');
+    stubFetch(() => new Response(JSON.stringify({ revoked: true }), { status: 200 }));
+    await executeDisconnect(hook, ctx());
+    assert.equal(fetched[0].url, 'https://alice.core.test/adapter/ehr/revoke');
+    assert.equal(fetched[0].init.headers.Authorization, 'Bearer https://alice.core.test/');
+    // an apiEndpoint that gives no userApiUrl: unresolved where used, untouched elsewhere
+    stubFetch(() => { throw new Error('must not be called'); });
+    await assert.rejects(executeHook(hook, ctx({ apiEndpoint: 'https://evil.test/x@alice.core.test/' })),
+      (e) => e instanceof UnresolvedVariableError && e.variable === 'userApiUrl' && !e.message.includes('evil'));
+    assert.equal((await executeHook(embedHook, ctx({ apiEndpoint: 'not a url' }))).mode, 'iframe');
+  });
+
+  it('[CH11] the hookUserApiUrl capability is advertised, from the package entry too', () => {
+    assert.equal(HOOK_CAPABILITIES.hookUserApiUrl, true);
+    assert.ok(Object.isFrozen(HOOK_CAPABILITIES));
+    assert.equal(hdsLib.appTemplates.HOOK_CAPABILITIES.hookUserApiUrl, true);
+    assert.equal(hdsLib.appTemplates.userApiUrlOf(API_ENDPOINT), 'https://alice.core.test/');
+  });
+
+  it('[CH12] a non-OK initiate keeps the server error id (bridge errorObject.id, core error.id, code) and the status, never the message', async () => {
+    const cases = [
+      [400, { error: 'Region Unknown For This Patient', errorObject: { id: 'ehr-region-unknown' } }, 'ehr-region-unknown'],
+      [421, { error: { id: 'wrong-core', message: 'Wrong Core Message' } }, 'wrong-core'],
+      [503, { error: { id: 'api-unavailable', message: 'Down For Maintenance' } }, 'api-unavailable'],
+      [400, { error: 'Registry Invalid Message', code: 'ehr-registry-invalid' }, 'ehr-registry-invalid'],
+      [400, { error: 'lowercase-message', errorObject: { id: 'Not An Id!' } }, undefined],
+      [400, { errorObject: { id: 'a'.repeat(65) } }, undefined],
+      [500, 'Internal Server Error Page', undefined]
+    ];
+    for (const [status, body, code] of cases) {
+      stubFetch(() => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status }));
+      await assert.rejects(executeHook(miraHook, ctx()), (e) => {
+        assert.ok(e instanceof HookInitiateError);
+        assert.equal(e.status, status);
+        assert.equal(e.code, code, JSON.stringify(body));
+        assert.ok(!/Message|Maintenance|Unknown|Page/.test(e.message), e.message);
+        return true;
+      });
+    }
+    stubFetch(() => { throw new TypeError('Failed to fetch'); });
+    await assert.rejects(executeHook(miraHook, ctx()), (e) => e instanceof HookInitiateError && e.code === 'network' && e.code === HOOK_NETWORK_ERROR_CODE && e.status === undefined);
+  });
+
+  it('[CH13] executeDisconnect returns what the partner answered (revoked, error id, status) and never throws', async () => {
+    stubFetch(() => new Response(JSON.stringify({ revoked: true, connections: 1 }), { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: true });
+    stubFetch(() => new Response(JSON.stringify({ revoked: false, error: 'ehr-revocation-pending', connections: 1, failed: 1 }), { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: false, code: 'ehr-revocation-pending' });
+    stubFetch(() => new Response('', { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200 });
+    stubFetch(() => new Response(JSON.stringify({ error: 'internal', errorObject: { id: 'credential-delete-failed' } }), { status: 400 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 400, code: 'credential-delete-failed' });
+    // on an error answer, a bare `error` string is a message, not an id
+    stubFetch(() => new Response(JSON.stringify({ error: 'internal' }), { status: 500 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 500 });
+    stubFetch(() => new Response(JSON.stringify({ error: { id: 'wrong-core', message: 'x' } }), { status: 421 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, status: 421, code: 'wrong-core' });
+    stubFetch(() => { throw new TypeError('Failed to fetch'); });
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: false, code: 'network' });
+    stubFetch(() => { throw new Error('must not be called'); });
+    assert.deepEqual(await executeDisconnect(embedHook, ctx()), { ok: true });
+    assert.deepEqual(await executeDisconnect({ ...miraHook, disconnect: { url: '${nope}' } }, ctx()), { ok: false, code: 'unresolved-variable' });
     assert.equal(fetched.length, 0);
   });
 });

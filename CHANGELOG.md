@@ -1,6 +1,29 @@
 # Changelog
 
-## [Unreleased]
+## [2.128.0] - 2026-12-14
+
+### Added
+
+- **Hook variable `${userApiUrl}`** (plan 133 G8): the account's API URL without its token, from the apiEndpoint through
+  `new URL` (user info, query and hash dropped, path kept with a trailing slash): `https://alice.api.datasafe.dev/`, or
+  `https://demo.datasafe.dev/alice/` on a dnsLess platform. Expanded in the initiate / disconnect `url`, `auth` and body
+  strings and the open params, by `executeHook` and `executeDisconnect`. An apiEndpoint with an `@` outside its user info
+  gives none (`UnresolvedVariableError('userApiUrl')` only where a template uses it).
+- `appTemplates.userApiUrlOf(apiEndpoint)`: the same value, for apps that expand a hook URL themselves (the webapp's
+  `lastSyncService`, the account app). Throws a `TypeError` that never names the input.
+- `appTemplates.HOOK_CAPABILITIES` (`{ hookUserApiUrl: true }`): merged by an app into the capabilities it checks against
+  a catalogue entry's `requiresCapability`, so builds on an older hds-lib never offer an entry that needs `${userApiUrl}`.
+- `HookInitiateError.code` and `.status`: a non-OK initiate keeps the server's error id (a bridge's `errorObject.id`, the
+  core's `error.id` such as `wrong-core` / `api-unavailable`, or a top-level `code`), only when it matches
+  `^[a-z0-9-]{1,64}$`; the server's message is never kept. A fetch that rejects (offline, or the core's own 421/5xx,
+  which carry no CORS headers) has `code: 'network'` (`appTemplates.HOOK_NETWORK_ERROR_CODE`). `reason` is unchanged.
+
+### Changed
+
+- `executeDisconnect` resolves a `DisconnectResult` `{ ok, revoked?, code?, status? }` instead of `undefined`, read from
+  the answer (`revoked`, the error id; on a 2xx a bare `error` id such as the EHR bridge's `ehr-revocation-pending`).
+  It still never throws and still logs failures, so a caller that ignores the result behaves as before. Apps should
+  show `revoked: false` with `ehr-revocation-pending` / `ehr-disconnect-pending` as "disconnecting", not disconnected.
 
 ### Security
 

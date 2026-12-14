@@ -58,13 +58,88 @@ export class UnresolvedVariableError extends Error {
   }
 }
 
+/**
+ * The hook capabilities this hds-lib supports, for catalogue entries that carry
+ * `requiresCapability`: an app merges them into the capabilities it checks, so an
+ * entry needing a newer hook feature stays hidden from builds whose hds-lib lacks it.
+ * - `hookUserApiUrl`: the `${userApiUrl}` template variable.
+ */
+export const HOOK_CAPABILITIES: Readonly<Record<string, true>> = Object.freeze({
+  hookUserApiUrl: true
+});
+
+/** A server-given error id is kept only in this shape; the server's message never is. */
+const ERROR_CODE_PATTERN = /^[a-z0-9-]{1,64}$/;
+
+/** `code` of a fetch that rejected (no answer readable: offline, DNS, or a core's own 421/5xx without CORS). */
+export const HOOK_NETWORK_ERROR_CODE = 'network';
+
 export class HookInitiateError extends Error {
   readonly reason: string;
-  constructor (reason: string, options?: ErrorOptions) {
+  /**
+   * The error id the server answered (`errorObject.id` from a bridge, `error.id` from
+   * the core such as `wrong-core` or `api-unavailable`, or a top-level `code`), only
+   * when it matches `^[a-z0-9-]{1,64}$`; `network` when the request got no answer.
+   */
+  readonly code?: string;
+  /** HTTP status of a non-OK answer. */
+  readonly status?: number;
+  constructor (reason: string, options?: ErrorOptions & { code?: string; status?: number }) {
     super(`hook initiate failed: ${reason}`, options);
     this.name = 'HookInitiateError';
     this.reason = reason;
+    if (options?.code != null) this.code = options.code;
+    if (options?.status != null) this.status = options.status;
   }
+}
+
+/**
+ * What `executeDisconnect` observed. It never throws.
+ * - `ok`: the disconnect step answered 2xx (also `true` when the hook has no disconnect step).
+ * - `revoked`: the boolean `revoked` of the answer's body, when it has one.
+ * - `code`: the answer's error id (same rules as `HookInitiateError.code`), `network` when
+ *   the request got no answer, `unresolved-variable` when the step could not be built.
+ * - `status`: the HTTP status, when there was an answer.
+ *
+ * `revoked: false` with `code` `ehr-revocation-pending` (or `ehr-disconnect-pending`) means
+ * the partner has not confirmed the revocation yet: show the connection as "disconnecting",
+ * not as disconnected.
+ */
+export interface DisconnectResult {
+  ok: boolean;
+  revoked?: boolean;
+  code?: string;
+  status?: number;
+}
+
+/**
+ * The account's API base URL without its token, for `${userApiUrl}`: the apiEndpoint
+ * parsed by `new URL`, user name and password cleared, query and hash dropped, the path
+ * kept with a trailing slash (`https://<user>.<domain>/`, or `https://<host>/<user>/`
+ * on a dnsLess platform). Throws (without the apiEndpoint in the message) when it is not
+ * an http(s) URL or an `@` sits outside its user info (a URL another parser would read
+ * with a different host).
+ */
+export function userApiUrlOf (apiEndpoint: string): string {
+  let url: URL;
+  try {
+    url = new URL(apiEndpoint);
+  } catch {
+    // the parser's error carries the input, which holds the token
+    throw new TypeError('userApiUrlOf: not a URL');
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new TypeError(`userApiUrlOf: scheme "${url.protocol}" refused`);
+  }
+  if (apiEndpoint.includes('@') && url.username === '' && url.password === '') {
+    throw new TypeError('userApiUrlOf: ambiguous apiEndpoint');
+  }
+  url.username = '';
+  url.password = '';
+  url.search = '';
+  url.hash = '';
+  if (!url.pathname.endsWith('/')) url.pathname += '/';
+  return url.toString();
 }
 
 /** The URL to open is not `https:` (nor `http:` when allowed): never `javascript:`, `data:` or another scheme. */
@@ -88,11 +163,22 @@ export function expand (template: string, vars: Record<string, string>): string 
   });
 }
 
-export async function executeHook (hook: HookDescriptor, ctx: HookContext): Promise<HookResult> {
+/** The variables of a hook template; `userApiUrl` is absent (unresolved when used) if the apiEndpoint cannot give one. */
+function hookVars (ctx: HookContext): Record<string, string> {
   const vars: Record<string, string> = {
     apiEndpoint: ctx.apiEndpoint,
     returnUrl: ctx.returnUrl
   };
+  try {
+    vars.userApiUrl = userApiUrlOf(ctx.apiEndpoint);
+  } catch {
+    // left unset: a template using it throws UnresolvedVariableError('userApiUrl')
+  }
+  return vars;
+}
+
+export async function executeHook (hook: HookDescriptor, ctx: HookContext): Promise<HookResult> {
+  const vars = hookVars(ctx);
 
   const useResync = ctx.mode === 'resync' && hook.resync != null;
   const initiateStep: HookHttpStep | undefined = useResync ? hook.resync?.initiate : hook.initiate;
@@ -123,20 +209,59 @@ export async function executeHook (hook: HookDescriptor, ctx: HookContext): Prom
   };
 }
 
-// Best-effort: disconnect must always succeed locally, so errors are logged and swallowed.
-export async function executeDisconnect (hook: HookDescriptor, ctx: HookContext): Promise<void> {
+/**
+ * Best-effort: disconnect must always succeed locally, so it never throws; errors are
+ * logged. The result says what the partner answered (see `DisconnectResult`); a caller
+ * that ignores it behaves as before.
+ */
+export async function executeDisconnect (hook: HookDescriptor, ctx: HookContext): Promise<DisconnectResult> {
   const step = hook.disconnect;
-  if (step == null) return;
-  const vars: Record<string, string> = {
-    apiEndpoint: ctx.apiEndpoint,
-    returnUrl: ctx.returnUrl
-  };
+  if (step == null) return { ok: true };
+  const vars = hookVars(ctx);
+  let res: Response;
   try {
-    const res = await runHttpStep(step, vars);
-    if (!res.ok) logger.warn(`hookExecutor: disconnect HTTP ${res.status} (swallowed)`);
+    res = await runHttpStep(step, vars);
   } catch (err) {
     logger.warn('hookExecutor: disconnect error (swallowed):', err);
+    return { ok: false, code: err instanceof UnresolvedVariableError ? 'unresolved-variable' : HOOK_NETWORK_ERROR_CODE };
   }
+  if (!res.ok) logger.warn(`hookExecutor: disconnect HTTP ${res.status} (swallowed)`);
+  const body = await readJsonBody(res);
+  const result: DisconnectResult = { ok: res.ok, status: res.status };
+  if (typeof body?.revoked === 'boolean') result.revoked = body.revoked;
+  // the bridge's /revoke answers `{ revoked: false, error: '<id>' }` on a 200; on an error answer `error` is a message
+  const code = errorCodeOf(body, res.ok);
+  if (code != null) result.code = code;
+  return result;
+}
+
+/** The body of an answer as an object, or null (not JSON, not an object, unreadable). */
+async function readJsonBody (res: Response): Promise<Record<string, unknown> | null> {
+  try {
+    const json: unknown = await res.json();
+    return json != null && typeof json === 'object' && !Array.isArray(json) ? json as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function asCode (value: unknown): string | undefined {
+  return typeof value === 'string' && ERROR_CODE_PATTERN.test(value) ? value : undefined;
+}
+
+/**
+ * The error id of an answer's body: a bridge's `errorObject.id`, the core's `error.id`,
+ * a top-level `code`, and (`errorString`, a 2xx disconnect answer) `error` itself when it
+ * is an id. Only ids in `ERROR_CODE_PATTERN`; never a message.
+ */
+function errorCodeOf (body: Record<string, unknown> | null, errorString: boolean): string | undefined {
+  if (body == null) return undefined;
+  const errorObject = body.errorObject as Record<string, unknown> | null | undefined;
+  const error = body.error as Record<string, unknown> | string | null | undefined;
+  return asCode(typeof errorObject === 'object' ? errorObject?.id : undefined) ??
+    asCode(typeof error === 'object' ? error?.id : undefined) ??
+    asCode(body.code) ??
+    (errorString ? asCode(error) : undefined);
 }
 
 async function runInitiate (step: HookHttpStep, vars: Record<string, string>): Promise<void> {
@@ -145,10 +270,11 @@ async function runInitiate (step: HookHttpStep, vars: Record<string, string>): P
     res = await runHttpStep(step, vars);
   } catch (err) {
     if (err instanceof UnresolvedVariableError) throw err;
-    throw new HookInitiateError(`network: ${err instanceof Error ? err.message : String(err)}`, { cause: err as Error });
+    throw new HookInitiateError(`network: ${err instanceof Error ? err.message : String(err)}`, { cause: err as Error, code: HOOK_NETWORK_ERROR_CODE });
   }
   if (!res.ok) {
-    throw new HookInitiateError(`HTTP ${res.status}`);
+    const code = errorCodeOf(await readJsonBody(res), false);
+    throw new HookInitiateError(`HTTP ${res.status}`, { status: res.status, ...(code != null ? { code } : {}) });
   }
   let json: unknown;
   try {
