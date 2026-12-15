@@ -575,18 +575,34 @@ function formatNumber (eventType: string, content: number, model: any, unitLabel
   }
   if (eventType === 'ratio/proportion') {
     // A proportion (0-1) reads as a percentage: 0.057 → "5.7 %" (rounding drops float noise, e.g. 5.700000000000001).
-    return `${Math.round(content * 100 * 1e6) / 1e6} %`;
+    return `${localDigits(Math.round(content * 100 * 1e6) / 1e6)} %`;
   }
   if (hasAccountPreference('unitSystem')) {
     const system = resolveAccountPreference('unitSystem');
     const result = model.conversions.convert(eventType, content, system);
     if (result) {
       const symbol = getSymbol(result.targetEventType, model);
-      return symbol ? `${result.value} ${symbol}` : String(result.value);
+      return symbol ? `${localDigits(result.value)} ${symbol}` : localDigits(result.value);
     }
   }
   const symbol = unitLabel ?? getSymbol(eventType, model);
-  return symbol ? `${content} ${symbol}` : String(content);
+  return symbol ? `${localDigits(content)} ${symbol}` : localDigits(content);
+}
+
+/**
+ * A number in the preferred language's decimal separator (`64,2` in French), with the digits it has: no grouping,
+ * no rounding beyond float noise (up to 10 decimals), `fixed` decimals when given (an item's `precision`).
+ */
+function localDigits (value: number, fixed: number | null = null): string {
+  if (!Number.isFinite(value)) return String(value);
+  const opts: Intl.NumberFormatOptions = fixed != null
+    ? { useGrouping: false, minimumFractionDigits: fixed, maximumFractionDigits: fixed }
+    : { useGrouping: false, maximumFractionDigits: 10 };
+  try {
+    return new Intl.NumberFormat(getPreferredLocales()[0], opts).format(value);
+  } catch {
+    return fixed != null ? value.toFixed(fixed) : String(value);
+  }
 }
 
 /** Significant digits that strip binary-float noise (`0.42 * 100` → 42), far beyond any assay's precision. */
@@ -606,8 +622,8 @@ function formatNumberDisplay (eventType: string, content: number, display: any, 
   const multiplier: number = typeof display.multiplier === 'number' ? display.multiplier : 1;
   const scaled = content * multiplier;
   const text = typeof display.precision === 'number'
-    ? scaled.toFixed(display.precision)
-    : String(Number(scaled.toPrecision(FLOAT_NOISE_PRECISION)));
+    ? localDigits(scaled, display.precision)
+    : localDigits(Number(scaled.toPrecision(FLOAT_NOISE_PRECISION)));
   const suffix = display.suffix ? localizeText(display.suffix) : null;
   const unit = suffix || (multiplier === 1 ? (unitLabel ?? getSymbol(eventType, model)) : null);
   return unit ? `${text} ${unit}` : text;
@@ -633,7 +649,7 @@ function formatSlider (content: any, itemDef: any): string {
     precision = dot >= 0 ? Math.min(stepStr.length - dot - 1, 4) : 0;
   }
   const scaled = content * multiplier;
-  const text = scaled.toFixed(precision);
+  const text = localDigits(scaled, precision);
   const suffix = display.suffix ? localizeText(display.suffix) : '';
   return suffix ? `${text} ${suffix}` : text;
 }
