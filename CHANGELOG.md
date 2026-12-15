@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Tests** (B-2026-12-14-33): in a `git worktree add` checkout, the dev-API suites ([HDSP], [HDSDL], [ACCLL], [APAX]…)
+  failed their "before all" hook (16 failing) because the gitignored `.hds-test-demo` opt-in has no copy there; this
+  was taken for a flaky [HDSDL] hook. The opt-in of the clone's main checkout now counts for its worktrees. Tests only:
+  the library is unchanged.
+
 ## [2.132.0] - 2026-12-15
 
 ### Fixed
