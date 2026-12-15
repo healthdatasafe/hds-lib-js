@@ -98,9 +98,29 @@ function assertDemoOptIn () {
   if (proc.env.HDS_TEST_DEMO === '1') return;
   // mocha runs from the repo root; a `new URL(…, import.meta.url)` here would make webpack bundle the file
   const fs = proc.getBuiltinModule('node:fs');
+  const path = proc.getBuiltinModule('node:path');
   if (fs.existsSync(proc.cwd() + '/.hds-test-demo')) return;
+  const main = worktreeMainRoot(fs, path, proc.cwd());
+  if (main != null && fs.existsSync(main + '/.hds-test-demo')) return;
   throw new Error('These tests create accounts on demo.datasafe.dev, the Health Data Safe test platform. ' +
     'To run them, set HDS_TEST_DEMO=1 or create an empty .hds-test-demo file at the repo root (scripts/setup.sh does).');
+}
+
+/**
+ * A `git worktree add` checkout has no copy of the gitignored `.hds-test-demo`: the clone's opt-in is its main checkout's
+ * (B-2026-12-14-33: every dev-API suite failed its "before all" hook in a worktree, and was taken for a flaky test).
+ * Its `.git` is a file, `gitdir: <main>/.git/worktrees/<name>`; null for a main checkout or anything else.
+ * @returns {string|null}
+ */
+export function worktreeMainRoot (fs, path, dir) {
+  try {
+    if (!fs.statSync(dir + '/.git').isFile()) return null;
+    const gitdir = fs.readFileSync(dir + '/.git', 'utf8').match(/^gitdir: (.+)$/m)?.[1].trim();
+    const m = gitdir == null ? null : path.resolve(dir, gitdir).match(/^(.+)[/\\]\.git[/\\]worktrees[/\\][^/\\]+$/);
+    return m?.[1] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 async function createUserOnce (username, password, email) {
