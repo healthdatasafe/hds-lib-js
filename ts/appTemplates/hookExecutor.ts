@@ -111,6 +111,11 @@ export class HookInitiateError extends Error {
  *   a 2xx status; `unresolved-variable` when the step could not be built. An empty or
  *   non-JSON body that was read is no body: `ok` follows the status.
  * - `status`: the HTTP status, when there was an answer.
+ * - `unrevoked`: the answer's `unrevoked`, when it is a whole number > 0 (else absent): how
+ *   many of her connections the partner forgot without her portal confirming the
+ *   revocation (EHR bridge, past its 7-day cap). HDS no longer has access, but her portal
+ *   may still list it: tell her she can remove it there. It can come with `revoked: false`
+ *   (other connections still held).
  *
  * `revoked: false` with `code` `ehr-revocation-pending` (or `ehr-disconnect-pending`) means
  * the partner has not confirmed the revocation yet: show the connection as "disconnecting",
@@ -121,6 +126,7 @@ export interface DisconnectResult {
   revoked?: boolean;
   code?: string;
   status?: number;
+  unrevoked?: number;
 }
 
 /**
@@ -276,6 +282,8 @@ export async function executeDisconnect (hook: HookDescriptor, ctx: HookContext)
     const body = parseJsonObject(text);
     const result: DisconnectResult = { ok: res.ok, status: res.status };
     if (typeof body?.revoked === 'boolean') result.revoked = body.revoked;
+    const unrevoked = body?.unrevoked;
+    if (typeof unrevoked === 'number' && Number.isSafeInteger(unrevoked) && unrevoked > 0) result.unrevoked = unrevoked;
     // the bridge's /revoke answers `{ revoked: false, error: '<id>' }` on a 200; on an error answer `error` is a message
     const code = errorCodeOf(body, res.ok);
     if (code != null) result.code = code;

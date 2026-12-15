@@ -468,6 +468,17 @@ describe('[CONH] connectors: hook executor', function () {
     assert.equal(fetched.length, 0);
   });
 
+  it('[CH24] executeDisconnect passes the answer\'s `unrevoked` only when it is a whole number > 0', async () => {
+    stubFetch(() => new Response(JSON.stringify({ revoked: true, connections: 2, unrevoked: 1 }), { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: true, unrevoked: 1 });
+    stubFetch(() => new Response(JSON.stringify({ revoked: false, error: 'ehr-revocation-pending', held: 1, unrevoked: 2 }), { status: 200 }));
+    assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: false, code: 'ehr-revocation-pending', unrevoked: 2 });
+    for (const unrevoked of [0, -1, 1.5, '1', null, true, 1e300, Number.MAX_SAFE_INTEGER + 2]) {
+      stubFetch(() => new Response(JSON.stringify({ revoked: true, unrevoked }), { status: 200 }));
+      assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: true }, String(unrevoked));
+    }
+  });
+
   it('[CH17] an error id: errorObject.id, then error.id, then code (initiate and disconnect)', async () => {
     const all = { errorObject: { id: 'from-bridge' }, error: { id: 'from-core' }, code: 'from-code' };
     const noBridge = { error: { id: 'from-core' }, code: 'from-code' };
