@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [2.133.0] - 2026-12-15
 
 ### Fixed
 
