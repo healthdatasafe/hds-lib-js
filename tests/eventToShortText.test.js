@@ -27,9 +27,9 @@ describe('[ESTX] eventToShortText', () => {
   it('[EST3] number with unit symbol (mass/kg)', () => {
     const event = { content: 60, streamIds: ['body-weight'], type: 'mass/kg' };
     const result = eventToShortText(event);
-    // 'Kg' is the mass/kg symbol of the published model (it should read 'kg', upstream data-model fix pending);
-    // update this assertion when the pack ships the corrected symbol.
-    assert.equal(result, '60 Kg');
+    // the mirror's mass/kg symbol is 'Kg' (pryv upstream); hds-lib hands it out as 'kg' (SYMBOL_FIXES, B-2026-10-26-15);
+    // the assertion stays 'kg' once the mirror is corrected and the fix is dropped.
+    assert.equal(result, '60 kg');
   });
 
   describe('[EST27] number.display: multiplier and suffix as on entry (B-2026-10-26-22)', () => {
@@ -63,7 +63,7 @@ describe('[ESTX] eventToShortText', () => {
 
     it('[EST27d] the suffix is localized', () => {
       setPreferredLocales(['fr']);
-      assert.equal(eventToShortText(ev('body-blood-serum-ferritin', 2.1)), '2.1 ng/mL');
+      assert.equal(eventToShortText(ev('body-blood-serum-ferritin', 2.1)), '2,1 ng/mL', 'French decimals');
     });
 
     it('[EST27e] a display item is not converted to another unit system (it states how it reads)', () => {
@@ -73,7 +73,7 @@ describe('[ESTX] eventToShortText', () => {
 
     it('[EST27f] items without display are unchanged', () => {
       assert.equal(eventToShortText({ content: 12.5, streamIds: ['fertility-hormone-lh'], type: 'concentration/iu-l' }), '12.5 IU/L');
-      assert.equal(eventToShortText({ content: 60, streamIds: ['body-weight'], type: 'mass/kg' }), '60 Kg');
+      assert.equal(eventToShortText({ content: 60, streamIds: ['body-weight'], type: 'mass/kg' }), '60 kg');
     });
 
     it('[EST27g] eventToShortTextWithOrigin gives the same text, no origin', () => {
@@ -114,12 +114,12 @@ describe('[ESTX] eventToShortText', () => {
 
     it('[EST28d] the label is localized', () => {
       setPreferredLocales(['fr']);
-      assert.equal(eventToShortText(ev('body-blood-serum-amh', 'concentration/ug-l', 2.1)), '2.1 ng/mL');
+      assert.equal(eventToShortText(ev('body-blood-serum-amh', 'concentration/ug-l', 2.1)), '2,1 ng/mL', 'French decimals');
     });
 
     it('[EST28e] non-concentration variations keep the eventType symbol and the unit-system conversion', () => {
       // body-weight / body-height option labels are form words (Lbs, Feet), not symbols
-      assert.equal(eventToShortText(ev('body-weight', 'mass/kg', 60)), '60 Kg');
+      assert.equal(eventToShortText(ev('body-weight', 'mass/kg', 60)), '60 kg');
       assert.equal(eventToShortText(ev('body-weight', 'mass/lb', 130)), '130 lb');
       assert.equal(eventToShortText(ev('body-height', 'length/ft', 5.5)), '5.5 ft');
       HDSSettings._testInject('unitSystem', 'imperial');
@@ -945,7 +945,7 @@ describe('[ESTX] eventToShortText', () => {
     });
 
     it('[EST26f] a non-convertible event has no origin', () => {
-      assert.deepEqual(eventToShortTextWithOrigin({ content: 60, streamIds: ['body-weight'], type: 'mass/kg' }), { text: '60 Kg', origin: null });
+      assert.deepEqual(eventToShortTextWithOrigin({ content: 60, streamIds: ['body-weight'], type: 'mass/kg' }), { text: '60 kg', origin: null });
       assert.deepEqual(eventToShortTextWithOrigin(null), { text: null, origin: null });
     });
   });

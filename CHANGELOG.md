@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`eventToShortText` writes numbers in the preferred language** (HDS6, plan 157): `64,2 kg` in French, `64.2 kg` in
+  English (decimal separator only: no grouping, no rounding beyond float noise; `precision` and slider displays keep
+  their decimals). Before, the unit-symbol path printed the raw JS number (`64.2`) in every language.
+- **`mass/kg` reads `kg`, not `Kg`** (B-2026-10-26-15): `eventTypes.getEventTypeSymbol` corrects the mirrored pryv
+  symbol (`SYMBOL_FIXES`); the data-model pack cannot override a mirror `extras` key. Drop the entry once the mirror
+  carries `kg`.
+
 ## [2.131.0] - 2026-12-14
 
 ### Changed
