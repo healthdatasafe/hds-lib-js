@@ -20061,10 +20061,19 @@ class HDSModelEventTypes {
         return this.#model.modelData.eventTypes.extras[eventType];
     }
     getEventTypeSymbol(eventType) {
-        return this.#model.modelData.eventTypes.extras[eventType]?.symbol || null;
+        const symbol = this.#model.modelData.eventTypes.extras[eventType]?.symbol || null;
+        return (symbol != null && SYMBOL_FIXES[eventType]?.[symbol]) || symbol;
     }
 }
 exports.HDSModelEventTypes = HDSModelEventTypes;
+/**
+ * Symbols the mirrored pryv event types spell wrong, corrected where hds-lib hands them out: `mass/kg` reads `kg`,
+ * not `Kg` (B-2026-10-26-15). The data-model pack cannot override a mirror `extras` key; drop an entry once the
+ * mirror carries the right symbol (only the exact wrong spelling is replaced).
+ */
+const SYMBOL_FIXES = {
+    'mass/kg': { Kg: 'kg' }
+};
 
 
 /***/ },
@@ -22654,18 +22663,35 @@ function formatNumber(eventType, content, model, unitLabel = null) {
     }
     if (eventType === 'ratio/proportion') {
         // A proportion (0-1) reads as a percentage: 0.057 → "5.7 %" (rounding drops float noise, e.g. 5.700000000000001).
-        return `${Math.round(content * 100 * 1e6) / 1e6} %`;
+        return `${localDigits(Math.round(content * 100 * 1e6) / 1e6)} %`;
     }
     if ((0, accountPreferences_ts_1.hasAccountPreference)('unitSystem')) {
         const system = (0, accountPreferences_ts_1.resolveAccountPreference)('unitSystem');
         const result = model.conversions.convert(eventType, content, system);
         if (result) {
             const symbol = getSymbol(result.targetEventType, model);
-            return symbol ? `${result.value} ${symbol}` : String(result.value);
+            return symbol ? `${localDigits(result.value)} ${symbol}` : localDigits(result.value);
         }
     }
     const symbol = unitLabel ?? getSymbol(eventType, model);
-    return symbol ? `${content} ${symbol}` : String(content);
+    return symbol ? `${localDigits(content)} ${symbol}` : localDigits(content);
+}
+/**
+ * A number in the preferred language's decimal separator (`64,2` in French), with the digits it has: no grouping,
+ * no rounding beyond float noise (up to 10 decimals), `fixed` decimals when given (an item's `precision`).
+ */
+function localDigits(value, fixed = null) {
+    if (!Number.isFinite(value))
+        return String(value);
+    const opts = fixed != null
+        ? { useGrouping: false, minimumFractionDigits: fixed, maximumFractionDigits: fixed }
+        : { useGrouping: false, maximumFractionDigits: 10 };
+    try {
+        return new Intl.NumberFormat((0, localizeText_ts_1.getPreferredLocales)()[0], opts).format(value);
+    }
+    catch {
+        return fixed != null ? value.toFixed(fixed) : String(value);
+    }
 }
 /** Significant digits that strip binary-float noise (`0.42 * 100` → 42), far beyond any assay's precision. */
 const FLOAT_NOISE_PRECISION = 12;
@@ -22683,8 +22709,8 @@ function formatNumberDisplay(eventType, content, display, model, unitLabel = nul
     const multiplier = typeof display.multiplier === 'number' ? display.multiplier : 1;
     const scaled = content * multiplier;
     const text = typeof display.precision === 'number'
-        ? scaled.toFixed(display.precision)
-        : String(Number(scaled.toPrecision(FLOAT_NOISE_PRECISION)));
+        ? localDigits(scaled, display.precision)
+        : localDigits(Number(scaled.toPrecision(FLOAT_NOISE_PRECISION)));
     const suffix = display.suffix ? (0, localizeText_ts_1.localizeText)(display.suffix) : null;
     const unit = suffix || (multiplier === 1 ? (unitLabel ?? getSymbol(eventType, model)) : null);
     return unit ? `${text} ${unit}` : text;
@@ -22712,7 +22738,7 @@ function formatSlider(content, itemDef) {
         precision = dot >= 0 ? Math.min(stepStr.length - dot - 1, 4) : 0;
     }
     const scaled = content * multiplier;
-    const text = scaled.toFixed(precision);
+    const text = localDigits(scaled, precision);
     const suffix = display.suffix ? (0, localizeText_ts_1.localizeText)(display.suffix) : '';
     return suffix ? `${text} ${suffix}` : text;
 }
@@ -69194,9 +69220,9 @@ describe('[ESTX] eventToShortText', () => {
   it('[EST3] number with unit symbol (mass/kg)', () => {
     const event = { content: 60, streamIds: ['body-weight'], type: 'mass/kg' };
     const result = (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(event);
-    // 'Kg' is the mass/kg symbol of the published model (it should read 'kg', upstream data-model fix pending);
-    // update this assertion when the pack ships the corrected symbol.
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(result, '60 Kg');
+    // the mirror's mass/kg symbol is 'Kg' (pryv upstream); hds-lib hands it out as 'kg' (SYMBOL_FIXES, B-2026-10-26-15);
+    // the assertion stays 'kg' once the mirror is corrected and the fix is dropped.
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(result, '60 kg');
   });
 
   describe('[EST27] number.display: multiplier and suffix as on entry (B-2026-10-26-22)', () => {
@@ -69230,7 +69256,7 @@ describe('[ESTX] eventToShortText', () => {
 
     it('[EST27d] the suffix is localized', () => {
       (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_3__.setPreferredLocales)(['fr']);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(ev('body-blood-serum-ferritin', 2.1)), '2.1 ng/mL');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(ev('body-blood-serum-ferritin', 2.1)), '2,1 ng/mL', 'French decimals');
     });
 
     it('[EST27e] a display item is not converted to another unit system (it states how it reads)', () => {
@@ -69240,7 +69266,7 @@ describe('[ESTX] eventToShortText', () => {
 
     it('[EST27f] items without display are unchanged', () => {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)({ content: 12.5, streamIds: ['fertility-hormone-lh'], type: 'concentration/iu-l' }), '12.5 IU/L');
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)({ content: 60, streamIds: ['body-weight'], type: 'mass/kg' }), '60 Kg');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)({ content: 60, streamIds: ['body-weight'], type: 'mass/kg' }), '60 kg');
     });
 
     it('[EST27g] eventToShortTextWithOrigin gives the same text, no origin', () => {
@@ -69281,12 +69307,12 @@ describe('[ESTX] eventToShortText', () => {
 
     it('[EST28d] the label is localized', () => {
       (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_3__.setPreferredLocales)(['fr']);
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(ev('body-blood-serum-amh', 'concentration/ug-l', 2.1)), '2.1 ng/mL');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(ev('body-blood-serum-amh', 'concentration/ug-l', 2.1)), '2,1 ng/mL', 'French decimals');
     });
 
     it('[EST28e] non-concentration variations keep the eventType symbol and the unit-system conversion', () => {
       // body-weight / body-height option labels are form words (Lbs, Feet), not symbols
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(ev('body-weight', 'mass/kg', 60)), '60 Kg');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(ev('body-weight', 'mass/kg', 60)), '60 kg');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(ev('body-weight', 'mass/lb', 130)), '130 lb');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(ev('body-height', 'length/ft', 5.5)), '5.5 ft');
       _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.HDSSettings._testInject('unitSystem', 'imperial');
@@ -70112,7 +70138,7 @@ describe('[ESTX] eventToShortText', () => {
     });
 
     it('[EST26f] a non-convertible event has no origin', () => {
-      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortTextWithOrigin)({ content: 60, streamIds: ['body-weight'], type: 'mass/kg' }), { text: '60 Kg', origin: null });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortTextWithOrigin)({ content: 60, streamIds: ['body-weight'], type: 'mass/kg' }), { text: '60 kg', origin: null });
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortTextWithOrigin)(null), { text: null, origin: null });
     });
   });
@@ -76634,7 +76660,8 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */   init: () => (/* binding */ init),
 /* harmony export */   pryv: () => (/* binding */ pryv),
 /* harmony export */   service: () => (/* binding */ service),
-/* harmony export */   userExists: () => (/* binding */ userExists)
+/* harmony export */   userExists: () => (/* binding */ userExists),
+/* harmony export */   worktreeMainRoot: () => (/* binding */ worktreeMainRoot)
 /* harmony export */ });
 /* harmony import */ var _debug_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./debug.js */ "./tests/test-utils/debug.js");
 /* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../../ts/index.ts */ "./ts/index.ts");
@@ -76732,9 +76759,29 @@ function assertDemoOptIn () {
   if (proc.env.HDS_TEST_DEMO === '1') return;
   // mocha runs from the repo root; a `new URL(…, import.meta.url)` here would make webpack bundle the file
   const fs = proc.getBuiltinModule('node:fs');
+  const path = proc.getBuiltinModule('node:path');
   if (fs.existsSync(proc.cwd() + '/.hds-test-demo')) return;
+  const main = worktreeMainRoot(fs, path, proc.cwd());
+  if (main != null && fs.existsSync(main + '/.hds-test-demo')) return;
   throw new Error('These tests create accounts on demo.datasafe.dev, the Health Data Safe test platform. ' +
     'To run them, set HDS_TEST_DEMO=1 or create an empty .hds-test-demo file at the repo root (scripts/setup.sh does).');
+}
+
+/**
+ * A `git worktree add` checkout has no copy of the gitignored `.hds-test-demo`: the clone's opt-in is its main checkout's
+ * (B-2026-12-14-33: every dev-API suite failed its "before all" hook in a worktree, and was taken for a flaky test).
+ * Its `.git` is a file, `gitdir: <main>/.git/worktrees/<name>`; null for a main checkout or anything else.
+ * @returns {string|null}
+ */
+function worktreeMainRoot (fs, path, dir) {
+  try {
+    if (!fs.statSync(dir + '/.git').isFile()) return null;
+    const gitdir = fs.readFileSync(dir + '/.git', 'utf8').match(/^gitdir: (.+)$/m)?.[1].trim();
+    const m = gitdir == null ? null : path.resolve(dir, gitdir).match(/^(.+)[/\\]\.git[/\\]worktrees[/\\][^/\\]+$/);
+    return m?.[1] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 async function createUserOnce (username, password, email) {
