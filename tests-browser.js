@@ -28505,6 +28505,9 @@ async function executeDisconnect(hook, ctx) {
         const result = { ok: res.ok, status: res.status };
         if (typeof body?.revoked === 'boolean')
             result.revoked = body.revoked;
+        const unrevoked = body?.unrevoked;
+        if (typeof unrevoked === 'number' && Number.isSafeInteger(unrevoked) && unrevoked > 0)
+            result.unrevoked = unrevoked;
         // the bridge's /revoke answers `{ revoked: false, error: '<id>' }` on a 200; on an error answer `error` is a message
         const code = errorCodeOf(body, res.ok);
         if (code != null)
@@ -64928,6 +64931,17 @@ describe('[CONH] connectors: hook executor', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(embedHook, ctx()), { ok: true });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect({ ...miraHook, disconnect: { url: '${nope}' } }, ctx()), { ok: false, code: 'unresolved-variable' });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(fetched.length, 0);
+  });
+
+  it('[CH24] executeDisconnect passes the answer\'s `unrevoked` only when it is a whole number > 0', async () => {
+    stubFetch(() => new Response(JSON.stringify({ revoked: true, connections: 2, unrevoked: 1 }), { status: 200 }));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: true, unrevoked: 1 });
+    stubFetch(() => new Response(JSON.stringify({ revoked: false, error: 'ehr-revocation-pending', held: 1, unrevoked: 2 }), { status: 200 }));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: false, code: 'ehr-revocation-pending', unrevoked: 2 });
+    for (const unrevoked of [0, -1, 1.5, '1', null, true, 1e300, Number.MAX_SAFE_INTEGER + 2]) {
+      stubFetch(() => new Response(JSON.stringify({ revoked: true, unrevoked }), { status: 200 }));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await executeDisconnect(miraHook, ctx()), { ok: true, status: 200, revoked: true }, String(unrevoked));
+    }
   });
 
   it('[CH17] an error id: errorObject.id, then error.id, then code (initiate and disconnect)', async () => {
