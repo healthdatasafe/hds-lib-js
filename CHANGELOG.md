@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.132.0] - 2026-12-15
+
 ### Fixed
 
 - **`eventToShortText` writes numbers in the preferred language** (HDS6, plan 157): `64,2 kg` in French, `64.2 kg` in
