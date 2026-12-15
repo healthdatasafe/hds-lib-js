@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.134.0] - 2026-12-15
+
+### Added
+
+- **`DisconnectResult.unrevoked`** (B-2026-12-14-40): `executeDisconnect` now passes the partner's `unrevoked` count
+  (a whole number > 0, else absent). The EHR bridge (0.11.0+) answers it when it forgot a connection past its 7-day cap
+  without her portal confirming the revocation: HDS has no access left, but her portal may still list it, so the app
+  can tell her to remove it there. It can come with `revoked: false` when other connections are still held.
+
 ## [2.133.0] - 2026-12-15
 
 ### Fixed
