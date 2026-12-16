@@ -17,7 +17,7 @@ function fakePryv (accounts) {
       constructor (endpoint) { this.endpoint = endpoint; this.account = accounts[endpoint]; }
       async accessInfo () {
         if (!this.account) throw new Error('unreachable');
-        return { user: { username: this.account.username }, type: this.account.type ?? 'shared', permissions: this.account.permissions ?? SHARE_PERMS };
+        return { ...(this.account.id ? { id: this.account.id } : {}), user: { username: this.account.username }, type: this.account.type ?? 'shared', permissions: this.account.permissions ?? SHARE_PERMS };
       }
 
       async apiOne (method) { if (method !== 'events.get') throw new Error(method); return this.account.events; }
@@ -50,6 +50,15 @@ describe('[RQPF] requester profile (plan 147)', function () {
     };
     const p = await readRequesterProfile(EP, CP, deps);
     assert.deepEqual(p, { displayName: 'Acme Clinic', pictureUrl: 'data:image/png;base64,' + PNG_B64 });
+  });
+
+  it('[RQPF2b] an access updated in place (`<base>:<serial>`, open-pryv.io rc.108) keeps its own audit stream `:_audit:access-<base>`', async () => {
+    const name = [{ type: 'contact/display-name', streamIds: ['profile-display-name'], content: 'Acme' }];
+    const own = { id: 'cabc:3', username: 'acme', events: name, permissions: [...SHARE_PERMS, { streamId: ':_audit:access-cabc', level: 'read' }] };
+    assert.deepEqual(await readRequesterProfile(EP, CP, { pryv: fakePryv({ [EP]: own }) }), { displayName: 'Acme', pictureUrl: null });
+    _resetRequesterProfileReads();
+    const other = { ...own, permissions: [...SHARE_PERMS, { streamId: ':_audit:access-cxyz', level: 'read' }] };
+    assert.equal(await readRequesterProfile(EP, CP, { pryv: fakePryv({ [EP]: other }) }), null);
   });
 
   it('[RQPF3] binding: another host, or an access-info naming another account, reads nothing', async () => {

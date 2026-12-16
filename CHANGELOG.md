@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Profile share of an access updated in place** (open-pryv.io rc.108, pryv#184): its access-info id is now
+  `<base>:<serial>` while its own audit stream stays `:_audit:access-<base>`. The profile-share check built the audit
+  stream from the raw id, so that `read` entry counted as an extra permission and the share was refused (requester
+  name and picture not read). It now uses the base id, like `connectors.ts` and `shareIds.ts`.
+
 ## [2.134.0] - 2026-12-15
 
 ### Added
