@@ -4,7 +4,7 @@
  * published pack (HDS_TEST_MODEL_BASE to override) for the schema checks.
  */
 import { assert } from './test-utils/deps-node.js';
-import { cmcConversation as cv } from '../ts/index.ts';
+import { cmcConversation as cv, cmcHandOver as ho } from '../ts/index.ts';
 import { getModel } from '../ts/HDSModel/HDSModelInitAndSingleton.ts';
 
 const MODEL_BASE = globalThis.process?.env?.HDS_TEST_MODEL_BASE ?? 'https://model.datasafe.dev';
@@ -579,5 +579,122 @@ describe('[CNV-P] a reading\'s progress and not-accepted (4.69.0)', () => {
     assert.strictEqual(cv.NOTICE_CODES.PICTURE_TOO_SMALL, 'picture-too-small');
     assert.deepStrictEqual(cv.checkConversationAlertHds({ kind: 'notice', code: cv.NOTICE_CODES.PICTURE_TOO_SMALL, about: DOC }), []);
     assert.deepStrictEqual(cv.checkConversationAlertHds({ kind: 'task-status', about: DOC, status: 'error', attempt: 1, errorCode: cv.ERROR_CODES.NOT_ACCEPTED }), []);
+  });
+});
+
+// ---- 4.93.0 (B-2026-12-15-11): a box outside the picture, reason not-visible ---- //
+
+/** A box of row `row` outside the picture: label, grid and anchor only (its bbox clipped, or none). */
+const notVisible = (column, row = 1, page = 1, bbox = true) => {
+  const anchor = { eventId: DOC, attachmentId: 'att1', page, ...(bbox ? { bbox: [column * 2.5, 10 + row * 12, 1, 12] } : {}) };
+  return { kind: 'proposed-value', about: DOC, candidateId: `nv-${page}-${row}-${column}`, printed: { label: String(column) }, grid: { row, column }, anchor, status: 'unmapped', reason: 'not-visible', extraction: X };
+};
+/** The boxes `from` to `to` of a row, outside the picture. */
+const notVisibleRow = (row, from, to, created = 10) => Array.from({ length: to - from + 1 }, (_, i) => item(`nv-1-${row}-${from + i}`, 'proposed-value', notVisible(from + i, row), created));
+const rowQ = (row, column = 1) => item('q' + row, 'question', rowDate(row, column));
+const pvOf = (conv, candidateId) => conv.proposedValues.find((p) => p.candidateId === candidateId);
+
+describe('[CNV-NV] a box outside the picture (4.93.0)', () => {
+  it('[CNVNV1] isNotVisible: true for reason not-visible only; never an undated value', () => {
+    assert.strictEqual(cv.REASON_NOT_VISIBLE, 'not-visible');
+    assert.strictEqual(cv.isNotVisible(notVisible(26)), true);
+    assert.strictEqual(cv.isNotVisible(notVisible(26, 1, 1, false)), true);
+    for (const c of [notRead(26), value(26), value(26, 1, noon('2026-09-26')), { ...value(26), status: 'ask', reason: 'marked-unsure' }, { ...notRead(26), reason: 'no-item' }, {}, null, undefined]) {
+      assert.strictEqual(cv.isNotVisible(c), false, JSON.stringify(c));
+    }
+    assert.strictEqual(cv.isUndatedGridValue(notVisible(26)), false);
+  });
+
+  it('[CNVNV2] trailing not-visible boxes: same row state, last box, pre-filled day and overlap as without them; still listed in the row', () => {
+    const base = [rowQ(1), ...undatedRow(1, 25), confirm('a1', 'q1', '2026-09-01'), rowQ(2), ...undatedRow(2, 20)];
+    const withNv = [...base, ...notVisibleRow(1, 26, 30)];
+    const [a, b] = [cv.gridRows(cv.conversationOf(base, DOC)), cv.gridRows(cv.conversationOf(withNv, DOC))];
+    const shape = (rows) => rows.map((r) => [r.row, r.state, r.day, r.askedColumn, r.lastColumn, r.lastRead]);
+    assert.deepStrictEqual(shape(b), shape(a));
+    assert.deepStrictEqual(shape(b)[0], [1, 'checking', '2026-09-01', 1, 25, true]);
+    // hosts still get the box, to show that day as not visible on the photo
+    assert.strictEqual(b[0].values.length, 30);
+    assert.strictEqual(b[0].values.filter((v) => cv.isNotVisible(v.item.content)).length, 5);
+    // row 1 ends at box 25 (25 September): row 2 starts the next day, with no overlap with boxes 26 to 30
+    const days = cv.suggestedRowDays(cv.conversationOf(base, DOC), { today: TODAY });
+    assert.deepStrictEqual(days, { q2: '2026-09-26' });
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(withNv, DOC), { today: TODAY }), days);
+    // once row 2 has her day, row 1 is unchanged
+    const dated = cv.conversationOf([...withNv, confirm('a2', 'q2', '2026-09-26', 21)], DOC);
+    assert.deepStrictEqual(cv.gridRows(dated).map((r) => [r.state, r.day]), [['checking', '2026-09-01'], ['checking', '2026-09-26']]);
+    // a row whose last box read is followed only by not-visible boxes: its last box was read
+    const lastNotRead = [rowQ(1), ...undatedRow(1, 25, true), confirm('a1', 'q1', '2026-09-01'), ...notVisibleRow(1, 26, 30), rowQ(2), ...undatedRow(2, 20)];
+    assert.deepStrictEqual(cv.suggestedRowDays(cv.conversationOf(lastNotRead, DOC), { today: TODAY }), {}, 'a not-read last box still gives no day');
+  });
+
+  it('[CNVNV3] no box after today from a not-visible; written after her answer, it never hands her day back', () => {
+    // box 25 is today: boxes 26 to 30 would fall after it
+    const items = [rowQ(1), ...undatedRow(1, 25), ...notVisibleRow(1, 26, 30)];
+    const conv = cv.conversationOf(items, DOC);
+    assert.deepStrictEqual(cv.suggestedRowDays(conv, { today: TODAY, firstDay: '2026-11-07' }), { q1: '2026-11-07' });
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q1', '2026-11-07', TODAY), null);
+    assert.strictEqual(cv.rowDayRefusal(conv, 'q1', '2026-11-08', TODAY), 'after-today');
+    // a contact before 4.66.0 turned boxes not-read after her answer; not-visible boxes written after it are not that
+    const after = cv.gridRows(cv.conversationOf([rowQ(1), ...undatedRow(1, 25), confirm('a1', 'q1', '2026-09-01', 20), ...notVisibleRow(1, 26, 30, 25)], DOC));
+    assert.deepStrictEqual([after[0].state, after[0].day], ['checking', '2026-09-01']);
+  });
+
+  it('[CNVNV4] never confirmable: refused for a confirm, a batch and a hand-over; a request-item from an older app reads as a skip', () => {
+    const conv = cv.conversationOf([rowQ(1), ...undatedRow(1, 3), confirm('a1', 'q1', '2026-09-01'), ...notVisibleRow(1, 4, 4)], DOC);
+    const nv = pvOf(conv, 'nv-1-1-4');
+    assert.strictEqual(cv.proposalRefusal(nv, ['hds-reader']), 'status');
+    assert.strictEqual(cv.proposalRefusal(nv, ['hds-reader'], { ask: true }), 'status');
+    // a writer that set a confirmable status: still never confirmed (R8)
+    const odd = cv.conversationOf([item('x', 'proposed-value', { ...notVisible(4), status: 'check' })], DOC);
+    assert.strictEqual(cv.proposalRefusal(pvOf(odd, 'nv-1-1-4'), ['hds-reader']), 'status');
+    assert.strictEqual(ho.handOverRefusal(conv, { candidateId: 'nv-1-1-4', action: 'confirm' }, { shownAt: 100, engines: ['hds-reader'] }), 'status');
+    // the answers her app or an older one may give
+    const answered = (action) => cv.conversationOf([...notVisibleRow(1, 4, 4), item('ans', 'answer', { kind: 'answer', inReplyTo: 'nv-1-1-4', about: DOC, action, candidateIds: ['nv-1-1-4'] }, 20)], DOC);
+    assert.strictEqual(pvOf(answered('skip'), 'nv-1-1-4').state, 'skipped');
+    assert.strictEqual(pvOf(answered('request-item'), 'nv-1-1-4').state, 'skipped');
+  });
+
+  it('[CNVNV5] stays until answered (R10), as a not-read; a skipped one goes at done', () => {
+    const items = [rowQ(1), ...undatedRow(1, 3), skip('s1', 'q1'), ...notVisibleRow(1, 4, 5),
+      item('ans', 'answer', { kind: 'answer', inReplyTo: 'nv-1-1-5', about: DOC, action: 'skip', candidateIds: ['nv-1-1-5'] }, 20)];
+    const gone = cv.itemsToDeleteAtDone(cv.conversationOf(items, DOC)).sort();
+    assert.deepStrictEqual(gone, ['q1', 'v-1-1-1', 'v-1-1-2', 'v-1-1-3', 'nv-1-1-5'].sort());
+  });
+});
+
+describe('[CNV-NV2] a box outside the picture: answers and writers (4.93.0)', function () {
+  before(async function () {
+    this.timeout(20000);
+    await getModel().load(`${MODEL_BASE}/pack.json`);
+  });
+
+  it('[CNVNV6] skip only: confirm, correct, request-item and duplicate are refused', () => {
+    const items = notVisibleRow(1, 4, 4);
+    const conv = cv.conversationOf(items, DOC);
+    const target = items[0];
+    const answer = (action, more = {}) => ({ kind: 'answer', inReplyTo: target.id, about: DOC, action, candidateIds: ['nv-1-1-4'], ...more });
+    assert.deepStrictEqual(cv.checkAnswerFor(answer('skip'), target, conv), []);
+    const written = { written: [{ candidateId: 'nv-1-1-4', eventId: 'ev1' }] };
+    for (const a of [answer('confirm', written), answer('correct', written), answer('request-item'), answer('duplicate', { basis: 'existing-value' }), answer('duplicate')]) {
+      assert.ok(cv.checkAnswerFor(a, target, conv).some((i) => /skip only/.test(i)), a.action);
+    }
+  });
+
+  it('[CNVNV7] a value typed for that day is an entry, as for a not-read box (D77)', () => {
+    const extraction = X;
+    const conv = cv.conversationOf([rowQ(1), ...undatedRow(1, 3), confirm('a1', 'q1', '2026-09-01'), item('nv', 'proposed-value', { ...notVisible(6), extraction })], DOC);
+    const entry = (time) => ({ candidateId: 'nv-1-1-6', value: { itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5 }, time });
+    const p = { shownAt: 100, engines: ['hds-reader'], now: noon(TODAY) };
+    assert.strictEqual(ho.enteredRefusal(conv, entry(noon('2026-09-06')), p), null);
+    assert.strictEqual(ho.enteredRefusal(conv, entry(noon('2026-09-07')), p), 'day-differs');
+  });
+
+  it('[CNVNV8] the writer\'s checks: label, grid and anchor only (when the loaded pack knows the reason)', function () {
+    if (cv.checkConversationItem(notVisible(26)).length > 0) this.skip(); // the published pack is before 4.93.0
+    assert.deepStrictEqual(cv.checkConversationItem(notVisible(26, 1, 1, false)), []);
+    for (const bad of [{ ...notVisible(26), status: 'check' }, { ...notVisible(26), printed: { label: '26', value: 'x' } }, { ...notVisible(26), grid: undefined },
+      { ...notVisible(26), proposal: value(26).proposal }, { ...notVisible(26), requestKey: 'x' }, { ...notVisible(26), mismatch: { printedDate: { dayOfMonth: 1, month: 1 }, day: '2026-01-01' } }]) {
+      assert.notDeepStrictEqual(cv.checkConversationItem(JSON.parse(JSON.stringify(bad))), [], JSON.stringify(bad));
+    }
   });
 });
