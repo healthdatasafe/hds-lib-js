@@ -25002,7 +25002,8 @@ async function readProfileOnce(endpoint, counterparty, deps) {
 }
 /** The entries beyond the core's own (`:_system:account` at `none`, `read` on the access's own audit stream) */
 function ownPermissions(access) {
-    const audit = access?.id != null ? ':_audit:access-' + access.id : null;
+    // an access updated in place is `<base>:<serial>`; its audit stream keeps the base (open-pryv.io rc.108)
+    const audit = access?.id != null ? ':_audit:access-' + access.id.split(':')[0] : null;
     return (access?.permissions ?? []).filter(p => !(String(p.streamId).startsWith(':_system:') && p.level === 'none') &&
         !(p.level === 'read' && (audit != null ? p.streamId === audit : String(p.streamId).startsWith(':_audit:access-'))));
 }
@@ -29990,7 +29991,8 @@ function extractAppSubScopeSuffix(streamId, appCode) {
  * dispatch on `kind` and skip what they do not know.
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.STAMPS_NEVER_PROPOSED = exports.STAMPS_PER_RELATIONSHIP = exports.STAMP_ITEM_KEY = exports.REASON_STAMP_DIFFERS = exports.REASON_MARKED_UNSURE = exports.STATUS_ASK = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
+exports.ANSWER_MAX = exports.ET_OTHER_NAME = exports.OTHER_NAME_ITEM_KEY = exports.OTHER_NAMES_STREAM_ID = exports.OTHER_NAME_USES_MATCHED = exports.BASES = exports.CONVERSATION_ALERT_HDS_SCHEMA = exports.VOUCHED_ENGINES = exports.CONFIRMABLE_STATUSES = exports.SERVICE_SCOPES = exports.SERVICE_WHATS = exports.SERVICE_STATES = exports.HOLD_CODE_ORDER = exports.HOLD_CODES = exports.PROGRESS_STEPS = exports.ERROR_CODES = exports.NOTICE_CODES = exports.ANSWER_ACTIONS = exports.TASK_STATUSES = exports.NOTE_MAX_LENGTH = exports.PRINTED_IN_KEY = exports.DOCUMENT_VALUES_KEY = exports.DOCUMENT_PENDING_KEY = exports.SPECIMEN_CODES = exports.STAMPS_NEVER_PROPOSED = exports.STAMPS_PER_RELATIONSHIP = exports.STAMP_ITEM_KEY = exports.REASON_STAMP_DIFFERS = exports.REASON_MARKED_UNSURE = exports.STATUS_ASK = exports.REASON_NOT_VISIBLE = exports.REASON_NOT_READ = exports.QUESTION_CODES = exports.ITEM_KINDS = exports.CONVERSATION_ALERT_KINDS = exports.ET_CONVERSATION = exports.CONVERSATION_STREAM_PREFIX = exports.CONVERSATION_ROOT_ID = exports.createReadCache = void 0;
+exports.isNotVisible = isNotVisible;
 exports.isStamp = isStamp;
 exports.progressOf = progressOf;
 exports.holdCodeOf = holdCodeOf;
@@ -30121,6 +30123,20 @@ exports.QUESTION_CODES = {
 };
 /** `proposed-value.reason` (4.36.0): the contact sees writing in this box of a dated grid and proposes nothing from it. */
 exports.REASON_NOT_READ = 'not-read';
+/**
+ * `proposed-value.reason` (4.93.0, CONVERSATION.md § A dated grid), with status `unmapped` only: a box of a row the contact
+ * read lies outside the picture and nothing is seen in it. Carries `printed.label`, `grid` and `anchor` only. Her app
+ * shows the day as not visible on the photo; it is never confirmed, corrected, requested or marked duplicate (a `skip`
+ * settles it, as a `not-read`), and it is no value and no box of its row in any row rule (`gridRows`' last box, a row's
+ * span: the pre-filled day, a box after today, an overlap). It stays until answered (R10), as a `not-read`.
+ */
+exports.REASON_NOT_VISIBLE = 'not-visible';
+/** 4.93.0: a proposed value (its content) that names a box of a dated grid outside the picture (reason `not-visible`). */
+function isNotVisible(content) {
+    return content?.reason === exports.REASON_NOT_VISIBLE;
+}
+/** 4.93.0: everything a `not-visible` proposed value may carry. */
+const NOT_VISIBLE_KEYS = new Set(['kind', 'about', 'candidateId', 'printed', 'grid', 'anchor', 'status', 'reason', 'extraction']);
 /**
  * `proposed-value.status` (4.77.0, CONVERSATION.md § A value the document marks unsure): the contact read something the
  * document itself marks unsure and asks her about that one item. Never in `CONFIRMABLE_STATUSES`: never in a row's, a day's
@@ -30867,8 +30883,9 @@ function conversationOf(items, about) {
             state = 'replaced';
         else if (latest?.content.action === 'skip')
             state = 'skipped';
+        // 4.93.0: an app before it may request a `not-visible` box (any unmapped value): read as a skip
         else if (latest?.content.action === 'request-item')
-            state = 'requested';
+            state = isNotVisible(item.content) ? 'skipped' : 'requested';
         else if (latest?.content.action === 'duplicate')
             state = 'duplicate';
         // 4.87.0 (Fable, data-model#200): among its counting skips, the latest with a hand-over basis says it; a later plain
@@ -31166,6 +31183,18 @@ function checkConversationItem(content) {
         }
         if (c.mismatch != null && c.reason !== exports.REASON_NOT_READ)
             issues.push('proposed-value: mismatch on a not-read box only (4.69.0)');
+        // 4.93.0: a box outside the picture, nothing read in it, nothing proposed
+        if (isNotVisible(c)) {
+            if (c.status !== 'unmapped')
+                issues.push('proposed-value not-visible: status is unmapped');
+            if (c.grid == null || c.anchor == null)
+                issues.push('proposed-value not-visible: grid and anchor are required');
+            if (c.printed == null || Object.keys(c.printed).some(k => k !== 'label'))
+                issues.push('proposed-value not-visible: printed.label only');
+            for (const k of Object.keys(c))
+                if (!NOT_VISIBLE_KEYS.has(k))
+                    issues.push(`proposed-value not-visible: no ${k}`);
+        }
         // 4.77.0: a value the document marks unsure
         if (c.status === exports.STATUS_ASK) {
             if (c.reason == null)
@@ -31328,7 +31357,10 @@ function checkAnswerFor(content, target, conv) {
                 issues.push(`answer: candidate ${id} is not a proposed value of the document`);
                 continue;
             }
-            if (c.action === 'request-item' && (!['kept-aside', 'unmapped'].includes(pv.item.content.status) || pv.item.content.reason === exports.REASON_NOT_READ))
+            // 4.93.0: a box outside the picture is answered `skip` only (never confirmed, corrected, requested or a duplicate)
+            if (isNotVisible(pv.item.content) && c.action !== 'skip')
+                issues.push(`answer ${c.action}: candidate ${id} is not visible on the picture, skip only (4.93.0)`);
+            else if (c.action === 'request-item' && (!['kept-aside', 'unmapped'].includes(pv.item.content.status) || pv.item.content.reason === exports.REASON_NOT_READ))
                 issues.push(`answer request-item: candidate ${id} is not kept-aside or unmapped`);
             // 4.87.0: a hand-over sends an ask the professional checked (its box whole), so its skip names it
             if (c.basis != null && !isHandedOverBasis(c.basis) && isAsk(pv.item.content))
@@ -31405,6 +31437,9 @@ function proposalRefusal(pv, engines, opts = {}) {
     if (pv.state !== 'open' && pv.state !== 'skipped' && pv.state !== 'duplicate')
         return 'answered';
     const c = pv.item.content;
+    // 4.93.0: a box outside the picture is never confirmed (also from a writer that set another status: R8)
+    if (isNotVisible(c))
+        return 'status';
     if (c.status === exports.STATUS_ASK ? opts?.ask !== true : !exports.CONFIRMABLE_STATUSES.includes(c.status))
         return 'status';
     // 4.78.0: a stamp is never `clear` (never confirmed with the written values); 4.79.0: a yellow one as any other
@@ -31929,9 +31964,10 @@ function gridRows(conv) {
             r.values.push(pv);
     }
     for (const r of rows.values()) {
-        const columns = r.values.map(v => v.item.content.grid.column).filter((n) => Number.isInteger(n));
+        // 4.93.0: a box outside the picture (`not-visible`) is no box of its row: not its last box
+        const columns = r.values.filter(v => !isNotVisible(v.item.content)).map(v => v.item.content.grid.column).filter((n) => Number.isInteger(n));
         r.lastColumn = columns.length === 0 ? null : Math.max(...columns);
-        r.lastRead = r.values.some(v => v.item.content.grid.column === r.lastColumn && v.item.content.reason !== exports.REASON_NOT_READ);
+        r.lastRead = r.values.some(v => v.item.content.grid.column === r.lastColumn && v.item.content.reason !== exports.REASON_NOT_READ && !isNotVisible(v.item.content));
         const dated = r.values.some(v => typeof v.item.content.proposal?.time === 'number');
         const q = r.question;
         if (q == null) {
@@ -31988,7 +32024,8 @@ function printedDateOf(q) {
 }
 /** A row's first and last boxes (its asked box and its proposed values), for her day of its asked box. */
 function rowSpan(r, day) {
-    const columns = [r.askedColumn ?? 1, ...r.values.map(v => v.item.content.grid.column)];
+    // 4.93.0: a `not-visible` box is no box of its row (not after today, not part of an overlap)
+    const columns = [r.askedColumn ?? 1, ...r.values.filter(v => !isNotVisible(v.item.content)).map(v => v.item.content.grid.column)];
     return [boxDay(r, day, Math.min(...columns)), boxDay(r, day, Math.max(...columns))];
 }
 /**
@@ -33302,6 +33339,7 @@ function rowMismatchesOf(conv, questionId) {
  * 4.79.0 (2.123.0): a `yellow` or `yellow-baby` stamp (`STAMPS_PER_RELATIONSHIP`) only with `opts.stampsYellow: true`, the
  * writer's setting for this relationship (off unless set); otherwise the batch is refused `stamp-not-on`, with an error
  * that names no box and no colour (a log of it never tells a day). A writer leaves such a stamp out before it calls.
+ * 4.93.0: a `not-visible` box is the only item of its box in the batch, and counts in the `proposed-values` alert's `count`.
  */
 async function writeProposedValues(personConnection, streams, about, contents, opts = {}) {
     if (opts?.stampsYellow !== true && (contents ?? []).some(c => isStamp(c) && exports.STAMPS_PER_RELATIONSHIP.includes(c.proposal?.content?.stamp))) {
@@ -33327,7 +33365,7 @@ async function writeProposedValues(personConnection, streams, about, contents, o
             if (old == null || old.writtenEventId != null || !asked)
                 own.push(`replaces ${c.replaces}: not a proposed value of the document answered by a question and not written`);
         }
-        if (own.length === 0 && c.reason !== exports.REASON_NOT_READ && (c.grid != null || isDatedGrid(conv))) {
+        if (own.length === 0 && c.reason !== exports.REASON_NOT_READ && !isNotVisible(c) && (c.grid != null || isDatedGrid(conv))) {
             const p = c.proposal;
             if (c.grid == null)
                 own.push('grid is required on a dated grid');
@@ -33392,6 +33430,9 @@ async function writeProposedValues(personConnection, streams, about, contents, o
     }
     for (const parts of boxes.values()) {
         const where = `box ${parts[0].grid.row}/${parts[0].grid.column}`;
+        // 4.93.0: a box outside the picture is the only item of its box
+        if (parts.length > 1 && parts.some(isNotVisible))
+            issues.push(`${where}: a not-visible box is the only item of its box`);
         // 4.78.0: one stamp per box; stamp-differs only in a box that holds one, every part of it; none in a box marked unsure
         const stamps = parts.filter(isStamp);
         if (stamps.length > 1)
@@ -36230,7 +36271,8 @@ function gridOf(g) {
 const DAY_S = 86400;
 /** A box nothing is proposed from, so a value is typed for it: a `not-read` one, or (4.77.0) an `ask` without `proposal`. */
 function enterable(c) {
-    return c.reason === 'not-read' || ((0, conversation_ts_1.isAsk)(c) && c.proposal == null);
+    // 4.93.0: a box outside the picture too: a value typed for that day is an entry, as for a not-read box
+    return c.reason === conversation_ts_1.REASON_NOT_READ || (0, conversation_ts_1.isNotVisible)(c) || ((0, conversation_ts_1.isAsk)(c) && c.proposal == null);
 }
 /** Two proposed values of one box: same attachment, page, row and column */
 function sameBox(a, b) {
@@ -36245,7 +36287,8 @@ function sameBox(a, b) {
  * (data-model 4.66.0) a box of an asked row needs her day, kept by the contact (`gridRows`: `checking` or `dated`), else
  * `row-not-dated`, and `time` is that day by the box's column, else `day-differs`; a row with no question keeps the
  * caller's day (2.103.1). 2.121.0 (data-model 4.77.0): an `ask` without `proposal` (a box marked unsure whose readings
- * disagree) is such a box too: what is typed for it is an entry, never a confirmed reading.
+ * disagree) is such a box too: what is typed for it is an entry, never a confirmed reading. 2.135.0 (data-model 4.93.0): so
+ * is a `not-visible` box (outside the picture): the day she or her professional enters from the paper chart.
  */
 function enteredRefusal(conv, entry, params) {
     const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
@@ -36269,7 +36312,7 @@ function enteredRefusal(conv, entry, params) {
     const now = params.now ?? Date.now() / 1000;
     if (!Number.isInteger(t) || ((t % DAY_S) + DAY_S) % DAY_S !== DAY_S / 2 || t > now + DAY_S)
         return 'invalid-time';
-    const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== 'not-read' && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
+    const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== conversation_ts_1.REASON_NOT_READ && !(0, conversation_ts_1.isNotVisible)(p.item.content) && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
     if (read != null && read.item.content.proposal.time !== t)
         return 'day-differs';
     // 4.66.0: a box of an asked row needs her day, kept by the contact; the day is that day by the box's column. A row with no
@@ -61461,6 +61504,123 @@ describe('[CNV-P] a reading\'s progress and not-accepted (4.69.0)', () => {
   });
 });
 
+// ---- 4.93.0 (B-2026-12-15-11): a box outside the picture, reason not-visible ---- //
+
+/** A box of row `row` outside the picture: label, grid and anchor only (its bbox clipped, or none). */
+const notVisible = (column, row = 1, page = 1, bbox = true) => {
+  const anchor = { eventId: DOC, attachmentId: 'att1', page, ...(bbox ? { bbox: [column * 2.5, 10 + row * 12, 1, 12] } : {}) };
+  return { kind: 'proposed-value', about: DOC, candidateId: `nv-${page}-${row}-${column}`, printed: { label: String(column) }, grid: { row, column }, anchor, status: 'unmapped', reason: 'not-visible', extraction: X };
+};
+/** The boxes `from` to `to` of a row, outside the picture. */
+const notVisibleRow = (row, from, to, created = 10) => Array.from({ length: to - from + 1 }, (_, i) => item(`nv-1-${row}-${from + i}`, 'proposed-value', notVisible(from + i, row), created));
+const rowQ = (row, column = 1) => item('q' + row, 'question', rowDate(row, column));
+const pvOf = (conv, candidateId) => conv.proposedValues.find((p) => p.candidateId === candidateId);
+
+describe('[CNV-NV] a box outside the picture (4.93.0)', () => {
+  it('[CNVNV1] isNotVisible: true for reason not-visible only; never an undated value', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.REASON_NOT_VISIBLE, 'not-visible');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isNotVisible(notVisible(26)), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isNotVisible(notVisible(26, 1, 1, false)), true);
+    for (const c of [notRead(26), value(26), value(26, 1, noon('2026-09-26')), { ...value(26), status: 'ask', reason: 'marked-unsure' }, { ...notRead(26), reason: 'no-item' }, {}, null, undefined]) {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isNotVisible(c), false, JSON.stringify(c));
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isUndatedGridValue(notVisible(26)), false);
+  });
+
+  it('[CNVNV2] trailing not-visible boxes: same row state, last box, pre-filled day and overlap as without them; still listed in the row', () => {
+    const base = [rowQ(1), ...undatedRow(1, 25), confirm('a1', 'q1', '2026-09-01'), rowQ(2), ...undatedRow(2, 20)];
+    const withNv = [...base, ...notVisibleRow(1, 26, 30)];
+    const [a, b] = [_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(base, DOC)), _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(withNv, DOC))];
+    const shape = (rows) => rows.map((r) => [r.row, r.state, r.day, r.askedColumn, r.lastColumn, r.lastRead]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(shape(b), shape(a));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(shape(b)[0], [1, 'checking', '2026-09-01', 1, 25, true]);
+    // hosts still get the box, to show that day as not visible on the photo
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(b[0].values.length, 30);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(b[0].values.filter((v) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.isNotVisible(v.item.content)).length, 5);
+    // row 1 ends at box 25 (25 September): row 2 starts the next day, with no overlap with boxes 26 to 30
+    const days = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(base, DOC), { today: TODAY });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(days, { q2: '2026-09-26' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(withNv, DOC), { today: TODAY }), days);
+    // once row 2 has her day, row 1 is unchanged
+    const dated = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([...withNv, confirm('a2', 'q2', '2026-09-26', 21)], DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(dated).map((r) => [r.state, r.day]), [['checking', '2026-09-01'], ['checking', '2026-09-26']]);
+    // a row whose last box read is followed only by not-visible boxes: its last box was read
+    const lastNotRead = [rowQ(1), ...undatedRow(1, 25, true), confirm('a1', 'q1', '2026-09-01'), ...notVisibleRow(1, 26, 30), rowQ(2), ...undatedRow(2, 20)];
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(lastNotRead, DOC), { today: TODAY }), {}, 'a not-read last box still gives no day');
+  });
+
+  it('[CNVNV3] no box after today from a not-visible; written after her answer, it never hands her day back', () => {
+    // box 25 is today: boxes 26 to 30 would fall after it
+    const items = [rowQ(1), ...undatedRow(1, 25), ...notVisibleRow(1, 26, 30)];
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.suggestedRowDays(conv, { today: TODAY, firstDay: '2026-11-07' }), { q1: '2026-11-07' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q1', '2026-11-07', TODAY), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.rowDayRefusal(conv, 'q1', '2026-11-08', TODAY), 'after-today');
+    // a contact before 4.66.0 turned boxes not-read after her answer; not-visible boxes written after it are not that
+    const after = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.gridRows(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([rowQ(1), ...undatedRow(1, 25), confirm('a1', 'q1', '2026-09-01', 20), ...notVisibleRow(1, 26, 30, 25)], DOC));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([after[0].state, after[0].day], ['checking', '2026-09-01']);
+  });
+
+  it('[CNVNV4] never confirmable: refused for a confirm, a batch and a hand-over; a request-item from an older app reads as a skip', () => {
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([rowQ(1), ...undatedRow(1, 3), confirm('a1', 'q1', '2026-09-01'), ...notVisibleRow(1, 4, 4)], DOC);
+    const nv = pvOf(conv, 'nv-1-1-4');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(nv, ['hds-reader']), 'status');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(nv, ['hds-reader'], { ask: true }), 'status');
+    // a writer that set a confirmable status: still never confirmed (R8)
+    const odd = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([item('x', 'proposed-value', { ...notVisible(4), status: 'check' })], DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(pvOf(odd, 'nv-1-1-4'), ['hds-reader']), 'status');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverRefusal(conv, { candidateId: 'nv-1-1-4', action: 'confirm' }, { shownAt: 100, engines: ['hds-reader'] }), 'status');
+    // the answers her app or an older one may give
+    const answered = (action) => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([...notVisibleRow(1, 4, 4), item('ans', 'answer', { kind: 'answer', inReplyTo: 'nv-1-1-4', about: DOC, action, candidateIds: ['nv-1-1-4'] }, 20)], DOC);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(pvOf(answered('skip'), 'nv-1-1-4').state, 'skipped');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(pvOf(answered('request-item'), 'nv-1-1-4').state, 'skipped');
+  });
+
+  it('[CNVNV5] stays until answered (R10), as a not-read; a skipped one goes at done', () => {
+    const items = [rowQ(1), ...undatedRow(1, 3), skip('s1', 'q1'), ...notVisibleRow(1, 4, 5),
+      item('ans', 'answer', { kind: 'answer', inReplyTo: 'nv-1-1-5', about: DOC, action: 'skip', candidateIds: ['nv-1-1-5'] }, 20)];
+    const gone = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.itemsToDeleteAtDone(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC)).sort();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(gone, ['q1', 'v-1-1-1', 'v-1-1-2', 'v-1-1-3', 'nv-1-1-5'].sort());
+  });
+});
+
+describe('[CNV-NV2] a box outside the picture: answers and writers (4.93.0)', function () {
+  before(async function () {
+    this.timeout(20000);
+    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().load(`${MODEL_BASE}/pack.json`);
+  });
+
+  it('[CNVNV6] skip only: confirm, correct, request-item and duplicate are refused', () => {
+    const items = notVisibleRow(1, 4, 4);
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(items, DOC);
+    const target = items[0];
+    const answer = (action, more = {}) => ({ kind: 'answer', inReplyTo: target.id, about: DOC, action, candidateIds: ['nv-1-1-4'], ...more });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(answer('skip'), target, conv), []);
+    const written = { written: [{ candidateId: 'nv-1-1-4', eventId: 'ev1' }] };
+    for (const a of [answer('confirm', written), answer('correct', written), answer('request-item'), answer('duplicate', { basis: 'existing-value' }), answer('duplicate')]) {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkAnswerFor(a, target, conv).some((i) => /skip only/.test(i)), a.action);
+    }
+  });
+
+  it('[CNVNV7] a value typed for that day is an entry, as for a not-read box (D77)', () => {
+    const extraction = X;
+    const conv = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf([rowQ(1), ...undatedRow(1, 3), confirm('a1', 'q1', '2026-09-01'), item('nv', 'proposed-value', { ...notVisible(6), extraction })], DOC);
+    const entry = (time) => ({ candidateId: 'nv-1-1-6', value: { itemKey: 'body-vulva-bleeding', type: 'ratio/proportion', content: 0.5 }, time });
+    const p = { shownAt: 100, engines: ['hds-reader'], now: noon(TODAY) };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry(noon('2026-09-06')), p), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.enteredRefusal(conv, entry(noon('2026-09-07')), p), 'day-differs');
+  });
+
+  it('[CNVNV8] the writer\'s checks: label, grid and anchor only (when the loaded pack knows the reason)', function () {
+    if (_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(notVisible(26)).length > 0) this.skip(); // the published pack is before 4.93.0
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(notVisible(26, 1, 1, false)), []);
+    for (const bad of [{ ...notVisible(26), status: 'check' }, { ...notVisible(26), printed: { label: '26', value: 'x' } }, { ...notVisible(26), grid: undefined },
+      { ...notVisible(26), proposal: value(26).proposal }, { ...notVisible(26), requestKey: 'x' }, { ...notVisible(26), mismatch: { printedDate: { dayOfMonth: 1, month: 1 }, day: '2026-01-01' } }]) {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notDeepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(JSON.parse(JSON.stringify(bad))), [], JSON.stringify(bad));
+    }
+  });
+});
+
 
 /***/ },
 
@@ -75203,7 +75363,7 @@ function fakePryv (accounts) {
       constructor (endpoint) { this.endpoint = endpoint; this.account = accounts[endpoint]; }
       async accessInfo () {
         if (!this.account) throw new Error('unreachable');
-        return { user: { username: this.account.username }, type: this.account.type ?? 'shared', permissions: this.account.permissions ?? SHARE_PERMS };
+        return { ...(this.account.id ? { id: this.account.id } : {}), user: { username: this.account.username }, type: this.account.type ?? 'shared', permissions: this.account.permissions ?? SHARE_PERMS };
       }
 
       async apiOne (method) { if (method !== 'events.get') throw new Error(method); return this.account.events; }
@@ -75236,6 +75396,15 @@ describe('[RQPF] requester profile (plan 147)', function () {
     };
     const p = await readRequesterProfile(EP, CP, deps);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(p, { displayName: 'Acme Clinic', pictureUrl: 'data:image/png;base64,' + PNG_B64 });
+  });
+
+  it('[RQPF2b] an access updated in place (`<base>:<serial>`, open-pryv.io rc.108) keeps its own audit stream `:_audit:access-<base>`', async () => {
+    const name = [{ type: 'contact/display-name', streamIds: ['profile-display-name'], content: 'Acme' }];
+    const own = { id: 'cabc:3', username: 'acme', events: name, permissions: [...SHARE_PERMS, { streamId: ':_audit:access-cabc', level: 'read' }] };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(await readRequesterProfile(EP, CP, { pryv: fakePryv({ [EP]: own }) }), { displayName: 'Acme', pictureUrl: null });
+    _resetRequesterProfileReads();
+    const other = { ...own, permissions: [...SHARE_PERMS, { streamId: ':_audit:access-cxyz', level: 'read' }] };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(await readRequesterProfile(EP, CP, { pryv: fakePryv({ [EP]: other }) }), null);
   });
 
   it('[RQPF3] binding: another host, or an access-info naming another account, reads nothing', async () => {
