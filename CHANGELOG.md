@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.135.0] - 2026-12-16
+
 ### Added
 
 - **A box outside the picture, reason `not-visible`** (data-model 4.93.0, B-2026-12-15-11): `cmcConversation.REASON_NOT_VISIBLE`
