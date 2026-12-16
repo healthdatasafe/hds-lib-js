@@ -452,7 +452,8 @@ type AccessShape = { id?: string; type?: string; name?: string; apiEndpoint?: st
 
 /** The entries beyond the core's own (`:_system:account` at `none`, `read` on the access's own audit stream) */
 function ownPermissions (access: AccessShape | null | undefined): PermissionLike[] {
-  const audit = access?.id != null ? ':_audit:access-' + access.id : null;
+  // an access updated in place is `<base>:<serial>`; its audit stream keeps the base (open-pryv.io rc.108)
+  const audit = access?.id != null ? ':_audit:access-' + access.id.split(':')[0] : null;
   return (access?.permissions ?? []).filter(p => !(String(p.streamId).startsWith(':_system:') && p.level === 'none') &&
     !(p.level === 'read' && (audit != null ? p.streamId === audit : String(p.streamId).startsWith(':_audit:access-'))));
 }
