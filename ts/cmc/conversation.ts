@@ -85,6 +85,21 @@ export const QUESTION_CODES = {
 /** `proposed-value.reason` (4.36.0): the contact sees writing in this box of a dated grid and proposes nothing from it. */
 export const REASON_NOT_READ = 'not-read';
 /**
+ * `proposed-value.reason` (4.93.0, CONVERSATION.md § A dated grid), with status `unmapped` only: a box of a row the contact
+ * read lies outside the picture and nothing is seen in it. Carries `printed.label`, `grid` and `anchor` only. Her app
+ * shows the day as not visible on the photo; it is never confirmed, corrected, requested or marked duplicate (a `skip`
+ * settles it, as a `not-read`), and it is no value and no box of its row in any row rule (`gridRows`' last box, a row's
+ * span: the pre-filled day, a box after today, an overlap). It stays until answered (R10), as a `not-read`.
+ */
+export const REASON_NOT_VISIBLE = 'not-visible';
+
+/** 4.93.0: a proposed value (its content) that names a box of a dated grid outside the picture (reason `not-visible`). */
+export function isNotVisible (content: Record<string, any> | null | undefined): boolean {
+  return content?.reason === REASON_NOT_VISIBLE;
+}
+/** 4.93.0: everything a `not-visible` proposed value may carry. */
+const NOT_VISIBLE_KEYS = new Set(['kind', 'about', 'candidateId', 'printed', 'grid', 'anchor', 'status', 'reason', 'extraction']);
+/**
  * `proposed-value.status` (4.77.0, CONVERSATION.md § A value the document marks unsure): the contact read something the
  * document itself marks unsure and asks her about that one item. Never in `CONFIRMABLE_STATUSES`: never in a row's, a day's
  * or a batch's confirm, never answered by her app; her app asks it on its own card (`askBoxOf`, `proposalRefusal` with `ask`).
@@ -957,7 +972,8 @@ export function conversationOf (items: ConversationItem[], about: string): Docum
     let state: ProposedValueState = 'open';
     if (replacement != null) state = 'replaced';
     else if (latest?.content.action === 'skip') state = 'skipped';
-    else if (latest?.content.action === 'request-item') state = 'requested';
+    // 4.93.0: an app before it may request a `not-visible` box (any unmapped value): read as a skip
+    else if (latest?.content.action === 'request-item') state = isNotVisible(item.content) ? 'skipped' : 'requested';
     else if (latest?.content.action === 'duplicate') state = 'duplicate';
     // 4.87.0 (Fable, data-model#200): among its counting skips, the latest with a hand-over basis says it; a later plain
     // skip (an end-of-check sweep, an older device) does not take it back
@@ -1188,6 +1204,13 @@ export function checkConversationItem (content: Record<string, any>): string[] {
       if (c.printed?.value != null || c.proposal != null || c.requestKey != null) issues.push('proposed-value not-read: no printed.value, no proposal, no requestKey');
     }
     if (c.mismatch != null && c.reason !== REASON_NOT_READ) issues.push('proposed-value: mismatch on a not-read box only (4.69.0)');
+    // 4.93.0: a box outside the picture, nothing read in it, nothing proposed
+    if (isNotVisible(c)) {
+      if (c.status !== 'unmapped') issues.push('proposed-value not-visible: status is unmapped');
+      if (c.grid == null || c.anchor == null) issues.push('proposed-value not-visible: grid and anchor are required');
+      if (c.printed == null || Object.keys(c.printed).some(k => k !== 'label')) issues.push('proposed-value not-visible: printed.label only');
+      for (const k of Object.keys(c)) if (!NOT_VISIBLE_KEYS.has(k)) issues.push(`proposed-value not-visible: no ${k}`);
+    }
     // 4.77.0: a value the document marks unsure
     if (c.status === STATUS_ASK) {
       if (c.reason == null) issues.push('proposed-value ask: reason is required');
@@ -1289,7 +1312,9 @@ export function checkAnswerFor (content: Record<string, any>, target: Conversati
     for (const id of ids) {
       const pv = conv.proposedValues.find(p => p.candidateId === id);
       if (pv == null) { issues.push(`answer: candidate ${id} is not a proposed value of the document`); continue; }
-      if (c.action === 'request-item' && (!['kept-aside', 'unmapped'].includes(pv.item.content.status) || pv.item.content.reason === REASON_NOT_READ)) issues.push(`answer request-item: candidate ${id} is not kept-aside or unmapped`);
+      // 4.93.0: a box outside the picture is answered `skip` only (never confirmed, corrected, requested or a duplicate)
+      if (isNotVisible(pv.item.content) && c.action !== 'skip') issues.push(`answer ${c.action}: candidate ${id} is not visible on the picture, skip only (4.93.0)`);
+      else if (c.action === 'request-item' && (!['kept-aside', 'unmapped'].includes(pv.item.content.status) || pv.item.content.reason === REASON_NOT_READ)) issues.push(`answer request-item: candidate ${id} is not kept-aside or unmapped`);
       // 4.87.0: a hand-over sends an ask the professional checked (its box whole), so its skip names it
       if (c.basis != null && !isHandedOverBasis(c.basis) && isAsk(pv.item.content)) issues.push(`answer: candidate ${id} is an ask, never answered by her app (4.77.0)`);
     }
@@ -1356,6 +1381,8 @@ export function proposalRefusal (pv: ProposedValueView, engines: readonly string
   // a skip settles nothing, and a duplicate (automatic or tapped) may be added anyway: both may still be confirmed
   if (pv.state !== 'open' && pv.state !== 'skipped' && pv.state !== 'duplicate') return 'answered';
   const c = pv.item.content;
+  // 4.93.0: a box outside the picture is never confirmed (also from a writer that set another status: R8)
+  if (isNotVisible(c)) return 'status';
   if (c.status === STATUS_ASK ? opts?.ask !== true : !CONFIRMABLE_STATUSES.includes(c.status)) return 'status';
   // 4.78.0: a stamp is never `clear` (never confirmed with the written values); 4.79.0: a yellow one as any other
   if (isStamp(c) && c.status === 'clear') return 'status';
@@ -1891,6 +1918,7 @@ export interface GridRow {
   /**
    * The highest column among the row's proposed values (not replaced), any state; and whether a part of that box was read (an
    * `ask` is one, 4.77.0, and so is a stamp the contact proposed, 4.78.0; a stamp it does not propose is not on the wire).
+   * 4.93.0: a `not-visible` box is left out of both (it is in `values`, for her app to show that day as not visible).
    */
   lastColumn: number | null;
   lastRead: boolean;
@@ -1927,9 +1955,10 @@ export function gridRows (conv: DocumentConversation): GridRow[] {
     if (r != null) r.values.push(pv);
   }
   for (const r of rows.values()) {
-    const columns = r.values.map(v => v.item.content.grid.column).filter((n: unknown): n is number => Number.isInteger(n));
+    // 4.93.0: a box outside the picture (`not-visible`) is no box of its row: not its last box
+    const columns = r.values.filter(v => !isNotVisible(v.item.content)).map(v => v.item.content.grid.column).filter((n: unknown): n is number => Number.isInteger(n));
     r.lastColumn = columns.length === 0 ? null : Math.max(...columns);
-    r.lastRead = r.values.some(v => v.item.content.grid.column === r.lastColumn && v.item.content.reason !== REASON_NOT_READ);
+    r.lastRead = r.values.some(v => v.item.content.grid.column === r.lastColumn && v.item.content.reason !== REASON_NOT_READ && !isNotVisible(v.item.content));
     const dated = r.values.some(v => typeof v.item.content.proposal?.time === 'number');
     const q = r.question;
     if (q == null) { r.state = dated ? 'dated' : 'unasked'; continue; }
@@ -1970,7 +1999,8 @@ function printedDateOf (q: QuestionView): { dayOfMonth: number; month: number } 
 
 /** A row's first and last boxes (its asked box and its proposed values), for her day of its asked box. */
 function rowSpan (r: GridRow, day: string): [string, string] {
-  const columns = [r.askedColumn ?? 1, ...r.values.map(v => v.item.content.grid.column as number)];
+  // 4.93.0: a `not-visible` box is no box of its row (not after today, not part of an overlap)
+  const columns = [r.askedColumn ?? 1, ...r.values.filter(v => !isNotVisible(v.item.content)).map(v => v.item.content.grid.column as number)];
   return [boxDay(r, day, Math.min(...columns)), boxDay(r, day, Math.max(...columns))];
 }
 
@@ -3260,6 +3290,7 @@ export interface ProposedValuesWritten {
  * 4.79.0 (2.123.0): a `yellow` or `yellow-baby` stamp (`STAMPS_PER_RELATIONSHIP`) only with `opts.stampsYellow: true`, the
  * writer's setting for this relationship (off unless set); otherwise the batch is refused `stamp-not-on`, with an error
  * that names no box and no colour (a log of it never tells a day). A writer leaves such a stamp out before it calls.
+ * 4.93.0: a `not-visible` box is the only item of its box in the batch, and counts in the `proposed-values` alert's `count`.
  */
 export async function writeProposedValues (personConnection: pryv.Connection, streams: ConversationStreams, about: string, contents: Array<Record<string, any>>, opts: { stampsYellow?: boolean } = {}): Promise<ProposedValuesWritten> {
   if (opts?.stampsYellow !== true && (contents ?? []).some(c => isStamp(c) && STAMPS_PER_RELATIONSHIP.includes(c.proposal?.content?.stamp))) {
@@ -3280,7 +3311,7 @@ export async function writeProposedValues (personConnection: pryv.Connection, st
       const asked = conv.questions.some(q => q.item.content.candidateId === c.replaces && q.state === 'answered');
       if (old == null || old.writtenEventId != null || !asked) own.push(`replaces ${c.replaces}: not a proposed value of the document answered by a question and not written`);
     }
-    if (own.length === 0 && c.reason !== REASON_NOT_READ && (c.grid != null || isDatedGrid(conv))) {
+    if (own.length === 0 && c.reason !== REASON_NOT_READ && !isNotVisible(c) && (c.grid != null || isDatedGrid(conv))) {
       const p = c.proposal;
       if (c.grid == null) own.push('grid is required on a dated grid');
       // 4.66.0: undated (no time, no precision) before her confirm of its row; dated only after it, with her day by column
@@ -3330,6 +3361,8 @@ export async function writeProposedValues (personConnection: pryv.Connection, st
   }
   for (const parts of boxes.values()) {
     const where = `box ${parts[0].grid.row}/${parts[0].grid.column}`;
+    // 4.93.0: a box outside the picture is the only item of its box
+    if (parts.length > 1 && parts.some(isNotVisible)) issues.push(`${where}: a not-visible box is the only item of its box`);
     // 4.78.0: one stamp per box; stamp-differs only in a box that holds one, every part of it; none in a box marked unsure
     const stamps = parts.filter(isStamp);
     if (stamps.length > 1) issues.push(`${where}: one stamp per box`);

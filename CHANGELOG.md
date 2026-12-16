@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- **A box outside the picture, reason `not-visible`** (data-model 4.93.0, B-2026-12-15-11): `cmcConversation.REASON_NOT_VISIBLE`
+  and `cmcConversation.isNotVisible(content)`. A `not-visible` proposed value (status `unmapped`, `printed.label`, `grid`
+  and `anchor` only) is a box of a dated grid the contact could not see. It is answered `skip` only: `proposalRefusal`
+  (so `acceptProposedValues` and `handOverRefusal`) refuses it as `status`, and `checkAnswerFor` refuses a `confirm`,
+  `correct`, `request-item` or `duplicate` on it; a `request-item` from an app before 4.93.0 reads as a skip. It is no
+  box of its row: `gridRows` leaves it out of `lastColumn` / `lastRead` (still listed in `values`, so her app can show
+  the day as not visible on the photo), and a row's span leaves it out, so it never moves a pre-filled day
+  (`suggestedRowDays`), never makes a day `after-today` and never makes an overlap (`rowDayRefusal`). It stays until
+  answered (R10), as a `not-read`. A value typed for that day is an entry, as for a `not-read` box (`enteredRefusal`,
+  `sentCandidates`). Writers: `checkConversationItem` holds it to its shape, and `writeProposedValues` to being the only
+  item of its box.
+
 ### Fixed
 
 - **Profile share of an access updated in place** (open-pryv.io rc.108, pryv#184): its access-info id is now

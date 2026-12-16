@@ -29,7 +29,7 @@ import type { CorrectionLike, ProfessionalRole } from '../HDSModel/corrections.t
 import { isCorrectionStreamId } from './correctionIds.ts';
 import {
   BASES, CONFIRMABLE_STATUSES, answerProposedValues, handOverBasesKnown, answeredDateOf, askCoverRefusal, checkValueProposal, conversationOf, conversationStreamsFor, delegatedAccessOf, gridRows,
-  holdsProposedValue, isAsk, isStamp, listConversationItems, onComparedDay, proposalRefusal, stampsNotShown
+  REASON_NOT_READ, holdsProposedValue, isAsk, isNotVisible, isStamp, listConversationItems, onComparedDay, proposalRefusal, stampsNotShown
 } from './conversation.ts';
 import { CURATION_KEY } from './curation.ts';
 import type { Curation } from './curation.ts';
@@ -296,7 +296,8 @@ const DAY_S = 86400;
 
 /** A box nothing is proposed from, so a value is typed for it: a `not-read` one, or (4.77.0) an `ask` without `proposal`. */
 function enterable (c: Record<string, any>): boolean {
-  return c.reason === 'not-read' || (isAsk(c) && c.proposal == null);
+  // 4.93.0: a box outside the picture too: a value typed for that day is an entry, as for a not-read box
+  return c.reason === REASON_NOT_READ || isNotVisible(c) || (isAsk(c) && c.proposal == null);
 }
 
 /** Two proposed values of one box: same attachment, page, row and column */
@@ -313,7 +314,8 @@ function sameBox (a: any, b: any): boolean {
  * (data-model 4.66.0) a box of an asked row needs her day, kept by the contact (`gridRows`: `checking` or `dated`), else
  * `row-not-dated`, and `time` is that day by the box's column, else `day-differs`; a row with no question keeps the
  * caller's day (2.103.1). 2.121.0 (data-model 4.77.0): an `ask` without `proposal` (a box marked unsure whose readings
- * disagree) is such a box too: what is typed for it is an entry, never a confirmed reading.
+ * disagree) is such a box too: what is typed for it is an entry, never a confirmed reading. 2.135.0 (data-model 4.93.0): so
+ * is a `not-visible` box (outside the picture): the day she or her professional enters from the paper chart.
  */
 export function enteredRefusal (conv: DocumentConversation, entry: EnteredValue, params: { shownAt: number; engines: readonly string[]; now?: number }): EnteredRefusal | null {
   const pv = conv.proposedValues.find(p => p.candidateId === entry?.candidateId);
@@ -329,7 +331,7 @@ export function enteredRefusal (conv: DocumentConversation, entry: EnteredValue,
   const t = entry.time;
   const now = params.now ?? Date.now() / 1000;
   if (!Number.isInteger(t) || ((t % DAY_S) + DAY_S) % DAY_S !== DAY_S / 2 || t > now + DAY_S) return 'invalid-time';
-  const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== 'not-read' && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
+  const read = conv.proposedValues.find(p => p !== pv && p.item.content.reason !== REASON_NOT_READ && !isNotVisible(p.item.content) && sameBox(p.item.content, c) && typeof p.item.content.proposal?.time === 'number');
   if (read != null && read.item.content.proposal.time !== t) return 'day-differs';
   // 4.66.0: a box of an asked row needs her day, kept by the contact; the day is that day by the box's column. A row with no
   // question (nothing read in it to date, or its question gone after `done`) keeps the caller's day, as before 2.101.0
