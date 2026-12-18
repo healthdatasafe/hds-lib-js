@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [2.136.0] - 2026-12-18
+
+### Changed
+
+- **pryv lib-js 3.26.0** (`pryv`, `@pryv/socket.io`, `@pryv/monitor`, `@pryv/encryption`; `@pryv/cmc` 3.29.0 and
+  `@pryv/delegation` 3.24.0 unchanged, all resolve the one `pryv` 3.26.0). No breaking change. On a multi-core platform
+  with path-style endpoints, `Service.login` / `apiEndpointFor` reach the account's home core (register lookup, one
+  guarded `421` retry). A `Connection` call answered `421` now rejects with a `PryvError` of id `wrong-core`
+  (`pryv.ERRORS.WRONG_CORE`) instead of a "Cannot find .meta" error. The `events.get` parameter typings are fixed
+  (`includeDeletions`, every parameter optional, no `tags`).
+
 ## [2.135.0] - 2026-12-16
 
 ### Added
