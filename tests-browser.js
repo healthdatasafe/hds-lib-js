@@ -5235,8 +5235,6 @@ Monitor.Changes = Changes;
  * @param {pryv} pryv `pryv` library @see https://github.com/pryv/lib-js
  */
 module.exports = function (pryv) {
-  console.log('Pryv version', pryv.version);
-  // check version here
   if (pryv.Monitor) {
     return; // already loaded
   }
@@ -14115,6 +14113,7 @@ const utils = __webpack_require__(/*! ./utils.js */ "./node_modules/pryv/src/uti
 const jsonParser = __webpack_require__(/*! ./lib/json-parser */ "./node_modules/pryv/src/lib/json-parser.js");
 const libGetEventStreamed = __webpack_require__(/*! ./lib/getEventStreamed */ "./node_modules/pryv/src/lib/getEventStreamed.js");
 const PryvError = __webpack_require__(/*! ./lib/PryvError */ "./node_modules/pryv/src/lib/PryvError.js");
+const ERRORS = __webpack_require__(/*! ./lib/errorIds */ "./node_modules/pryv/src/lib/errorIds.js");
 const StaleAccessIdError = __webpack_require__(/*! ./lib/StaleAccessIdError */ "./node_modules/pryv/src/lib/StaleAccessIdError.js");
 const buildSearchParams = __webpack_require__(/*! ./lib/buildSearchParams */ "./node_modules/pryv/src/lib/buildSearchParams.js");
 const resolveDotPath = __webpack_require__(/*! ./lib/resolveDotPath */ "./node_modules/pryv/src/lib/resolveDotPath.js");
@@ -14382,6 +14381,7 @@ class Connection {
   async post (path, data, requestOptions) {
     const now = getTimestamp();
     const res = await this._postFetch(path, data, requestOptions);
+    throwIfWrongCore(res);
     this._handleMeta(res.body, now);
     return res.body;
   }
@@ -14463,6 +14463,7 @@ class Connection {
   async get (path, queryParams, requestOptions) {
     const now = getTimestamp();
     const res = await this._getFetchRaw(path, queryParams, requestOptions);
+    throwIfWrongCore(res);
     this._handleMeta(res.body, now);
     return res.body;
   }
@@ -14659,9 +14660,10 @@ class Connection {
    */
   async _postEventFormData (formData, requestOptions) {
     const now = getTimestamp();
-    const { body } = await this._postFetchRaw('events', formData, undefined, requestOptions);
-    this._handleMeta(body, now);
-    return body;
+    const res = await this._postFetchRaw('events', formData, undefined, requestOptions);
+    throwIfWrongCore(res);
+    this._handleMeta(res.body, now);
+    return res.body;
   }
 
   /**
@@ -14743,6 +14745,19 @@ module.exports = Connection;
 
 function getTimestamp () {
   return Date.now() / 1000;
+}
+
+/**
+ * A core that does not hold the account answers `421` `wrong-core` (with the
+ * home core's `coreUrl` when it knows it) and no `meta`: throw it as a
+ * `PryvError` (`id`, `status`, `response.body.error.coreUrl`) rather than as a
+ * missing `meta`. Not followed: re-homing is `Service.apiEndpointFor()`'s job.
+ * @param {{ response: Response, body: any }} res
+ */
+function throwIfWrongCore (res) {
+  if (res.response?.status === 421 && res.body?.error?.id === ERRORS.WRONG_CORE) {
+    throw PryvError.fromApiResponse(res.response, res.body);
+  }
 }
 
 /**
@@ -15231,6 +15246,7 @@ const MfaRequiredError = __webpack_require__(/*! ./lib/MfaRequiredError.js */ ".
 const handoff = __webpack_require__(/*! ./lib/handoff.js */ "./node_modules/pryv/src/lib/handoff.js");
 const pollUrls = __webpack_require__(/*! ./lib/pollUrls.js */ "./node_modules/pryv/src/lib/pollUrls.js");
 const pollProof = __webpack_require__(/*! ./lib/pollProof.js */ "./node_modules/pryv/src/lib/pollProof.js");
+const homeCore = __webpack_require__(/*! ./lib/homeCore.js */ "./node_modules/pryv/src/lib/homeCore.js");
 // Connection is required at the end of this file to allow circular requires.
 const Assets = __webpack_require__(/*! ./ServiceAssets.js */ "./node_modules/pryv/src/ServiceAssets.js");
 
@@ -15278,6 +15294,8 @@ class Service {
     this._polling = false;
     this._serviceInfoUrl = serviceInfoUrl;
     this._pryvServiceCustomizations = serviceCustomizations;
+    /** @type {Map<string, string>} token-less endpoint by username, on a path-style platform */
+    this._homeEndpoints = new Map();
   }
 
   /**
@@ -15349,6 +15367,8 @@ class Service {
       }
     });
     this._serviceInfo = serviceInfo;
+    // home cores were resolved against the previous template
+    this._homeEndpoints = new Map();
   }
 
   /**
@@ -15379,14 +15399,140 @@ class Service {
   }
 
   /**
-   * Return an API endpoint from a username and token
+   * Return an API endpoint from a username and token.
+   *
+   * On a platform whose API is path-style (`https://<core>/{username}/`), the
+   * account may live on another core than the one the template names (a
+   * multi-core platform): its home core is asked once per username from the
+   * register (`GET <register>cores?username=`) and the endpoint is built on
+   * it. When the register does not answer it (unknown account, older
+   * platform, network), the endpoint is built from the template, as on a
+   * platform with the username in the host name. An `http:` core under an
+   * `https:` template is never used. The register named by the service info
+   * thus decides which core receives the credentials. The home core is kept
+   * for the life of the `Service`: an account moved to another core since is
+   * found again only by the calls that retry a `421` (`login`, MFA, password
+   * reset), or with a new `Service`.
    * @param {string} username - The username
    * @param {string} [token] - Optional authorization token
    * @returns {Promise<APIEndpoint>} Promise resolving to the API endpoint URL
    */
   async apiEndpointFor (username, token) {
     const serviceInfo = await this.info();
-    return Service.buildAPIEndpoint(serviceInfo, username, token);
+    const templated = Service.buildAPIEndpoint(serviceInfo, username, token);
+    if (!homeCore.isPathStyle(serviceInfo.api)) return templated;
+    const endpoint = await this._homeEndpoint(serviceInfo, username);
+    return utils.buildAPIEndpoint({ endpoint, token });
+  }
+
+  /**
+   * @private
+   * The token-less endpoint of `username` on its home core (path-style
+   * platforms): the one already resolved, else from the register's answer,
+   * else from the template.
+   * @param {ServiceInfo} serviceInfo
+   * @param {string} username - checked by the caller
+   * @returns {Promise<string>}
+   */
+  async _homeEndpoint (serviceInfo, username) {
+    const known = this._homeEndpoints.get(username);
+    if (known != null) return known;
+    const templated = Service.buildAPIEndpoint(serviceInfo, username);
+    const answer = await this._registeredCore(serviceInfo, username);
+    if (!answer.answered) return templated;
+    let endpoint = templated;
+    if (answer.coreUrl != null) {
+      // an http core under an https template is not followed (no downgrade)
+      if (!homeCore.keepsScheme(serviceInfo.api, answer.coreUrl)) return templated;
+      endpoint = utils.buildAPIEndpoint({ endpoint: homeCore.endpointOn(serviceInfo.api, answer.coreUrl, username) });
+    }
+    this._homeEndpoints.set(username, endpoint);
+    return endpoint;
+  }
+
+  /**
+   * @private
+   * Ask the register which core holds `username`. Best effort: any failure
+   * (not found, an older platform, network) is "not answered", except a
+   * cancellation by the caller's signal, which is thrown.
+   * @param {ServiceInfo} serviceInfo
+   * @param {string} username - checked by the caller
+   * @returns {Promise<{ answered: boolean, url: URL|null, coreUrl: URL|null }>}
+   *   `url`: the url answered (when an absolute http(s) URL); `coreUrl`: the
+   *   home core when it is another core than the template's
+   */
+  async _registeredCore (serviceInfo, username) {
+    const none = { answered: false, url: null, coreUrl: null };
+    try {
+      const { response, body } = await utils.fetchGet(
+        serviceInfo.register + 'cores', { username }, undefined, this.options
+      );
+      if (!response.ok || body == null || body.core == null) return none;
+      return {
+        answered: true,
+        url: homeCore.httpUrl(body.core.url),
+        coreUrl: homeCore.otherHomeCore(serviceInfo.api, username, body.core.url)
+      };
+    } catch (e) {
+      const signals = [this.options?.signal].flat().filter((s) => s != null);
+      if (signals.some((s) => s.aborted)) throw e;
+      return none;
+    }
+  }
+
+  /**
+   * @private
+   * POST `data` to `path` of `username`'s API endpoint (no token). On a
+   * path-style platform, a `421` `wrong-core` answer is retried once on the
+   * core it names, only when the platform's register names that same core as
+   * the account's home: credentials never go to a host that only a `421`
+   * answer named. Any other answer is returned as is.
+   * @param {string} username
+   * @param {string} path - e.g. `auth/login`
+   * @param {Object} data
+   * @param {Object} [headers]
+   * @returns {Promise<{ response: Response, body: any, endpoint: string }>}
+   *   `endpoint`: the token-less endpoint that gave the answer
+   */
+  async _postToUser (username, path, data, headers) {
+    const serviceInfo = await this.info();
+    let endpoint = await this.apiEndpointFor(username);
+    let { response, body } = await utils.fetchPost(endpoint + path, data, headers, this.options);
+    if (response.status === 421 && homeCore.isPathStyle(serviceInfo.api)) {
+      const home = await this._confirmedHomeEndpoint(serviceInfo, username, body, endpoint);
+      if (home != null) {
+        endpoint = home;
+        ({ response, body } = await utils.fetchPost(endpoint + path, data, headers, this.options));
+      }
+    }
+    return { response, body, endpoint };
+  }
+
+  /**
+   * @private
+   * The endpoint to retry a `421` `wrong-core` answer on, or null. The
+   * answer's `coreUrl` must be an absolute http(s) URL (`https:` under an
+   * `https:` template), and the register
+   * (asked again, not from cache) must name the same core as the account's
+   * home: the register is the platform's own, declared in its service info,
+   * which is what the first request was trusted on.
+   * @param {ServiceInfo} serviceInfo
+   * @param {string} username
+   * @param {any} body - the 421 answer
+   * @param {string} triedEndpoint - the endpoint that answered 421
+   * @returns {Promise<string|null>}
+   */
+  async _confirmedHomeEndpoint (serviceInfo, username, body, triedEndpoint) {
+    const error = body && body.error;
+    if (error == null || error.id !== 'wrong-core') return null;
+    const coreUrl = homeCore.httpUrl(error.coreUrl);
+    if (!homeCore.keepsScheme(serviceInfo.api, coreUrl)) return null;
+    const answer = await this._registeredCore(serviceInfo, username);
+    if (!answer.answered || !homeCore.sameLocation(answer.url, coreUrl)) return null;
+    const endpoint = utils.buildAPIEndpoint({ endpoint: homeCore.endpointOn(serviceInfo.api, coreUrl, username) });
+    if (homeCore.sameLocation(homeCore.httpUrl(endpoint), homeCore.httpUrl(triedEndpoint))) return null;
+    this._homeEndpoints.set(username, endpoint);
+    return endpoint;
   }
 
   /**
@@ -15411,6 +15557,11 @@ class Service {
   /**
    * Issue a "login call on the Service" return a Connection on success
    * **! Warning**: the token of the connection will be a "Personal" token that expires
+   *
+   * On a path-style multi-core platform the login goes to the account's home
+   * core (see `apiEndpointFor`); a `421` `wrong-core` answer is retried once on
+   * its `coreUrl` when the register names that same core, and the connection
+   * is on the core that answered.
    * @see https://api.pryv.com/reference-full/#login-user
    * @param {string} username
    * @param {string} password
@@ -15419,18 +15570,16 @@ class Service {
    * @throws {Error} on invalid login
    */
   async login (username, password, appId, originHeader) {
-    const apiEndpoint = await this.apiEndpointFor(username);
-
     const headers = {};
     originHeader = originHeader || (await this.info()).register;
     if (!utils.isBrowser()) {
       headers.Origin = originHeader;
     }
-    const { response, body } = await utils.fetchPost(
-      apiEndpoint + 'auth/login',
+    const { response, body, endpoint } = await this._postToUser(
+      username,
+      'auth/login',
       { username, password, appId },
-      headers,
-      this.options
+      headers
     );
 
     if (!response.ok) {
@@ -15446,7 +15595,8 @@ class Service {
       throw new PryvError('Invalid login response: no token', body);
     }
     return new Connection(
-      Service.buildAPIEndpoint(await this.info(), username, body.token),
+      // on the core that answered (the home core on a multi-core platform)
+      utils.buildAPIEndpoint({ endpoint, token: body.token }),
       this // Pre load Connection with service
     );
   }
@@ -15465,10 +15615,9 @@ class Service {
     if (!userId || !mfaToken) {
       throw new PryvError('mfaChallenge requires userId and mfaToken');
     }
-    const url = await this.apiEndpointFor(userId) + 'mfa/challenge';
-    const { response, body } = await utils.fetchPost(url, {}, {
+    const { response, body } = await this._postToUser(userId, 'mfa/challenge', {}, {
       Authorization: mfaToken
-    }, this.options);
+    });
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
   }
 
@@ -15486,16 +15635,15 @@ class Service {
     if (!userId || !mfaToken || code == null) {
       throw new PryvError('mfaVerify requires userId, mfaToken, code');
     }
-    const url = await this.apiEndpointFor(userId) + 'mfa/verify';
-    const { response, body } = await utils.fetchPost(url, { code }, {
+    const { response, body, endpoint } = await this._postToUser(userId, 'mfa/verify', { code }, {
       Authorization: mfaToken
-    }, this.options);
+    });
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
     if (!body || !body.token) {
       throw new PryvError('mfa.verify did not return a token', body);
     }
     return new Connection(
-      Service.buildAPIEndpoint(await this.info(), userId, body.token),
+      utils.buildAPIEndpoint({ endpoint, token: body.token }),
       this
     );
   }
@@ -15671,6 +15819,8 @@ class Service {
     }
     const { response, body } = await utils.fetchPost(url, payload, undefined, this.options);
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
+    // a home core looked up before the account existed is not reused
+    this._homeEndpoints.delete(opts.username);
     const apiEndpoint = await this.apiEndpointFor(opts.username);
     return { username: opts.username, apiEndpoint };
   }
@@ -15688,12 +15838,10 @@ class Service {
     if (!userId || !appId) {
       throw new PryvError('requestPasswordReset requires userId and appId');
     }
-    const url = await this.apiEndpointFor(userId) +
-      'account/request-password-reset';
-    const { response, body } = await utils.fetchPost(url, {
+    const { response, body } = await this._postToUser(userId, 'account/request-password-reset', {
       appId,
       username: userId
-    }, undefined, this.options);
+    });
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
   }
 
@@ -15980,13 +16128,12 @@ class Service {
         'resetPassword requires userId, newPassword, resetToken, appId'
       );
     }
-    const url = await this.apiEndpointFor(userId) + 'account/reset-password';
-    const { response, body } = await utils.fetchPost(url, {
+    const { response, body } = await this._postToUser(userId, 'account/reset-password', {
       username: userId,
       newPassword,
       resetToken,
       appId
-    }, undefined, this.options);
+    });
     if (!response.ok) throw PryvError.fromApiResponse(response, body);
   }
 }
@@ -16994,6 +17141,10 @@ const ERRORS = Object.freeze({
   UNKNOWN_USER: 'unknown-user',
   UNKNOWN_EMAIL: 'unknown-email',
 
+  // Multi-core platforms
+  /** A `/{username}/` request reached another core than the account's (HTTP 421, `coreUrl` names it). */
+  WRONG_CORE: 'wrong-core',
+
   // Access-request poll proof
   /** A poll showed a verifier that does not match the request (HTTP 401). */
   INVALID_POLL_VERIFIER: 'invalid-poll-verifier',
@@ -17024,6 +17175,8 @@ module.exports = ERRORS;
 
 const buildSearchParams = __webpack_require__(/*! ./buildSearchParams */ "./node_modules/pryv/src/lib/buildSearchParams.js");
 const { withRequestSignal, describeRequest } = __webpack_require__(/*! ./requestSignal */ "./node_modules/pryv/src/lib/requestSignal.js");
+const PryvError = __webpack_require__(/*! ./PryvError */ "./node_modules/pryv/src/lib/PryvError.js");
+const ERRORS = __webpack_require__(/*! ./errorIds */ "./node_modules/pryv/src/lib/errorIds.js");
 
 module.exports = getEventStreamed;
 
@@ -17077,6 +17230,12 @@ async function getEventStreamed (conn, queryParam, parser, requestOptions) {
   // the signal covers the response headers and the whole body stream
   const response = await withRequestSignal(requestOptions, describeRequest('GET', url), async (signal) => {
     const res = await fetch(url, { ...fetchParams, signal });
+    if (res.status === 421) {
+      // a core that does not hold the account: its answer is no event stream
+      // (see Connection's wrong-core handling); not followed
+      const body = await res.clone().json().catch(() => null);
+      if (body?.error?.id === ERRORS.WRONG_CORE) throw PryvError.fromApiResponse(res, body);
+    }
     const reader = res.body.getReader();
     // one decoder for the whole stream: a multi-byte character split between
     // two chunks is decoded once both halves arrived
@@ -17267,6 +17426,148 @@ async function doResolve (pollBody, cacheKey, requestOptions) {
 }
 
 module.exports = { resolveHandoff, isHandoffBody, cacheGet, cacheSet, cacheClear };
+
+
+/***/ },
+
+/***/ "./node_modules/pryv/src/lib/homeCore.js"
+/*!***********************************************!*\
+  !*** ./node_modules/pryv/src/lib/homeCore.js ***!
+  \***********************************************/
+(module) {
+
+/**
+ * @license
+ * [BSD-3-Clause](https://github.com/pryv/lib-js/blob/master/LICENSE)
+ */
+
+/**
+ * The home core of an account on a multi-core platform whose API is
+ * path-style (`service.api` = `https://<core>/{username}/`).
+ *
+ * On such a platform the template of the service info names one core (the one
+ * that served it, or a load balancer), while each account lives on one core:
+ * a `/{username}/` request sent elsewhere is answered `421` `wrong-core` with
+ * the home core's url in `coreUrl` (no redirect, by design). The platform's
+ * register answers `GET <register>cores?username=<u>` with `{ core: { url } }`:
+ * the home core's url on a multi-core platform, the account's endpoint itself
+ * on a single core.
+ *
+ * Platforms whose template places the username in the host name
+ * (`https://{username}.<domain>/`) reach the home core through DNS: nothing
+ * here applies to them.
+ */
+
+/**
+ * Whether the API template places the username in the path, not the host.
+ * @param {string} apiTemplate - `service.api`
+ * @returns {boolean}
+ */
+function isPathStyle (apiTemplate) {
+  if (typeof apiTemplate !== 'string') return false;
+  const hostname = apiTemplate.split('/')[2] || '';
+  return !hostname.includes('{username}') && apiTemplate.includes('{username}');
+}
+
+/**
+ * `value` as a URL when it is an absolute http(s) URL with no credentials,
+ * query nor fragment; else null. Anything else (a relative path, another
+ * scheme, `user:pass@`) is never followed.
+ * @param {unknown} value
+ * @returns {URL|null}
+ */
+function httpUrl (value) {
+  if (typeof value !== 'string' || value === '') return null;
+  let u;
+  try {
+    u = new URL(value);
+  } catch (e) {
+    return null;
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  if (u.username !== '' || u.password !== '' || u.search !== '' || u.hash !== '') return null;
+  if (u.hostname === '') return null;
+  return u;
+}
+
+/**
+ * `origin + path` of a URL, without trailing slashes, for comparisons.
+ * @param {URL} u
+ * @returns {string}
+ */
+function location (u) {
+  return u.origin + u.pathname.replace(/\/+$/, '');
+}
+
+/**
+ * Whether `coreUrl` keeps the template's protection: under an `https:`
+ * template only an `https:` core is accepted (never a downgrade to clear
+ * text); under an `http:` template (a LAN, tests) either scheme.
+ * @param {string} apiTemplate
+ * @param {URL|null} coreUrl
+ * @returns {boolean}
+ */
+function keepsScheme (apiTemplate, coreUrl) {
+  if (coreUrl == null) return false;
+  return !/^https:/i.test(apiTemplate) || coreUrl.protocol === 'https:';
+}
+
+/**
+ * Whether two URLs name the same place (scheme, host, port, path; trailing
+ * slashes and letter case of the host ignored).
+ * @param {URL|null} a
+ * @param {URL|null} b
+ * @returns {boolean}
+ */
+function sameLocation (a, b) {
+  return a != null && b != null && location(a) === location(b);
+}
+
+/**
+ * The template's part before `{username}` (the core it names), as a URL.
+ * @param {string} apiTemplate
+ * @returns {URL|null}
+ */
+function templateBase (apiTemplate) {
+  return httpUrl(apiTemplate.slice(0, apiTemplate.indexOf('{username}')));
+}
+
+/**
+ * The token-less API endpoint of `username` on the core at `coreUrl`: the
+ * template's part from `{username}` on, after the core's url.
+ * @param {string} apiTemplate - a path-style `service.api`
+ * @param {URL} coreUrl
+ * @param {string} username - already checked by `Service.buildAPIEndpoint`
+ * @returns {string}
+ */
+function endpointOn (apiTemplate, coreUrl, username) {
+  const rest = apiTemplate.slice(apiTemplate.indexOf('{username}')).replace('{username}', username);
+  return location(coreUrl) + '/' + rest;
+}
+
+/**
+ * Read a register's `/cores?username=` answer: the url of the account's home
+ * core when it is ANOTHER core than the template's, else null (the template
+ * is right). A single core answers the account's own endpoint (its last path
+ * segment is the username): the template stays, whatever the server built.
+ * (A multi-core core whose own url ends with a segment equal to the username
+ * is taken for that form: the template is used, and a 421 answer from it is
+ * then retried on the core the register confirms, at the cost of one request.)
+ * @param {string} apiTemplate - a path-style `service.api`
+ * @param {string} username
+ * @param {unknown} answeredUrl - `body.core.url` of the answer
+ * @returns {URL|null}
+ */
+function otherHomeCore (apiTemplate, username, answeredUrl) {
+  const u = httpUrl(answeredUrl);
+  if (u == null) return null;
+  const segments = u.pathname.split('/').filter((s) => s !== '');
+  if (segments.length > 0 && segments[segments.length - 1].toLowerCase() === username.toLowerCase()) return null;
+  if (sameLocation(u, templateBase(apiTemplate))) return null;
+  return u;
+}
+
+module.exports = { isPathStyle, httpUrl, keepsScheme, sameLocation, endpointOn, otherHomeCore };
 
 
 /***/ },
@@ -78490,7 +78791,7 @@ const validate = validate10;/* harmony default export */ const __WEBPACK_DEFAULT
 (module) {
 
 "use strict";
-module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.25.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","types":"src/index.d.ts","browser":{"fs":false,"path":false},"dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
+module.exports = /*#__PURE__*/JSON.parse('{"name":"pryv","version":"3.26.0","description":"Pryv JavaScript library","keywords":["Pryv","Pryv.io"],"homepage":"https://github.com/pryv/lib-js","bugs":{"url":"https://github.com/pryv/lib-js/issues"},"repository":{"type":"git","url":"git://github.com/pryv/lib-js.git"},"license":"BSD-3-Clause","author":"Pryv <info@pryv.com> (https://pryv.com)","main":"src/index.js","files":["src"],"types":"src/index.d.ts","browser":{"fs":false,"path":false},"dependencies":{"oauth4webapi":"^3.8.6"},"engines":{"node":">=20.19.0"}}');
 
 /***/ }
 
