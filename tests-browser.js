@@ -22466,6 +22466,7 @@ const accountPreferences_ts_1 = __webpack_require__(/*! ../settings/accountPrefe
 const labResults_ts_1 = __webpack_require__(/*! ./labResults.js */ "./ts/HDSModel/labResults.ts");
 const encounters_ts_1 = __webpack_require__(/*! ./encounters.js */ "./ts/HDSModel/encounters.ts");
 const genetics_ts_1 = __webpack_require__(/*! ./genetics.js */ "./ts/HDSModel/genetics.ts");
+const nutrition_ts_1 = __webpack_require__(/*! ./nutrition.js */ "./ts/HDSModel/nutrition.ts");
 const chartStamp_ts_1 = __webpack_require__(/*! ./chartStamp.js */ "./ts/HDSModel/chartStamp.ts");
 const medication_ts_1 = __webpack_require__(/*! ./medication.js */ "./ts/HDSModel/medication.ts");
 const immunization_ts_1 = __webpack_require__(/*! ./immunization.js */ "./ts/HDSModel/immunization.ts");
@@ -22812,6 +22813,13 @@ function shortTextWithOrigin(event) {
     // A no known allergy (plan 133): its scope, "Medications"; the composite would read the raw `medication`.
     if (event.type === ALLERGY_NONE_KNOWN) {
         const text = allergyNoneKnownShortText(content, itemDef);
+        if (text)
+            return { text, origin: null };
+    }
+    // A prescribed nutrition line (data-model 4.92.0): "Diet — Low-microbial", "Tube feeding: <formula> — 800 kcal/day";
+    // the composite would read its name, else the raw kind.
+    if (event.type === nutrition_ts_1.NUTRITION_REGIMEN) {
+        const text = (0, nutrition_ts_1.nutritionRegimenText)(content, vocabularyLabel);
         if (text)
             return { text, origin: null };
     }
@@ -23693,9 +23701,14 @@ exports.labValueToFhir = labValueToFhir;
 exports.labLoincOf = labLoincOf;
 exports.labSeriesKey = labSeriesKey;
 exports.isValidLoincCode = isValidLoincCode;
+exports.labResultThemesOf = labResultThemesOf;
+exports.labResultThemeOf = labResultThemeOf;
+exports.codedStreamFor = codedStreamFor;
+exports.codedStreamForTheme = codedStreamForTheme;
 exports.checkLabResultCoded = checkLabResultCoded;
 const localizeText_ts_1 = __webpack_require__(/*! ../localizeText.js */ "./ts/localizeText.ts");
 const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ./HDSModelInitAndSingleton.js */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 /**
  * Lab results read the same way everywhere (data-model BLOOD-CHEMISTRY.md, site-agents#22 #28):
  * - a numeric lab event may be a printed limit (`< 1.5`): `clientData.hdsComparator` on an item event,
@@ -23957,29 +23970,173 @@ function isValidLoincCode(code) {
     }
     return sum % 10 === 0;
 }
+/** The pack's lab result themes table, or null on a pack before data-model 4.91.0 (no theme streams there). */
+function labResultThemesOf(model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
+    const table = model?.modelData?.labResultThemes;
+    const isMap = (x) => x != null && typeof x === 'object';
+    return isMap(table) && isMap(table.themes) && isMap(table.streams) && isMap(table.codes) ? table : null;
+}
+/**
+ * The theme the table gives one LOINC code or several codings of one analyte, or null when the table lists none of
+ * them (the writer then applies the LOINC class rule of BLOOD-CHEMISTRY.md, which hds-lib cannot: it has no classes).
+ * Several codings: the theme of any of them; codings of two different themes throw an `HDSLibError` with
+ * `innerObject.code` `lab-result-themes-conflict` (a writer's error: the result is kept aside).
+ */
+function labResultThemeOf(loinc, model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
+    const table = labResultThemesOf(model);
+    if (table == null || loinc == null)
+        return null;
+    const themes = listedThemes(asCodes(loinc), table);
+    if (themes.size > 1) {
+        throw new errors_ts_1.HDSLibError(`Lab result themes: codings of two themes (${[...themes].join(', ')}) on one analyte`, { code: 'lab-result-themes-conflict', themes: [...themes] });
+    }
+    return themes.size === 1 ? [...themes][0] : null;
+}
+function asCodes(loinc) {
+    if (loinc == null)
+        return [];
+    return (Array.isArray(loinc) ? loinc : [loinc]).filter((c) => typeof c === 'string');
+}
+function listedThemes(loincs, table) {
+    const themes = new Set();
+    for (const code of loincs)
+        if (Object.hasOwn(table.codes, code))
+            themes.add(table.codes[code]);
+    return themes;
+}
+/**
+ * The stream a coded result goes to, at write time. `codedStream` is the residual coded stream of the result's
+ * specimen (`body-blood-coded`, `body-urine-coded`, …), as a writer picked it before the themes existed. In order:
+ * - a code the table lists: the stream of its theme beside `codedStream` (several codings: see `labResultThemeOf`);
+ * - a code an item owns (the interim while the item lacks the printed unit): `codedStream`, never a theme stream;
+ * - else `options.classTheme`, the writer's class rule (a closed theme throws);
+ * - else `codedStream`.
+ * A theme with no stream for that specimen (a drug level in cerebrospinal fluid) gives `codedStream`. For a listed
+ * code this is data-model `src/labResultThemes.js` `codedStreamFor`. On a pack with no table (before 4.91.0)
+ * `codedStream` is returned unchanged, unchecked. Throws (`HDSLibError`) on a stream that is not a residual coded
+ * stream, an unknown theme, a closed class theme.
+ */
+function codedStreamFor(codedStream, loinc, options = {}, model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
+    const table = labResultThemesOf(model);
+    if (table == null)
+        return codedStream;
+    assertResidual(codedStream, table);
+    const listed = labResultThemeOf(loinc, model);
+    if (listed != null)
+        return streamOfTheme(codedStream, listed, table);
+    if (asCodes(loinc).some((c) => model.itemsDefs.forLoinc(c) != null))
+        return codedStream;
+    return streamOfTheme(codedStream, openTheme(options.classTheme, table), table);
+}
+/**
+ * For a result with no LOINC code (the lab's or the writer's own code system): the stream of `theme` beside the
+ * residual coded stream `codedStream`, else `codedStream` itself. `theme` comes from the definitions of
+ * BLOOD-CHEMISTRY.md (`infection` or `drugs`); `immunity` is closed and throws. Same as `codedStreamFor(codedStream,
+ * null, { classTheme: theme })`.
+ */
+function codedStreamForTheme(codedStream, theme, model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
+    return codedStreamFor(codedStream, null, { classTheme: theme }, model);
+}
+function openTheme(theme, table) {
+    if (theme == null)
+        return null;
+    if (!Object.hasOwn(table.themes, theme))
+        throw new errors_ts_1.HDSLibError(`Lab result themes: "${theme}" is no theme`, { code: 'lab-result-themes-unknown-theme', theme });
+    if (table.themes[theme].closed === true) {
+        throw new errors_ts_1.HDSLibError(`Lab result themes: "${theme}" is closed, only the codes it lists go there`, { code: 'lab-result-themes-closed-theme', theme });
+    }
+    return theme;
+}
+function streamOfTheme(residual, theme, table) {
+    if (theme == null)
+        return residual;
+    const byTheme = table.streams[residual];
+    return (Object.hasOwn(byTheme, theme) && byTheme[theme]) || residual;
+}
+function assertResidual(codedStream, table) {
+    if (!Object.hasOwn(table.streams, codedStream)) {
+        throw new errors_ts_1.HDSLibError(`Lab result themes: "${codedStream}" is not a specimen's coded stream`, { code: 'lab-result-themes-not-coded-stream', streamId: codedStream });
+    }
+}
+/** Where a stream sits in the table: a residual coded stream, a theme stream (with its residual), or nowhere. */
+function placeOf(streamId, table) {
+    if (Object.hasOwn(table.streams, streamId))
+        return { residual: streamId, theme: null };
+    for (const [residual, byTheme] of Object.entries(table.streams)) {
+        for (const [theme, id] of Object.entries(byTheme))
+            if (id === streamId)
+                return { residual, theme };
+    }
+    return null;
+}
 /**
  * Model checks of a `lab-result/coded-v1` event the schema cannot make. All are warnings for the writer:
  * `owned-by-item` (an item asserts this LOINC: the result belongs there, except the interim while the item lacks
  * the printed unit, BLOOD-CHEMISTRY.md), `no-loinc` (no `http://loinc.org` code), `invalid-loinc` (bad check digit).
+ *
+ * With a pack that has `labResultThemes` (data-model 4.91.0), for each coded stream of the table the event is on:
+ * `wrong-theme-stream` (a listed code on another stream than the one the table gives it: a themed code on the residual
+ * stream or on another theme's stream, or a code whose theme has no stream for the specimen filed under a theme),
+ * `owned-on-theme-stream` (a code an item owns on a theme stream: its interim place is the residual stream),
+ * `themes-conflict` (codings of two themes on one analyte), `closed-theme-unlisted` (an event on a stream of a closed
+ * theme, `immunity`, with no code listed under that theme). An unlisted code on an open theme's stream passes: the
+ * LOINC class rule, which hds-lib cannot apply, may have sent it there.
+ *
+ * **A write-time check.** Results written before 4.91.0 stay where they are (BLOOD-CHEMISTRY.md), and a theme stream
+ * added later changes the answer: a stored event the table now sends elsewhere is not an error to report on read, nor
+ * on an update that leaves its stream alone.
  */
 function checkLabResultCoded(event, model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
     if (event?.type !== exports.LAB_RESULT_CODED)
         return [];
     const codes = Array.isArray(event.content?.analyte?.codes) ? event.content.analyte.codes : [];
-    const loincs = codes.filter((c) => c?.system === LOINC_SYSTEM).map((c) => c.code);
-    if (loincs.length === 0)
-        return [{ code: 'no-loinc' }];
+    const loincs = codes.filter((c) => c?.system === LOINC_SYSTEM && typeof c.code === 'string').map((c) => c.code);
     const issues = [];
+    if (loincs.length === 0)
+        issues.push({ code: 'no-loinc' });
+    const owned = [];
     for (const loinc of loincs) {
         if (!isValidLoincCode(loinc)) {
             issues.push({ code: 'invalid-loinc', loinc });
             continue;
         }
         const owner = model.itemsDefs.forLoinc(loinc);
-        if (owner)
+        if (owner) {
             issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
+            owned.push({ loinc, itemKey: owner.key });
+        }
+    }
+    const table = labResultThemesOf(model);
+    if (table != null) {
+        for (const streamId of new Set(event.streamIds ?? []))
+            issues.push(...themeIssues(streamId, loincs, owned, table));
     }
     return issues;
+}
+function themeIssues(streamId, loincs, owned, table) {
+    const place = placeOf(streamId, table);
+    if (place == null)
+        return [];
+    const themes = listedThemes(loincs, table);
+    if (themes.size > 1)
+        return [{ code: 'themes-conflict', streamId, themes: [...themes] }];
+    const listed = themes.size === 1 ? [...themes][0] : null;
+    if (listed != null) {
+        const expected = streamOfTheme(place.residual, listed, table);
+        if (expected === streamId)
+            return [];
+        const loinc = loincs.find((c) => table.codes[c] === listed);
+        return [{ code: 'wrong-theme-stream', loinc, streamId, expectedStreamId: expected, theme: listed }];
+    }
+    if (place.theme == null)
+        return [];
+    if (owned.length > 0) {
+        return [{ code: 'owned-on-theme-stream', loinc: owned[0].loinc, itemKey: owned[0].itemKey, streamId, expectedStreamId: place.residual, streamTheme: place.theme }];
+    }
+    // nothing listed: the class rule may put it on an open theme's stream, never on a closed one
+    if (table.themes[place.theme]?.closed === true)
+        return [{ code: 'closed-theme-unlisted', streamId, streamTheme: place.theme }];
+    return [];
 }
 
 
@@ -24049,6 +24206,132 @@ function medicationStatusText(event, label) {
         return lowerFirst(label('medication-prescription-status', c.status)) + reason;
     }
     return null;
+}
+
+
+/***/ },
+
+/***/ "./ts/HDSModel/nutrition.ts"
+/*!**********************************!*\
+  !*** ./ts/HDSModel/nutrition.ts ***!
+  \**********************************/
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.NUTRITION_REGIMEN = void 0;
+exports.checkNutritionRegimen = checkNutritionRegimen;
+exports.nutritionRegimenState = nutritionRegimenState;
+exports.nutritionRegimenText = nutritionRegimenText;
+/**
+ * Prescribed nutrition (data-model 4.92.0, site-agents#85, documentation/NUTRITION.md): one `nutrition/regimen-v1`
+ * event per line (a diet, an oral nutritional supplement or tube feeding), a regimen over a span like `treatment-*`:
+ * the period is the event's `time` and `duration`, with no stored status.
+ */
+const localizeText_ts_1 = __webpack_require__(/*! ../localizeText.js */ "./ts/localizeText.ts");
+const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ./HDSModelInitAndSingleton.js */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+const calendarDay_ts_1 = __webpack_require__(/*! ../utils/calendarDay.js */ "./ts/utils/calendarDay.ts");
+exports.NUTRITION_REGIMEN = 'nutrition/regimen-v1';
+/** Diet values that cannot hold together within one line. */
+const OPPOSITE_DIETS = [['high-protein', 'low-protein'], ['low-potassium', 'high-potassium']];
+/**
+ * Checks of a `nutrition/regimen-v1` event (NUTRITION.md § Fields), all writer errors. The rules the schema cannot
+ * hold: `diet-says-nothing` (a `diet` line with neither `diets` nor `name`), `normal-not-alone` (`normal` beside
+ * another value), `opposite-diets` (`high-protein` with `low-protein`, `low-potassium` with `high-potassium`),
+ * `unknown-time-precision` (`hdsTimePrecision: unknown` is not allowed on this item). Also `diets-not-on-diet`, which
+ * the schema refuses too, so that a form calling only this helper sees it. A line with only `kind` is valid. `[]` for
+ * another eventType.
+ */
+function checkNutritionRegimen(event) {
+    if (event?.type !== exports.NUTRITION_REGIMEN)
+        return [];
+    const c = event.content;
+    const issues = [];
+    const diets = Array.isArray(c?.diets) ? c.diets : [];
+    if (c?.kind === 'diet' && diets.length === 0 && !hasText(c?.name))
+        issues.push({ code: 'diet-says-nothing' });
+    if (c?.diets != null && c?.kind !== 'diet')
+        issues.push({ code: 'diets-not-on-diet' });
+    if (diets.includes('normal') && diets.length > 1)
+        issues.push({ code: 'normal-not-alone' });
+    for (const [a, b] of OPPOSITE_DIETS)
+        if (diets.includes(a) && diets.includes(b))
+            issues.push({ code: 'opposite-diets', diets: [a, b] });
+    if (event.clientData?.hdsTimePrecision === 'unknown')
+        issues.push({ code: 'unknown-time-precision' });
+    return issues;
+}
+/**
+ * Where a line stands at `at` (unix **seconds**, default now), read from its span (NUTRITION.md § `time` and
+ * `duration`): `planned` (it takes effect later), `in-force` (`duration: null`, or an end still to come: a planned
+ * end), `ended`, `end-unknown` (no duration, or 0, which the core reads back as none: "from <date>, end not stated",
+ * never counted as in force). A start or end known only to the day (`hdsTimePrecision` / `hdsEndPrecision` `day`,
+ * `month`, `year`, `approx`: 12:00 UTC of the date) is compared by calendar day, `at` read in `timeZone` (default the
+ * runtime's), so a line is in force all day on its first and last day. Null for another eventType or an event with no
+ * time.
+ */
+function nutritionRegimenState(event, at = Date.now() / 1000, timeZone) {
+    if (event?.type !== exports.NUTRITION_REGIMEN || !Number.isFinite(event.time))
+        return null;
+    const today = (0, calendarDay_ts_1.eventDayNumber)({ time: at }, timeZone);
+    const startDated = isDateOnly(event.clientData?.hdsTimePrecision);
+    if (startDated ? (0, calendarDay_ts_1.eventDayNumber)(event, timeZone) > today : event.time > at)
+        return 'planned';
+    if (event.duration === null)
+        return 'in-force';
+    if (!Number.isFinite(event.duration) || event.duration <= 0)
+        return 'end-unknown';
+    const end = event.time + event.duration;
+    const endPrecision = event.clientData?.hdsEndPrecision ?? event.clientData?.hdsTimePrecision;
+    if (isDateOnly(endPrecision))
+        return Math.floor(end / 86400) >= today ? 'in-force' : 'ended';
+    return end > at ? 'in-force' : 'ended';
+}
+function isDateOnly(precision) {
+    return precision === 'day' || precision === 'month' || precision === 'year' || precision === 'approx';
+}
+const PER_DAY = { en: 'kcal/day', fr: 'kcal/j', de: 'kcal/Tag', es: 'kcal/día', it: 'kcal/giorno', 'pt-BR': 'kcal/dia' };
+function packLabel(vocabulary, value) {
+    try {
+        return (0, HDSModelInitAndSingleton_ts_1.getModel)().vocabularies.label(vocabulary, value) ?? value;
+    }
+    catch {
+        return value;
+    }
+}
+/**
+ * Short text of a `nutrition/regimen-v1` content: the line's name, else its kind, then its diets and its daily energy:
+ * "Régime GvHD gastro — Low fiber, Low fat, Lactose-free", "Diet — Low-microbial", "Formula X (Tube feeding) — 800
+ * kcal/day". A supplement or tube-feeding line with a name keeps its kind beside it, as a product name does not say
+ * it. `label(vocabulary, value)` gives a value's label (`nutrition-regimen-kind`, `nutrition-diet`); default: the
+ * loaded pack's, the value itself when it has none. Null when the content is not an object with a kind.
+ */
+function nutritionRegimenText(content, label = packLabel) {
+    if (content == null || typeof content !== 'object' || typeof content.kind !== 'string')
+        return null;
+    const kind = label('nutrition-regimen-kind', content.kind);
+    const name = hasText(content.name) ? content.name.trim() : null;
+    const head = name == null ? kind : (content.kind === 'diet' ? name : `${name} (${kind})`);
+    const details = [];
+    if (Array.isArray(content.diets) && content.diets.length > 0) {
+        details.push(content.diets.filter((d) => typeof d === 'string').map((d) => label('nutrition-diet', d)).join(', '));
+    }
+    if (Number.isFinite(content.dailyEnergyValue) && content.dailyEnergyUnit === 'energy/kcal') {
+        details.push(`${localNumber(content.dailyEnergyValue)} ${(0, localizeText_ts_1.localizeText)(PER_DAY)}`);
+    }
+    return details.length > 0 ? `${head} — ${details.join(', ')}` : head;
+}
+function localNumber(value) {
+    try {
+        return new Intl.NumberFormat((0, localizeText_ts_1.getPreferredLocales)()[0], { useGrouping: false, maximumFractionDigits: 10 }).format(value);
+    }
+    catch {
+        return String(value);
+    }
+}
+function hasText(s) {
+    return typeof s === 'string' && /\S/.test(s);
 }
 
 
@@ -38497,9 +38780,9 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
-exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = void 0;
-exports.readerSession = void 0;
+exports.NUTRITION_REGIMEN = exports.codedStreamForTheme = exports.codedStreamFor = exports.labResultThemeOf = exports.labResultThemesOf = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
+exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.nutritionRegimenText = exports.nutritionRegimenState = exports.checkNutritionRegimen = void 0;
+exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -38559,6 +38842,15 @@ Object.defineProperty(exports, "labLoincOf", ({ enumerable: true, get: function 
 Object.defineProperty(exports, "labSeriesKey", ({ enumerable: true, get: function () { return labResults_ts_1.labSeriesKey; } }));
 Object.defineProperty(exports, "isValidLoincCode", ({ enumerable: true, get: function () { return labResults_ts_1.isValidLoincCode; } }));
 Object.defineProperty(exports, "checkLabResultCoded", ({ enumerable: true, get: function () { return labResults_ts_1.checkLabResultCoded; } }));
+Object.defineProperty(exports, "labResultThemesOf", ({ enumerable: true, get: function () { return labResults_ts_1.labResultThemesOf; } }));
+Object.defineProperty(exports, "labResultThemeOf", ({ enumerable: true, get: function () { return labResults_ts_1.labResultThemeOf; } }));
+Object.defineProperty(exports, "codedStreamFor", ({ enumerable: true, get: function () { return labResults_ts_1.codedStreamFor; } }));
+Object.defineProperty(exports, "codedStreamForTheme", ({ enumerable: true, get: function () { return labResults_ts_1.codedStreamForTheme; } }));
+const nutrition_ts_1 = __webpack_require__(/*! ./HDSModel/nutrition.js */ "./ts/HDSModel/nutrition.ts");
+Object.defineProperty(exports, "NUTRITION_REGIMEN", ({ enumerable: true, get: function () { return nutrition_ts_1.NUTRITION_REGIMEN; } }));
+Object.defineProperty(exports, "checkNutritionRegimen", ({ enumerable: true, get: function () { return nutrition_ts_1.checkNutritionRegimen; } }));
+Object.defineProperty(exports, "nutritionRegimenState", ({ enumerable: true, get: function () { return nutrition_ts_1.nutritionRegimenState; } }));
+Object.defineProperty(exports, "nutritionRegimenText", ({ enumerable: true, get: function () { return nutrition_ts_1.nutritionRegimenText; } }));
 const encounters_ts_1 = __webpack_require__(/*! ./HDSModel/encounters.js */ "./ts/HDSModel/encounters.ts");
 Object.defineProperty(exports, "ENCOUNTER_VISIT", ({ enumerable: true, get: function () { return encounters_ts_1.ENCOUNTER_VISIT; } }));
 Object.defineProperty(exports, "PROVIDER_PRACTITIONER", ({ enumerable: true, get: function () { return encounters_ts_1.PROVIDER_PRACTITIONER; } }));
@@ -38701,6 +38993,14 @@ const HDSLib = {
     labSeriesKey: labResults_ts_1.labSeriesKey,
     isValidLoincCode: labResults_ts_1.isValidLoincCode,
     checkLabResultCoded: labResults_ts_1.checkLabResultCoded,
+    labResultThemesOf: labResults_ts_1.labResultThemesOf,
+    labResultThemeOf: labResults_ts_1.labResultThemeOf,
+    codedStreamFor: labResults_ts_1.codedStreamFor,
+    codedStreamForTheme: labResults_ts_1.codedStreamForTheme,
+    NUTRITION_REGIMEN: nutrition_ts_1.NUTRITION_REGIMEN,
+    checkNutritionRegimen: nutrition_ts_1.checkNutritionRegimen,
+    nutritionRegimenState: nutrition_ts_1.nutritionRegimenState,
+    nutritionRegimenText: nutrition_ts_1.nutritionRegimenText,
     ENCOUNTER_VISIT: encounters_ts_1.ENCOUNTER_VISIT,
     PROVIDER_PRACTITIONER: encounters_ts_1.PROVIDER_PRACTITIONER,
     PROVIDER_ORGANIZATION: encounters_ts_1.PROVIDER_ORGANIZATION,
@@ -72378,6 +72678,220 @@ describe('[ALIX] itemsDefs streamId:eventType index', () => {
 
 /***/ },
 
+/***/ "./tests/labResultThemes.test.js"
+/*!***************************************!*\
+  !*** ./tests/labResultThemes.test.js ***!
+  \***************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _ts_errors_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/errors.ts */ "./ts/errors.ts");
+/* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+
+
+
+
+
+/**
+ * Which coded stream a lab result with no item of its own goes to (data-model 4.91.0, BLOOD-CHEMISTRY.md § Which coded
+ * stream): `pack.labResultThemes`, read by writers (`codedStreamFor`) and held by `checkLabResultCoded`.
+ */
+
+const modelURL = 'https://model.datasafe.dev/pack.json';
+
+const THEMES = {
+  themes: { infection: { closed: false }, immunity: { closed: true }, drugs: { closed: false } },
+  streams: {
+    'body-blood-coded': { infection: 'body-blood-infection-coded', immunity: 'body-blood-immunity-coded', drugs: 'body-blood-drugs-coded' },
+    'body-csf-coded': { infection: 'body-csf-infection-coded' }
+  },
+  system: 'http://loinc.org',
+  codes: { '20447-9': 'infection', '5196-1': 'infection', '16935-9': 'immunity', '22322-2': 'immunity', '11253-2': 'drugs' }
+};
+
+const STREAMS = ['body-blood-coded', 'body-blood-infection-coded', 'body-blood-immunity-coded', 'body-blood-drugs-coded', 'body-csf-coded', 'body-csf-infection-coded'];
+
+function makeModel (withThemes = true) {
+  const items = {
+    'body-blood-serum-ferritin': {
+      version: 'v1',
+      label: { en: 'Ferritin' },
+      description: { en: 'Ferritin in serum.' },
+      streamId: 'body-blood-serum-ferritin',
+      eventType: 'concentration/ug-l',
+      type: 'number',
+      references: { loinc: ['2276-4'] }
+    }
+  };
+  const streams = [
+    { id: 'body', name: 'Body', parentId: null },
+    { id: 'body-blood', name: 'Blood', parentId: 'body' },
+    { id: 'body-csf', name: 'CSF', parentId: 'body' },
+    { id: 'body-blood-serum-ferritin', name: 'Ferritin', parentId: 'body-blood' }
+  ];
+  items['body-blood-serum-zinc'] = { version: 'v1', label: { en: 'Zinc' }, description: { en: 'Zinc.' }, streamId: 'body-blood-serum-zinc', eventType: 'concentration/ug-dl', type: 'number', references: { loinc: ['2601-3'] } };
+  streams.push({ id: 'body-blood-serum-zinc', name: 'Zinc', parentId: 'body-blood' });
+  for (const id of STREAMS) {
+    items[id] = { version: 'v1', label: { en: id }, description: { en: id }, streamId: id, eventType: 'lab-result/coded-v1', type: 'imported', repeatable: 'unlimited' };
+    streams.push({ id, name: id, parentId: id.startsWith('body-csf') ? 'body-csf' : 'body-blood' });
+  }
+  return withThemes ? { items, streams, labResultThemes: THEMES } : { items, streams };
+}
+
+const result = (streamId, ...codes) => ({
+  streamIds: [streamId],
+  type: 'lab-result/coded-v1',
+  content: { analyte: { label: { en: 'X' }, codes: codes.map((c) => (c.includes(':') ? { system: 'urn:oid:1.2.3', code: c } : { system: 'http://loinc.org', code: c })) }, valueText: 'x' }
+});
+
+describe('[LABT] lab result themes (data-model 4.91.0)', () => {
+  let model;
+  before(() => {
+    (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.resetModel)();
+    model = (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.getModel)();
+    model.loadFromObject(makeModel());
+  });
+  after(() => { (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.resetModel)(); });
+
+  it('[LABT-1] labResultThemesOf reads the pack table', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemesOf)(model).streams['body-csf-coded'], { infection: 'body-csf-infection-coded' });
+  });
+
+  it('[LABT-2] labResultThemeOf: one code, several codings, a conflict', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemeOf)('20447-9', model), 'infection');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemeOf)('16935-9', model), 'immunity');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemeOf)('2947-0', model), null, 'not listed: the writer applies the class rule');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemeOf)(null, model), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemeOf)([], model), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemeOf)(['2947-0', '5196-1'], model), 'infection', 'a themed coding beside an unthemed one');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemeOf)(['5196-1', '16935-9'], model), (e) => e instanceof _ts_errors_ts__WEBPACK_IMPORTED_MODULE_2__.HDSLibError && e.innerObject.code === 'lab-result-themes-conflict');
+  });
+
+  it('[LABT-3] codedStreamFor: the theme stream beside the residual one, else the residual one', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '20447-9', {}, model), 'body-blood-infection-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '16935-9', {}, model), 'body-blood-immunity-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '11253-2', {}, model), 'body-blood-drugs-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '2947-0', {}, model), 'body-blood-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', null, {}, model), 'body-blood-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', [], {}, model), 'body-blood-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-csf-coded', '20447-9', {}, model), 'body-csf-infection-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-csf-coded', '11253-2', {}, model), 'body-csf-coded', 'no drugs stream for CSF');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-csf-coded', '16935-9', {}, model), 'body-csf-coded', 'immunity is a blood theme');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', ['2947-0', '22322-2'], {}, model), 'body-blood-immunity-coded');
+    const notCoded = (e) => e instanceof _ts_errors_ts__WEBPACK_IMPORTED_MODULE_2__.HDSLibError && e.innerObject.code === 'lab-result-themes-not-coded-stream';
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-infection-coded', '20447-9', {}, model), notCoded);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-serum-ferritin', '20447-9', {}, model), notCoded);
+  });
+
+  it('[LABT-4] the class theme: for unlisted codes only; the table and an owning item win; never a closed theme', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '2947-0', { classTheme: 'infection' }, model), 'body-blood-infection-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-csf-coded', '2947-0', { classTheme: 'drugs' }, model), 'body-csf-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '16935-9', { classTheme: 'infection' }, model), 'body-blood-immunity-coded', 'the table wins');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '2601-3', { classTheme: 'drugs' }, model), 'body-blood-coded', 'an owned code: the residual stream');
+    const closed = (e) => e instanceof _ts_errors_ts__WEBPACK_IMPORTED_MODULE_2__.HDSLibError && e.innerObject.code === 'lab-result-themes-closed-theme';
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '2947-0', { classTheme: 'immunity' }, model), closed);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '2947-0', { classTheme: 'molecular' }, model), (e) => e.innerObject.code === 'lab-result-themes-unknown-theme');
+    // no LOINC code: codedStreamForTheme
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamForTheme)('body-csf-coded', 'infection', model), 'body-csf-infection-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamForTheme)('body-blood-coded', null, model), 'body-blood-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamForTheme)('body-blood-coded', 'immunity', model), closed);
+  });
+
+  it('[LABT-5] checkLabResultCoded: a code on the stream the table gives it passes', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-infection-coded', '20447-9'), model), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-immunity-coded', '16935-9'), model), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-csf-coded', '11253-2'), model), [], 'no drugs stream for CSF: residual');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-csf-coded', '16935-9'), model), [], 'immunity is a blood theme');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '2947-0'), model), []);
+    // an unlisted code on an open theme: the class rule may have put it there
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-infection-coded', '2947-0'), model), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-drugs-coded', 'LAB:1'), model), [{ code: 'no-loinc' }]);
+    // not a coded stream of the table, or no stream at all: no theme check
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood', '20447-9'), model), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)({ ...result('x', '20447-9'), streamIds: undefined }, model), []);
+  });
+
+  it('[LABT-6] checkLabResultCoded: wrong-theme-stream', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '20447-9'), model),
+      [{ code: 'wrong-theme-stream', loinc: '20447-9', streamId: 'body-blood-coded', expectedStreamId: 'body-blood-infection-coded', theme: 'infection' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-infection-coded', '16935-9'), model),
+      [{ code: 'wrong-theme-stream', loinc: '16935-9', streamId: 'body-blood-infection-coded', expectedStreamId: 'body-blood-immunity-coded', theme: 'immunity' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-csf-infection-coded', '11253-2'), model),
+      [{ code: 'wrong-theme-stream', loinc: '11253-2', streamId: 'body-csf-infection-coded', expectedStreamId: 'body-csf-coded', theme: 'drugs' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-csf-infection-coded', '16935-9'), model),
+      [{ code: 'wrong-theme-stream', loinc: '16935-9', streamId: 'body-csf-infection-coded', expectedStreamId: 'body-csf-coded', theme: 'immunity' }]);
+    // every coded stream the event is on is checked
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)({ ...result('x', '20447-9'), streamIds: ['body-blood-infection-coded', 'body-blood-coded'] }, model),
+      [{ code: 'wrong-theme-stream', loinc: '20447-9', streamId: 'body-blood-coded', expectedStreamId: 'body-blood-infection-coded', theme: 'infection' }]);
+    // a bad check digit beside a listed code: both said
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '20447-8', '20447-9'), model).map((i) => i.code), ['invalid-loinc', 'wrong-theme-stream']);
+  });
+
+  it('[LABT-7] checkLabResultCoded: a closed theme takes listed codes only; codings of two themes', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-immunity-coded', '2947-0'), model),
+      [{ code: 'closed-theme-unlisted', streamId: 'body-blood-immunity-coded', streamTheme: 'immunity' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-immunity-coded', 'LAB:1'), model),
+      [{ code: 'no-loinc' }, { code: 'closed-theme-unlisted', streamId: 'body-blood-immunity-coded', streamTheme: 'immunity' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-infection-coded', '5196-1', '16935-9'), model),
+      [{ code: 'themes-conflict', streamId: 'body-blood-infection-coded', themes: ['infection', 'immunity'] }]);
+  });
+
+  it('[LABT-8] a code an item owns: its interim place is the residual stream, never a theme stream', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '2601-3'), model),
+      [{ code: 'owned-by-item', itemKey: 'body-blood-serum-zinc', loinc: '2601-3' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-drugs-coded', '2601-3'), model), [
+      { code: 'owned-by-item', itemKey: 'body-blood-serum-zinc', loinc: '2601-3' },
+      { code: 'owned-on-theme-stream', loinc: '2601-3', itemKey: 'body-blood-serum-zinc', streamId: 'body-blood-drugs-coded', expectedStreamId: 'body-blood-coded', streamTheme: 'drugs' }
+    ]);
+  });
+
+  it('[LABT-9] a pack before 4.91.0: no table, the residual stream, no theme issue', () => {
+    (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.resetModel)();
+    const old = (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.getModel)();
+    old.loadFromObject(makeModel(false));
+    try {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemesOf)(old), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemeOf)('20447-9', old), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '20447-9', {}, old), 'body-blood-coded');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamForTheme)('body-blood-coded', 'infection', old), 'body-blood-coded');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '20447-9'), old), []);
+    } finally {
+      (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.resetModel)();
+      model = (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.getModel)();
+      model.loadFromObject(makeModel());
+    }
+  });
+
+  it('[LABT-10] a table without themes is no table', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemesOf)({ modelData: { labResultThemes: { streams: {}, codes: {} } } }), null);
+  });
+});
+
+describe('[LABTP] lab result themes on the published pack', () => {
+  before(async () => {
+    (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.resetModel)();
+    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_3__.getModel)().load(modelURL);
+  });
+
+  it('[LABTP-1] every listed code routes as the table says, on every residual stream', () => {
+    const table = (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labResultThemesOf)();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(table.themes.immunity.closed, true);
+    for (const [residual, byTheme] of Object.entries(table.streams)) {
+      for (const [code, theme] of Object.entries(table.codes)) {
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)(residual, code), byTheme[theme] ?? residual, `${residual} ${code}`);
+      }
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '20447-9'), 'body-blood-infection-coded');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '20447-9')).map((i) => i.code), ['wrong-theme-stream']);
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/labResults.test.js"
 /*!**********************************!*\
   !*** ./tests/labResults.test.js ***!
@@ -73564,6 +74078,107 @@ describe('[MLR] HDSModel.load retries a transient failure', () => {
     const model = new _ts_HDSModel_HDSModel_ts__WEBPACK_IMPORTED_MODULE_1__.HDSModel('https://model.example/pack.json');
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(() => model.load(), /HTTP 404/);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(calls, 1);
+  });
+});
+
+
+/***/ },
+
+/***/ "./tests/nutrition.test.js"
+/*!*********************************!*\
+  !*** ./tests/nutrition.test.js ***!
+  \*********************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+/* harmony import */ var _ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ../ts/localizeText.ts */ "./ts/localizeText.ts");
+
+
+
+
+
+const modelURL = 'https://model.datasafe.dev/pack.json';
+
+/** Prescribed nutrition, data-model 4.92.0 (NUTRITION.md): one `nutrition/regimen-v1` event per line. */
+describe('[NUTR] prescribed nutrition (data-model 4.92.0)', () => {
+  before(async () => {
+    (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.resetModel)();
+    await (0,_ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__.getModel)().load(modelURL);
+  });
+  afterEach(() => { (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_3__.resetPreferredLocales)(); });
+
+  const T = 1741003200; // 2025-03-03T12:00:00Z
+  const DAY = 86400;
+  const line = (content, extra = {}) => ({ streamIds: ['nutrition-regimen'], type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.NUTRITION_REGIMEN, time: T, content, ...extra });
+  const dated = (extra = {}) => line({ kind: 'diet', diets: ['low-fat'] }, { clientData: { hdsTimePrecision: 'day' }, ...extra });
+
+  it('[NUTR-1] checkNutritionRegimen: what the schema cannot hold', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'diet', diets: ['low-microbial'] })), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'diet', name: 'Régime GvHD gastro' })), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'enteral' })), [], 'a line with only kind is valid');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'diet' })), [{ code: 'diet-says-nothing' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'diet', name: '  ' })), [{ code: 'diet-says-nothing' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'diet', diets: [] })), [{ code: 'diet-says-nothing' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'diet', diets: ['normal', 'low-fat'] })), [{ code: 'normal-not-alone' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'diet', diets: ['normal'] })), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'diet', diets: ['low-protein', 'high-protein', 'high-potassium', 'low-potassium'] })),
+      [{ code: 'opposite-diets', diets: ['high-protein', 'low-protein'] }, { code: 'opposite-diets', diets: ['low-potassium', 'high-potassium'] }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'supplement', diets: ['low-fat'] })), [{ code: 'diets-not-on-diet' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line({ kind: 'supplement' }, { clientData: { hdsTimePrecision: 'unknown' } })), [{ code: 'unknown-time-precision' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)(line(null)), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkNutritionRegimen)({ type: 'note/txt', content: 'x' }), []);
+  });
+
+  it('[NUTR-2] nutritionRegimenState reads the span', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }), T + 10 * DAY), 'end-unknown', 'no duration: never in force now');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }, { duration: 0 }), T + 10 * DAY), 'end-unknown', '0 reads back as none');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }, { duration: null }), T + 10 * DAY), 'in-force');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }, { duration: 14 * DAY }), T + 10 * DAY), 'in-force', 'a planned end');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }, { duration: 14 * DAY }), T + 14 * DAY), 'ended', 'an exact time ends at its end');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }, { duration: 14 * DAY }), T + 20 * DAY), 'ended');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }, { duration: null }), T - DAY), 'planned');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }), T - DAY), 'planned', 'a later start with no end stated');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)({ type: 'note/txt', time: T }), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }, { time: NaN })), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(typeof (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(line({ kind: 'enteral' }, { duration: null })), 'string', 'default at: now');
+  });
+
+  it('[NUTR-2b] a line known to the day is in force all day on its first and last day', () => {
+    // 3 to 17 March 2025: 12:00 UTC on the 3rd, a duration to 12:00 UTC on the 17th
+    const span = dated({ duration: 14 * DAY });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(span, T - 4 * 3600, 'UTC'), 'in-force', '08:00 UTC on the first day');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(span, T - 11 * 3600, 'Europe/Zurich'), 'in-force', '02:00 in Zurich on the first day');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(span, T - 14 * 3600, 'Europe/Zurich'), 'planned', '23:00 in Zurich the evening before');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(span, T + 14 * DAY + 3 * 3600, 'UTC'), 'in-force', '15:00 UTC on the last day');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(span, T + 15 * DAY - 6 * 3600, 'UTC'), 'ended', 'the next day');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenState)(dated({ duration: null }), T - 4 * 3600, 'UTC'), 'in-force');
+  });
+
+  it('[NUTR-3] short text: name or kind, then diets and daily energy', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'diet', diets: ['low-microbial'] })), 'Diet — Low-microbial');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'diet', name: ' Régime GvHD gastro ', diets: ['low-fiber', 'low-fat', 'lactose-free'] })),
+      'Régime GvHD gastro — Low fiber, Low fat, Lactose-free');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'enteral', name: 'Formula X', dailyEnergyValue: 800, dailyEnergyUnit: 'energy/kcal' })),
+      'Formula X (Tube feeding) — 800 kcal/day');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'diet', diets: ['high-energy'], dailyEnergyValue: 2000, dailyEnergyUnit: 'energy/kcal' })),
+      'Diet — High energy, 2000 kcal/day');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'diet', diets: ['normal'] })), 'Diet — Normal diet');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'supplement' })), 'Oral nutritional supplement');
+    (0,_ts_localizeText_ts__WEBPACK_IMPORTED_MODULE_3__.setPreferredLocales)(['fr']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'diet', diets: ['gluten-free'] })), 'Régime — Sans gluten');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'supplement', name: 'Produit Y' })), 'Produit Y (Complément nutritionnel oral)');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(line({ kind: 'enteral', dailyEnergyValue: 500.5, dailyEnergyUnit: 'energy/kcal' })), 'Alimentation par sonde — 500,5 kcal/j');
+  });
+
+  it('[NUTR-4] nutritionRegimenText: the pack labels by default; a value with no label as written', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenText)({ kind: 'enteral' }), 'Tube feeding');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenText)({ kind: 'diet', diets: ['x'] }), 'Diet — x');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenText)({ kind: 'diet', diets: ['low-fat'] }, (_v, value) => value), 'diet — low-fat');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.nutritionRegimenText)({ name: 'no kind' }), null);
   });
 });
 
@@ -78965,35 +79580,39 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
 /* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
 /* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _labResultThemes_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./labResultThemes.test.js */ "./tests/labResultThemes.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _nutrition_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./nutrition.test.js */ "./tests/nutrition.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_81__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_82__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
+
 
 
 
