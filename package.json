@@ -1,6 +1,6 @@
 {
   "name": "hds-lib",
-  "version": "2.135.0",
+  "version": "2.136.0",
   "description": "Health Data Safe - Library",
   "type": "module",
   "engines": {
@@ -67,11 +67,11 @@
   "dependencies": {
     "@pryv/cmc": "3.29.0",
     "@pryv/delegation": "3.24.0",
-    "@pryv/encryption": "3.25.0",
-    "@pryv/monitor": "3.25.0",
-    "@pryv/socket.io": "3.25.0",
+    "@pryv/encryption": "3.26.0",
+    "@pryv/monitor": "3.26.0",
+    "@pryv/socket.io": "3.26.0",
     "events": "^3.3.0",
-    "pryv": "3.25.0",
+    "pryv": "3.26.0",
     "short-unique-id": "^5.3.2"
   },
   "overrides": {
