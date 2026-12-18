@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.137.0] - 2026-12-18
+
 ### Added
 
 - **Lab result themes (data-model 4.91.0, BLOOD-CHEMISTRY.md § Which coded stream):** writers follow
