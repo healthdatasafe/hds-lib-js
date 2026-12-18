@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Lab result themes (data-model 4.91.0, BLOOD-CHEMISTRY.md § Which coded stream):** writers follow
+  `pack.labResultThemes`. `codedStreamFor(residualStream, loinc, { classTheme }?)` gives the stream a coded result
+  goes to: the stream of the theme the table lists for its code (`infection`, `immunity`, `drugs`) beside the
+  specimen's residual coded stream; a code an item owns stays on the residual stream; an unlisted code takes the
+  writer's LOINC class-rule theme (`classTheme`), and the closed `immunity` is refused there. `codedStreamForTheme` for a
+  result with no LOINC code, `labResultThemeOf` (several codings: the theme of any; two themes throw), `labResultThemesOf`
+  (null on an older pack, which leaves every answer on the residual stream). Errors are `HDSLibError` with an
+  `innerObject.code` (`lab-result-themes-conflict`, `-closed-theme`, `-unknown-theme`, `-not-coded-stream`).
+- **`checkLabResultCoded` holds writers to the table**, for each coded stream the event is on: `wrong-theme-stream`
+  (with `expectedStreamId`), `owned-on-theme-stream`, `themes-conflict`, `closed-theme-unlisted`. A write-time check:
+  results written before 4.91.0 stay where they are. `no-loinc` no longer stops the other checks.
+- **Prescribed nutrition (data-model 4.92.0, NUTRITION.md):** `checkNutritionRegimen` (`diet-says-nothing`,
+  `normal-not-alone`, `opposite-diets`, `diets-not-on-diet`, `unknown-time-precision`), `nutritionRegimenState`
+  (`in-force`, `ended`, `end-unknown`, `planned`; a date-only start or end compared by calendar day), and the short
+  text of a line in `eventToShortText` (`nutritionRegimenText`): "Diet — Low-microbial", "Formula X (Tube feeding) —
+  800 kcal/day" instead of the raw kind.
+
 ## [2.136.0] - 2026-12-18
 
 ### Changed

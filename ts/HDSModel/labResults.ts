@@ -1,5 +1,6 @@
 import { localizeText } from '../localizeText.ts';
 import { getModel } from './HDSModelInitAndSingleton.ts';
+import { HDSLibError } from '../errors.ts';
 
 /**
  * Lab results read the same way everywhere (data-model BLOOD-CHEMISTRY.md, site-agents#22 #28):
@@ -256,30 +257,202 @@ export function isValidLoincCode (code: string): boolean {
   return sum % 10 === 0;
 }
 
+/**
+ * Which coded stream a result with no item of its own goes to (data-model 4.91.0, BLOOD-CHEMISTRY.md § Which coded
+ * stream): `pack.labResultThemes`. A theme (`infection`, `immunity`, `drugs`) is a consent unit of its own, so the
+ * table is the model's, never a writer's own.
+ */
+export interface LabResultThemes {
+  /** The themes; a `closed` theme takes only the codes listed under it (`immunity`). */
+  themes: { [theme: string]: { closed: boolean } };
+  /** For each specimen's residual coded stream (`body-blood-coded`), the stream of each theme beside it. */
+  streams: { [residualStreamId: string]: { [theme: string]: string } };
+  /** The code system of `codes`: `http://loinc.org`. */
+  system: string;
+  /** One theme per LOINC code, permanent. */
+  codes: { [loinc: string]: string };
+}
+
+/** The pack's lab result themes table, or null on a pack before data-model 4.91.0 (no theme streams there). */
+export function labResultThemesOf (model: any = getModel()): LabResultThemes | null {
+  const table = model?.modelData?.labResultThemes;
+  const isMap = (x: any): boolean => x != null && typeof x === 'object';
+  return isMap(table) && isMap(table.themes) && isMap(table.streams) && isMap(table.codes) ? table : null;
+}
+
+/**
+ * The theme the table gives one LOINC code or several codings of one analyte, or null when the table lists none of
+ * them (the writer then applies the LOINC class rule of BLOOD-CHEMISTRY.md, which hds-lib cannot: it has no classes).
+ * Several codings: the theme of any of them; codings of two different themes throw an `HDSLibError` with
+ * `innerObject.code` `lab-result-themes-conflict` (a writer's error: the result is kept aside).
+ */
+export function labResultThemeOf (loinc: string | readonly string[] | null | undefined, model: any = getModel()): string | null {
+  const table = labResultThemesOf(model);
+  if (table == null || loinc == null) return null;
+  const themes = listedThemes(asCodes(loinc), table);
+  if (themes.size > 1) {
+    throw new HDSLibError(`Lab result themes: codings of two themes (${[...themes].join(', ')}) on one analyte`, { code: 'lab-result-themes-conflict', themes: [...themes] });
+  }
+  return themes.size === 1 ? [...themes][0] : null;
+}
+
+function asCodes (loinc: string | readonly string[] | null | undefined): string[] {
+  if (loinc == null) return [];
+  return (Array.isArray(loinc) ? loinc : [loinc]).filter((c): c is string => typeof c === 'string');
+}
+
+function listedThemes (loincs: readonly string[], table: LabResultThemes): Set<string> {
+  const themes = new Set<string>();
+  for (const code of loincs) if (Object.hasOwn(table.codes, code)) themes.add(table.codes[code]);
+  return themes;
+}
+
+export interface CodedStreamForOptions {
+  /**
+   * The theme the writer's LOINC class rule gives a code the table does not list (BLOOD-CHEMISTRY.md: MICRO, ABXBACT
+   * → `infection`; DRUG/TOX, DRUGDOSE → `drugs`; an infectious agent in the component → `infection`). Ignored when
+   * the table lists the code (the table wins) or an item owns it. A closed theme (`immunity`) is refused.
+   */
+  classTheme?: string | null;
+}
+
+/**
+ * The stream a coded result goes to, at write time. `codedStream` is the residual coded stream of the result's
+ * specimen (`body-blood-coded`, `body-urine-coded`, …), as a writer picked it before the themes existed. In order:
+ * - a code the table lists: the stream of its theme beside `codedStream` (several codings: see `labResultThemeOf`);
+ * - a code an item owns (the interim while the item lacks the printed unit): `codedStream`, never a theme stream;
+ * - else `options.classTheme`, the writer's class rule (a closed theme throws);
+ * - else `codedStream`.
+ * A theme with no stream for that specimen (a drug level in cerebrospinal fluid) gives `codedStream`. For a listed
+ * code this is data-model `src/labResultThemes.js` `codedStreamFor`. On a pack with no table (before 4.91.0)
+ * `codedStream` is returned unchanged, unchecked. Throws (`HDSLibError`) on a stream that is not a residual coded
+ * stream, an unknown theme, a closed class theme.
+ */
+export function codedStreamFor (codedStream: string, loinc: string | readonly string[] | null | undefined, options: CodedStreamForOptions = {}, model: any = getModel()): string {
+  const table = labResultThemesOf(model);
+  if (table == null) return codedStream;
+  assertResidual(codedStream, table);
+  const listed = labResultThemeOf(loinc, model);
+  if (listed != null) return streamOfTheme(codedStream, listed, table);
+  if (asCodes(loinc).some((c) => model.itemsDefs.forLoinc(c) != null)) return codedStream;
+  return streamOfTheme(codedStream, openTheme(options.classTheme, table), table);
+}
+
+/**
+ * For a result with no LOINC code (the lab's or the writer's own code system): the stream of `theme` beside the
+ * residual coded stream `codedStream`, else `codedStream` itself. `theme` comes from the definitions of
+ * BLOOD-CHEMISTRY.md (`infection` or `drugs`); `immunity` is closed and throws. Same as `codedStreamFor(codedStream,
+ * null, { classTheme: theme })`.
+ */
+export function codedStreamForTheme (codedStream: string, theme: string | null | undefined, model: any = getModel()): string {
+  return codedStreamFor(codedStream, null, { classTheme: theme }, model);
+}
+
+function openTheme (theme: string | null | undefined, table: LabResultThemes): string | null {
+  if (theme == null) return null;
+  if (!Object.hasOwn(table.themes, theme)) throw new HDSLibError(`Lab result themes: "${theme}" is no theme`, { code: 'lab-result-themes-unknown-theme', theme });
+  if (table.themes[theme].closed === true) {
+    throw new HDSLibError(`Lab result themes: "${theme}" is closed, only the codes it lists go there`, { code: 'lab-result-themes-closed-theme', theme });
+  }
+  return theme;
+}
+
+function streamOfTheme (residual: string, theme: string | null, table: LabResultThemes): string {
+  if (theme == null) return residual;
+  const byTheme = table.streams[residual];
+  return (Object.hasOwn(byTheme, theme) && byTheme[theme]) || residual;
+}
+
+function assertResidual (codedStream: string, table: LabResultThemes): void {
+  if (!Object.hasOwn(table.streams, codedStream)) {
+    throw new HDSLibError(`Lab result themes: "${codedStream}" is not a specimen's coded stream`, { code: 'lab-result-themes-not-coded-stream', streamId: codedStream });
+  }
+}
+
+/** Where a stream sits in the table: a residual coded stream, a theme stream (with its residual), or nowhere. */
+function placeOf (streamId: string, table: LabResultThemes): { residual: string, theme: string | null } | null {
+  if (Object.hasOwn(table.streams, streamId)) return { residual: streamId, theme: null };
+  for (const [residual, byTheme] of Object.entries(table.streams)) {
+    for (const [theme, id] of Object.entries(byTheme)) if (id === streamId) return { residual, theme };
+  }
+  return null;
+}
+
 export interface LabResultCodedIssue {
-  code: 'owned-by-item' | 'no-loinc' | 'invalid-loinc';
+  code: 'owned-by-item' | 'no-loinc' | 'invalid-loinc' | 'wrong-theme-stream' | 'owned-on-theme-stream' | 'themes-conflict' | 'closed-theme-unlisted';
   itemKey?: string;
   loinc?: string;
+  /** The theme checks: the coded stream of the event they are about. */
+  streamId?: string;
+  /** `wrong-theme-stream`, `owned-on-theme-stream`: the stream the result goes to. */
+  expectedStreamId?: string;
+  /** `wrong-theme-stream`: the theme the table gives its codes. */
+  theme?: string;
+  /** `closed-theme-unlisted`, `owned-on-theme-stream`: the theme of the stream the event is on. */
+  streamTheme?: string;
+  /** `themes-conflict`: the themes its codings carry. */
+  themes?: string[];
 }
 
 /**
  * Model checks of a `lab-result/coded-v1` event the schema cannot make. All are warnings for the writer:
  * `owned-by-item` (an item asserts this LOINC: the result belongs there, except the interim while the item lacks
  * the printed unit, BLOOD-CHEMISTRY.md), `no-loinc` (no `http://loinc.org` code), `invalid-loinc` (bad check digit).
+ *
+ * With a pack that has `labResultThemes` (data-model 4.91.0), for each coded stream of the table the event is on:
+ * `wrong-theme-stream` (a listed code on another stream than the one the table gives it: a themed code on the residual
+ * stream or on another theme's stream, or a code whose theme has no stream for the specimen filed under a theme),
+ * `owned-on-theme-stream` (a code an item owns on a theme stream: its interim place is the residual stream),
+ * `themes-conflict` (codings of two themes on one analyte), `closed-theme-unlisted` (an event on a stream of a closed
+ * theme, `immunity`, with no code listed under that theme). An unlisted code on an open theme's stream passes: the
+ * LOINC class rule, which hds-lib cannot apply, may have sent it there.
+ *
+ * **A write-time check.** Results written before 4.91.0 stay where they are (BLOOD-CHEMISTRY.md), and a theme stream
+ * added later changes the answer: a stored event the table now sends elsewhere is not an error to report on read, nor
+ * on an update that leaves its stream alone.
  */
 export function checkLabResultCoded (event: LabEventLike, model: any = getModel()): LabResultCodedIssue[] {
   if (event?.type !== LAB_RESULT_CODED) return [];
   const codes = Array.isArray(event.content?.analyte?.codes) ? event.content.analyte.codes : [];
-  const loincs = codes.filter((c: any) => c?.system === LOINC_SYSTEM).map((c: any) => c.code);
-  if (loincs.length === 0) return [{ code: 'no-loinc' }];
+  const loincs: string[] = codes.filter((c: any) => c?.system === LOINC_SYSTEM && typeof c.code === 'string').map((c: any) => c.code);
   const issues: LabResultCodedIssue[] = [];
+  if (loincs.length === 0) issues.push({ code: 'no-loinc' });
+  const owned: { loinc: string, itemKey: string }[] = [];
   for (const loinc of loincs) {
     if (!isValidLoincCode(loinc)) {
       issues.push({ code: 'invalid-loinc', loinc });
       continue;
     }
     const owner = model.itemsDefs.forLoinc(loinc);
-    if (owner) issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
+    if (owner) {
+      issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
+      owned.push({ loinc, itemKey: owner.key });
+    }
+  }
+  const table = labResultThemesOf(model);
+  if (table != null) {
+    for (const streamId of new Set(event.streamIds ?? [])) issues.push(...themeIssues(streamId, loincs, owned, table));
   }
   return issues;
+}
+
+function themeIssues (streamId: string, loincs: string[], owned: { loinc: string, itemKey: string }[], table: LabResultThemes): LabResultCodedIssue[] {
+  const place = placeOf(streamId, table);
+  if (place == null) return [];
+  const themes = listedThemes(loincs, table);
+  if (themes.size > 1) return [{ code: 'themes-conflict', streamId, themes: [...themes] }];
+  const listed = themes.size === 1 ? [...themes][0] : null;
+  if (listed != null) {
+    const expected = streamOfTheme(place.residual, listed, table);
+    if (expected === streamId) return [];
+    const loinc = loincs.find((c) => table.codes[c] === listed);
+    return [{ code: 'wrong-theme-stream', loinc, streamId, expectedStreamId: expected, theme: listed }];
+  }
+  if (place.theme == null) return [];
+  if (owned.length > 0) {
+    return [{ code: 'owned-on-theme-stream', loinc: owned[0].loinc, itemKey: owned[0].itemKey, streamId, expectedStreamId: place.residual, streamTheme: place.theme }];
+  }
+  // nothing listed: the class rule may put it on an open theme's stream, never on a closed one
+  if (table.themes[place.theme]?.closed === true) return [{ code: 'closed-theme-unlisted', streamId, streamTheme: place.theme }];
+  return [];
 }
