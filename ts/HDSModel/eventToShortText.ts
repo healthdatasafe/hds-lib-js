@@ -8,6 +8,7 @@ import type { DateFormat } from '../settings/HDSSettings.ts';
 import { LAB_RESULT_CODED, labComparatorOf, labResultCodedText } from './labResults.ts';
 import { ENCOUNTER_VISIT, PROVIDER_PRACTITIONER, PROVIDER_ORGANIZATION, encounterShortText } from './encounters.ts';
 import { GENETIC_VARIANT_CODED, geneticVariantText } from './genetics.ts';
+import { NUTRITION_REGIMEN, nutritionRegimenText } from './nutrition.ts';
 import { CHART_STAMP, chartStampText } from './chartStamp.ts';
 import { medicationStatusText } from './medication.ts';
 import { IMMUNIZATION_CODED, immunizationText } from './immunization.ts';
@@ -410,6 +411,13 @@ function shortTextWithOrigin (event: any): ShortTextResult {
   // A no known allergy (plan 133): its scope, "Medications"; the composite would read the raw `medication`.
   if (event.type === ALLERGY_NONE_KNOWN) {
     const text = allergyNoneKnownShortText(content, itemDef);
+    if (text) return { text, origin: null };
+  }
+
+  // A prescribed nutrition line (data-model 4.92.0): "Diet — Low-microbial", "Tube feeding: <formula> — 800 kcal/day";
+  // the composite would read its name, else the raw kind.
+  if (event.type === NUTRITION_REGIMEN) {
+    const text = nutritionRegimenText(content, vocabularyLabel);
     if (text) return { text, origin: null };
   }
 
