@@ -481,6 +481,11 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       const c = await conv();
       assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['n-5', 'skipped', 'corrected']], 'a typed value is sent corrected (4.87.0)');
       assert.deepStrictEqual([...ho.sentCandidates(c, [...her.events.values()], CORR)], ['n-5']);
+      // 2.137.0 (B-2026-12-21-4): the value sent for the typed box, to draw on its day
+      const entered = ho.sentEntries(c, [...her.events.values()], CORR);
+      assert.deepStrictEqual([...entered.keys()], ['n-5']);
+      assert.deepStrictEqual(entered.get('n-5').map(e => e.id), [add.id]);
+      assert.strictEqual(ho.sentEntries(c, [...her.events.values()], 'other-stream').size, 0);
       // a second run writes nothing
       const again = await run();
       assert.strictEqual(again.sent[0].correctionId, add.id);

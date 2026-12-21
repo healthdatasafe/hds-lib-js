@@ -511,6 +511,24 @@ export function sentCandidates (conv: DocumentConversation, corrections: Correct
 }
 
 /**
+ * 2.137.0 (B-2026-12-21-4): what was handed over for the boxes typed by hand (D77 `entries`: a not-read box, an ask
+ * without proposal, a box outside the photo), by candidate: the current `add`s on `streamId` on its box (grid and page),
+ * matched as `sentCandidates` matches them. Such a box has no proposal, so this is the only place its sent value lives:
+ * the professional's chart draws it on that day as sent (hds-forms-js `chartDraftOf`'s `entered`) (pure).
+ */
+export function sentEntries<T extends CorrectionLike> (conv: DocumentConversation, corrections: T[], streamId: string): Map<string, T[]> {
+  const adds = currentCorrections(corrections ?? []).filter(c => c.content?.kind === 'add' && c.streamIds?.[0] === streamId);
+  const out = new Map<string, T[]>();
+  for (const pv of conv.proposedValues) {
+    const c = pv.item.content;
+    if (pv.state === 'open' || c.proposal != null || !enterable(c)) continue;
+    const mine = adds.filter(a => a.clientData?.hdsSourceGrid?.row === c.grid?.row && a.clientData?.hdsSourceGrid?.column === c.grid?.column && a.clientData?.hdsSourceAnchor?.page === c.anchor?.page);
+    if (mine.length > 0) out.set(pv.candidateId, mine);
+  }
+  return out;
+}
+
+/**
  * CONVERSATION.md § A value she already has, as a pure function (pack loaded): which open proposed values of `conv` her
  * `events` already hold, one event per candidate. Her events: of the item's stream and one of its types, not trashed,
  * not written from document `about` (`sourceKey`), on the value's day (`onComparedDay`), holding the value. An event goes

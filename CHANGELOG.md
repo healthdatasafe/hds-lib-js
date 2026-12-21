@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [2.138.0] - 2026-12-21
+
+### Added
+
+- **`handOver.sentEntries(conv, corrections, streamId)`** (B-2026-12-21-4): what a professional typed and sent for a box
+  with no proposal (D77 `entries`: not read, an ask, a box outside the photo), by candidate: the current `add`s on her
+  corr- child on that box (grid and page), matched as `sentCandidates` matches them. Such a box's sent value lives only
+  there; hosts pass it as `handOver.entered` so hds-forms-js 0.101.0 / hds-reader-ui 0.31.0 draw it on its day as sent.
+  Pure. Test in `[HOV13]` of `tests/cmcHandOver.test.js`.
+
 ## [2.137.0] - 2026-12-18
 
 ### Added
