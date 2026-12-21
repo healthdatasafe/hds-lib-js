@@ -418,6 +418,89 @@ describe('[CTCT] Contact class', function () {
       assert.equal(streams[0].read, 'r1');
       assert.equal(streams[0].accessId, 'a1');
     });
+
+    // Plan 161: closed connections, from the deleted counterparty accesses (`accessDeletions`).
+    describe('[CTEN] aggregateCmc { ended: true }', function () {
+      const chats = ':_cmc:apps:hds-collector:app-x:chats:drandy--demo-datasafe-dev';
+      const collectors = ':_cmc:apps:hds-collector:app-x:collectors:drandy--demo-datasafe-dev';
+
+      function endedFixture () {
+        const live = counterpartyAccess({ id: 'acc-live', cmcOverrides: { acceptEventId: 'evt-live' } });
+        const gone1 = counterpartyAccess({
+          id: 'acc-gone-1',
+          deleted: 1717100000,
+          permissions: [
+            { streamId: 'health', level: 'read' },
+            { streamId: chats, level: 'contribute' },
+            { streamId: collectors, level: 'contribute' }
+          ],
+          cmcOverrides: { acceptEventId: 'evt-gone-1' }
+        });
+        const gone2 = counterpartyAccess({ id: 'acc-gone-2', deleted: 1717200000, permissions: [{ streamId: 'sleep', level: 'read' }] });
+        const w1 = { at: 1717100000, by: 'peer-revoke', accessId: 'acc-gone-1', revokeEventId: 'evt-revoke-1' };
+        const w2 = { at: 1717200000, by: 'replaced', accessId: 'acc-gone-2', replacedBy: { acceptEventId: 'evt-live', accessId: 'acc-live' } };
+        const accepts = [
+          { ...acceptEvent({ acceptEventId: 'evt-live' }), dataGrantAccessId: 'acc-live', withdrawal: null },
+          { ...acceptEvent({ acceptEventId: 'evt-gone-1', acceptedAt: 1716100000 }), dataGrantAccessId: 'acc-gone-1', withdrawal: w1, hdsFormSpec: { title: 'first' } },
+          { ...acceptEvent({ acceptEventId: 'evt-gone-2', acceptedAt: 1716200000 }), dataGrantAccessId: 'acc-gone-2', withdrawal: w2 }
+        ];
+        return { accesses: [live, gone1, gone2], accepts, w1, w2 };
+      }
+
+      it('[CTEN1] builds from deleted accesses only', () => {
+        const { accesses, accepts } = endedFixture();
+        const out = Contact.aggregateCmc(accesses, accepts, SCOPE, { ended: true });
+        assert.equal(out.length, 1);
+        assert.deepEqual(out[0].cmcRelationships.map(r => r.accessId).sort(), ['acc-gone-1', 'acc-gone-2']);
+        assert.deepEqual(out[0].accessIds.sort(), ['acc-gone-1', 'acc-gone-2']);
+        assert.deepEqual(Contact.aggregateCmc([accesses[0]], accepts, SCOPE, { ended: true }), []);
+      });
+
+      it('[CTEN2] matches each deleted access to its own accept and carries its withdrawal', () => {
+        const { accesses, accepts, w1, w2 } = endedFixture();
+        const rels = Contact.aggregateCmc(accesses, accepts, SCOPE, { ended: true })[0].cmcRelationships;
+        const byId = Object.fromEntries(rels.map(r => [r.accessId, r]));
+        assert.equal(byId['acc-gone-1'].acceptEventId, 'evt-gone-1');
+        assert.equal(byId['acc-gone-1'].acceptedAt, 1716100000);
+        assert.equal(byId['acc-gone-1'].hdsFormSpec.title, 'first');
+        assert.deepEqual(byId['acc-gone-1'].withdrawal, w1);
+        assert.equal(byId['acc-gone-2'].acceptEventId, 'evt-gone-2');
+        assert.deepEqual(byId['acc-gone-2'].withdrawal, w2);
+      });
+
+      it('[CTEN3] an accept without withdrawal (older core) or no accept gives withdrawal null', () => {
+        const gone = counterpartyAccess({ id: 'acc-gone', deleted: 1717000000 });
+        const noRecord = { ...acceptEvent({ acceptEventId: 'evt-x' }), dataGrantAccessId: 'acc-gone' };
+        assert.equal(Contact.aggregateCmc([gone], [noRecord], SCOPE, { ended: true })[0].cmcRelationships[0].withdrawal, null);
+        const rel = Contact.aggregateCmc([gone], [], SCOPE, { ended: true })[0].cmcRelationships[0];
+        assert.equal(rel.acceptEventId, null);
+        assert.equal(rel.withdrawal, null);
+      });
+
+      it('[CTEN4] derives the chat and collectors streams and the permissions from the deleted grant', () => {
+        const { accesses, accepts } = endedFixture();
+        const rels = Contact.aggregateCmc(accesses, accepts, SCOPE, { ended: true })[0].cmcRelationships;
+        const granted = rels.find(r => r.accessId === 'acc-gone-1');
+        assert.equal(granted.localChatStreamId, chats);
+        assert.equal(granted.localCollectorStreamId, collectors);
+        assert.deepEqual(granted.grantedPermissions.map(p => p.streamId).sort(), [collectors, chats, 'health'].sort());
+        // no granted stream: derived from clientData.cmc.counterparty, as for a live grant
+        const derived = rels.find(r => r.accessId === 'acc-gone-2');
+        assert.equal(derived.localChatStreamId, ':_cmc:apps:hds-collector:foo:chats:drandy--demo-datasafe-dev');
+        assert.equal(derived.localCollectorStreamId, ':_cmc:apps:hds-collector:foo:collectors:drandy--demo-datasafe-dev');
+        assert.deepEqual(derived.features, { chat: true, systemMessaging: true });
+      });
+
+      it('[CTEN5] the default call still skips deleted accesses and leaves withdrawal null', () => {
+        const { accesses, accepts } = endedFixture();
+        for (const out of [Contact.aggregateCmc(accesses, accepts, SCOPE), Contact.aggregateCmc(accesses, accepts, SCOPE, {})]) {
+          assert.equal(out.length, 1);
+          assert.deepEqual(out[0].cmcRelationships.map(r => r.accessId), ['acc-live']);
+          assert.equal(out[0].cmcRelationships[0].acceptEventId, 'evt-live');
+          assert.equal(out[0].cmcRelationships[0].withdrawal, null);
+        }
+      });
+    });
   });
 
   describe('[CTDE] Derived CMC-only getters', function () {

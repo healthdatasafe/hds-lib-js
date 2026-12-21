@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.139.0] - 2026-12-21
+
+### Added
+
+- **`Contact.aggregateCmc(accesses, accepts, scope, { ended: true })`** (plan 161, closed connections in hds-webapp):
+  builds contacts from the **deleted** counterparty accesses only (`accesses.get { includeDeletions: true }` →
+  `accessDeletions`), the inverse of the default call's skip. Each is matched to its own accept as today, and its chat
+  and collectors streams and `grantedPermissions` derive from the deleted grant's permissions and `clientData.cmc`. The
+  default call is unchanged.
+- **`withdrawal`** on `CmcAcceptedRelationship` and `CmcRelationship` (`CmcWithdrawal`: `@pryv/cmc`'s
+  `RelationshipWithdrawal` plus `replacedBy`), the core's `content.withdrawal` record of how a relationship ended
+  (`at`, `by`, `accessId`, `revokeEventId`, `relId`). Copied from the accept onto an ended relationship; null on a live
+  one. Tests in `[CTEN]` of `tests/contact.test.js`.
+
 ## [2.138.0] - 2026-12-21
 
 ### Added
