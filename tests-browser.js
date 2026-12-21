@@ -27008,11 +27008,18 @@ class Contact {
      * @param accepts  Patient's accepted relationships from `cmc.listAcceptedRelationships`.
      * @param patientScopeStreamId The patient's hds-webapp scope (e.g. `:_cmc:apps:hds-patient`).
      *                              Used to build the local chat-stream id.
+     * @param options.ended Build ENDED relationships instead (plan 161, closed connections): from the deleted
+     *                      counterparty accesses only (`accesses.get { includeDeletions: true }` → `accessDeletions`),
+     *                      each matched to its own accept and carrying that accept's `withdrawal`; live accesses are
+     *                      skipped. Streams derive from the deleted grant as for a live one. Grouping by counterparty is
+     *                      unchanged: whether the counterparty is still connected through another relationship is the
+     *                      caller's call.
      */
-    static aggregateCmc(accesses, accepts, patientScopeStreamId) {
+    static aggregateCmc(accesses, accepts, patientScopeStreamId, options = {}) {
+        const ended = options.ended === true;
         const byCounterparty = new Map();
         for (const access of accesses) {
-            if (access.deleted)
+            if (!!access.deleted !== ended)
                 continue;
             const cmcData = access.clientData?.cmc;
             if (cmcData?.role !== 'counterparty')
@@ -27110,7 +27117,8 @@ class Contact {
                 acceptedAt: matchingAccept?.acceptedAt ?? null,
                 hdsFormSpec: matchingAccept?.hdsFormSpec ?? null,
                 requesterName: matchingAccept?.requesterName ?? null,
-                profileEndpoint: matchingAccept?.profileEndpoint ?? null
+                profileEndpoint: matchingAccept?.profileEndpoint ?? null,
+                withdrawal: ended ? (matchingAccept?.withdrawal ?? null) : null
             };
             contact.cmcRelationships.push(rel);
             contact.addAccessObject(access);
@@ -36617,6 +36625,7 @@ exports.annotationOfEntry = annotationOfEntry;
 exports.provenanceAdded = provenanceAdded;
 exports.addProvenanceOf = addProvenanceOf;
 exports.sentCandidates = sentCandidates;
+exports.sentEntries = sentEntries;
 exports.existingValueMatches = existingValueMatches;
 exports.handOverProposedValues = handOverProposedValues;
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
@@ -37069,6 +37078,25 @@ function sentCandidates(conv, corrections, streamId) {
             continue;
         if (adds.some(c => c.time === time && c.content?.itemKey === p.itemKey))
             out.add(pv.candidateId);
+    }
+    return out;
+}
+/**
+ * 2.137.0 (B-2026-12-21-4): what was handed over for the boxes typed by hand (D77 `entries`: a not-read box, an ask
+ * without proposal, a box outside the photo), by candidate: the current `add`s on `streamId` on its box (grid and page),
+ * matched as `sentCandidates` matches them. Such a box has no proposal, so this is the only place its sent value lives:
+ * the professional's chart draws it on that day as sent (hds-forms-js `chartDraftOf`'s `entered`) (pure).
+ */
+function sentEntries(conv, corrections, streamId) {
+    const adds = (0, corrections_ts_1.currentCorrections)(corrections ?? []).filter(c => c.content?.kind === 'add' && c.streamIds?.[0] === streamId);
+    const out = new Map();
+    for (const pv of conv.proposedValues) {
+        const c = pv.item.content;
+        if (pv.state === 'open' || c.proposal != null || !enterable(c))
+            continue;
+        const mine = adds.filter(a => a.clientData?.hdsSourceGrid?.row === c.grid?.row && a.clientData?.hdsSourceGrid?.column === c.grid?.column && a.clientData?.hdsSourceAnchor?.page === c.anchor?.page);
+        if (mine.length > 0)
+            out.set(pv.candidateId, mine);
     }
     return out;
 }
@@ -64360,6 +64388,11 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
       const c = await conv();
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(c.proposedValues.map(p => [p.candidateId, p.state, p.handedOver]), [['n-5', 'skipped', 'corrected']], 'a typed value is sent corrected (4.87.0)');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentCandidates(c, [...her.events.values()], CORR)], ['n-5']);
+      // 2.137.0 (B-2026-12-21-4): the value sent for the typed box, to draw on its day
+      const entered = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentEntries(c, [...her.events.values()], CORR);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([...entered.keys()], ['n-5']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(entered.get('n-5').map(e => e.id), [add.id]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.sentEntries(c, [...her.events.values()], 'other-stream').size, 0);
       // a second run writes nothing
       const again = await run();
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(again.sent[0].correctionId, add.id);
@@ -66334,6 +66367,89 @@ describe('[CTCT] Contact class', function () {
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(streams.length, 1);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(streams[0].read, 'r1');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(streams[0].accessId, 'a1');
+    });
+
+    // Plan 161: closed connections, from the deleted counterparty accesses (`accessDeletions`).
+    describe('[CTEN] aggregateCmc { ended: true }', function () {
+      const chats = ':_cmc:apps:hds-collector:app-x:chats:drandy--demo-datasafe-dev';
+      const collectors = ':_cmc:apps:hds-collector:app-x:collectors:drandy--demo-datasafe-dev';
+
+      function endedFixture () {
+        const live = counterpartyAccess({ id: 'acc-live', cmcOverrides: { acceptEventId: 'evt-live' } });
+        const gone1 = counterpartyAccess({
+          id: 'acc-gone-1',
+          deleted: 1717100000,
+          permissions: [
+            { streamId: 'health', level: 'read' },
+            { streamId: chats, level: 'contribute' },
+            { streamId: collectors, level: 'contribute' }
+          ],
+          cmcOverrides: { acceptEventId: 'evt-gone-1' }
+        });
+        const gone2 = counterpartyAccess({ id: 'acc-gone-2', deleted: 1717200000, permissions: [{ streamId: 'sleep', level: 'read' }] });
+        const w1 = { at: 1717100000, by: 'peer-revoke', accessId: 'acc-gone-1', revokeEventId: 'evt-revoke-1' };
+        const w2 = { at: 1717200000, by: 'replaced', accessId: 'acc-gone-2', replacedBy: { acceptEventId: 'evt-live', accessId: 'acc-live' } };
+        const accepts = [
+          { ...acceptEvent({ acceptEventId: 'evt-live' }), dataGrantAccessId: 'acc-live', withdrawal: null },
+          { ...acceptEvent({ acceptEventId: 'evt-gone-1', acceptedAt: 1716100000 }), dataGrantAccessId: 'acc-gone-1', withdrawal: w1, hdsFormSpec: { title: 'first' } },
+          { ...acceptEvent({ acceptEventId: 'evt-gone-2', acceptedAt: 1716200000 }), dataGrantAccessId: 'acc-gone-2', withdrawal: w2 }
+        ];
+        return { accesses: [live, gone1, gone2], accepts, w1, w2 };
+      }
+
+      it('[CTEN1] builds from deleted accesses only', () => {
+        const { accesses, accepts } = endedFixture();
+        const out = _ts_appTemplates_Contact_ts__WEBPACK_IMPORTED_MODULE_1__.Contact.aggregateCmc(accesses, accepts, SCOPE, { ended: true });
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(out.length, 1);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(out[0].cmcRelationships.map(r => r.accessId).sort(), ['acc-gone-1', 'acc-gone-2']);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(out[0].accessIds.sort(), ['acc-gone-1', 'acc-gone-2']);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_appTemplates_Contact_ts__WEBPACK_IMPORTED_MODULE_1__.Contact.aggregateCmc([accesses[0]], accepts, SCOPE, { ended: true }), []);
+      });
+
+      it('[CTEN2] matches each deleted access to its own accept and carries its withdrawal', () => {
+        const { accesses, accepts, w1, w2 } = endedFixture();
+        const rels = _ts_appTemplates_Contact_ts__WEBPACK_IMPORTED_MODULE_1__.Contact.aggregateCmc(accesses, accepts, SCOPE, { ended: true })[0].cmcRelationships;
+        const byId = Object.fromEntries(rels.map(r => [r.accessId, r]));
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(byId['acc-gone-1'].acceptEventId, 'evt-gone-1');
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(byId['acc-gone-1'].acceptedAt, 1716100000);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(byId['acc-gone-1'].hdsFormSpec.title, 'first');
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(byId['acc-gone-1'].withdrawal, w1);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(byId['acc-gone-2'].acceptEventId, 'evt-gone-2');
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(byId['acc-gone-2'].withdrawal, w2);
+      });
+
+      it('[CTEN3] an accept without withdrawal (older core) or no accept gives withdrawal null', () => {
+        const gone = counterpartyAccess({ id: 'acc-gone', deleted: 1717000000 });
+        const noRecord = { ...acceptEvent({ acceptEventId: 'evt-x' }), dataGrantAccessId: 'acc-gone' };
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_appTemplates_Contact_ts__WEBPACK_IMPORTED_MODULE_1__.Contact.aggregateCmc([gone], [noRecord], SCOPE, { ended: true })[0].cmcRelationships[0].withdrawal, null);
+        const rel = _ts_appTemplates_Contact_ts__WEBPACK_IMPORTED_MODULE_1__.Contact.aggregateCmc([gone], [], SCOPE, { ended: true })[0].cmcRelationships[0];
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(rel.acceptEventId, null);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(rel.withdrawal, null);
+      });
+
+      it('[CTEN4] derives the chat and collectors streams and the permissions from the deleted grant', () => {
+        const { accesses, accepts } = endedFixture();
+        const rels = _ts_appTemplates_Contact_ts__WEBPACK_IMPORTED_MODULE_1__.Contact.aggregateCmc(accesses, accepts, SCOPE, { ended: true })[0].cmcRelationships;
+        const granted = rels.find(r => r.accessId === 'acc-gone-1');
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(granted.localChatStreamId, chats);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(granted.localCollectorStreamId, collectors);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(granted.grantedPermissions.map(p => p.streamId).sort(), [collectors, chats, 'health'].sort());
+        // no granted stream: derived from clientData.cmc.counterparty, as for a live grant
+        const derived = rels.find(r => r.accessId === 'acc-gone-2');
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(derived.localChatStreamId, ':_cmc:apps:hds-collector:foo:chats:drandy--demo-datasafe-dev');
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(derived.localCollectorStreamId, ':_cmc:apps:hds-collector:foo:collectors:drandy--demo-datasafe-dev');
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(derived.features, { chat: true, systemMessaging: true });
+      });
+
+      it('[CTEN5] the default call still skips deleted accesses and leaves withdrawal null', () => {
+        const { accesses, accepts } = endedFixture();
+        for (const out of [_ts_appTemplates_Contact_ts__WEBPACK_IMPORTED_MODULE_1__.Contact.aggregateCmc(accesses, accepts, SCOPE), _ts_appTemplates_Contact_ts__WEBPACK_IMPORTED_MODULE_1__.Contact.aggregateCmc(accesses, accepts, SCOPE, {})]) {
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(out.length, 1);
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(out[0].cmcRelationships.map(r => r.accessId), ['acc-live']);
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(out[0].cmcRelationships[0].acceptEventId, 'evt-live');
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(out[0].cmcRelationships[0].withdrawal, null);
+        }
+      });
     });
   });
 
