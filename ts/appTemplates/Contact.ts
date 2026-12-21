@@ -5,8 +5,18 @@ import type { FormSpec } from '../cmc/formSpec.ts';
 import { legacyChatStreams, legacyChatSource, legacyChatMessages } from './legacyChat.ts';
 import type { LegacyChatEventLike, LegacyChatMessage, LegacyChatSource } from './legacyChat.ts';
 import { canonicalPermissions } from '../cmc/shareIds.ts';
+import type { RelationshipWithdrawal } from '@pryv/cmc';
 
 // ---- Plan 59 Phase 5a — CMC-shaped Contact types ---- //
+
+/**
+ * How a relationship ended, as the core records it on the accept event (`content.withdrawal`; server-owned, first
+ * writer wins). `@pryv/cmc`'s `RelationshipWithdrawal`, plus `replacedBy` (`by: 'replaced'`: she accepted again from the
+ * same counterparty and scope; names the newer accept and its grant).
+ */
+export type CmcWithdrawal = RelationshipWithdrawal & {
+  replacedBy?: { acceptEventId: string | null; accessId: string };
+};
 
 /**
  * Patient-side "counterparty" access — the data-grant access on the
@@ -64,6 +74,8 @@ export interface CmcAcceptedRelationship {
   requesterName?: string | null;
   /** The requester's profile share, mirrored at accept (`appDescription.profileEndpointOf(content)`, plan 147) */
   profileEndpoint?: string | null;
+  /** Set by the core when the relationship ended (`content.withdrawal`); null or absent while it is live */
+  withdrawal?: CmcWithdrawal | null;
 }
 
 /**
@@ -111,6 +123,11 @@ export interface CmcRelationship {
    * with `appDescription.readRequesterProfile(endpoint, counterparty, { pryv })`; null when the invite carried none.
    */
   profileEndpoint?: string | null;
+  /**
+   * How the relationship ended, copied from its accept: only on an ended relationship
+   * (`aggregateCmc(…, { ended: true })`); null on a live one, and when the accept recorded none (older cores).
+   */
+  withdrawal?: CmcWithdrawal | null;
 }
 
 /**
@@ -530,16 +547,24 @@ export class Contact {
    * @param accepts  Patient's accepted relationships from `cmc.listAcceptedRelationships`.
    * @param patientScopeStreamId The patient's hds-webapp scope (e.g. `:_cmc:apps:hds-patient`).
    *                              Used to build the local chat-stream id.
+   * @param options.ended Build ENDED relationships instead (plan 161, closed connections): from the deleted
+   *                      counterparty accesses only (`accesses.get { includeDeletions: true }` → `accessDeletions`),
+   *                      each matched to its own accept and carrying that accept's `withdrawal`; live accesses are
+   *                      skipped. Streams derive from the deleted grant as for a live one. Grouping by counterparty is
+   *                      unchanged: whether the counterparty is still connected through another relationship is the
+   *                      caller's call.
    */
   static aggregateCmc (
     accesses: CmcCounterpartyAccess[],
     accepts: CmcAcceptedRelationship[],
-    patientScopeStreamId: string
+    patientScopeStreamId: string,
+    options: { ended?: boolean } = {}
   ): Contact[] {
+    const ended = options.ended === true;
     const byCounterparty = new Map<string, Contact>();
 
     for (const access of accesses) {
-      if (access.deleted) continue;
+      if (!!access.deleted !== ended) continue;
       const cmcData = access.clientData?.cmc;
       if (cmcData?.role !== 'counterparty') continue;
       const cp = cmcData.counterparty;
@@ -641,7 +666,8 @@ export class Contact {
         acceptedAt: matchingAccept?.acceptedAt ?? null,
         hdsFormSpec: matchingAccept?.hdsFormSpec ?? null,
         requesterName: matchingAccept?.requesterName ?? null,
-        profileEndpoint: matchingAccept?.profileEndpoint ?? null
+        profileEndpoint: matchingAccept?.profileEndpoint ?? null,
+        withdrawal: ended ? (matchingAccept?.withdrawal ?? null) : null
       };
       contact.cmcRelationships.push(rel);
       contact.addAccessObject(access);
