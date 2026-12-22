@@ -5,7 +5,7 @@ import { getModel } from './HDSModelInitAndSingleton.ts';
 import HDSSettings from '../settings/HDSSettings.ts';
 import { resolveAccountPreference, hasAccountPreference } from '../settings/accountPreferences.ts';
 import type { DateFormat } from '../settings/HDSSettings.ts';
-import { LAB_RESULT_CODED, labComparatorOf, labResultCodedText } from './labResults.ts';
+import { LAB_RESULT_CODED, labComparatorOf, labResultCodedText, displaySuffixOf } from './labResults.ts';
 import { ENCOUNTER_VISIT, PROVIDER_PRACTITIONER, PROVIDER_ORGANIZATION, encounterShortText } from './encounters.ts';
 import { GENETIC_VARIANT_CODED, geneticVariantText } from './genetics.ts';
 import { NUTRITION_REGIMEN, nutritionRegimenText } from './nutrition.ts';
@@ -486,7 +486,7 @@ function formatWithItemDef (event: any, content: any, itemDef: any, model: any):
   if (typeof content === 'number') {
     const display = itemDef.data?.number?.display;
     const optionUnit = variationUnitLabel(event.type, itemDef);
-    if (display) return withComparator(event, formatNumberDisplay(event.type, content, display, model, optionUnit));
+    if (display) return withComparator(event, formatNumberDisplay(event.type, content, display, displaySuffixOf(event.type, itemDef), model, optionUnit));
     return withComparator(event, formatNumber(event.type, content, model, optionUnit));
   }
 
@@ -623,16 +623,17 @@ const FLOAT_NOISE_PRECISION = 12;
  * `suffix` in place of the eventType symbol (AMH `ng/mL` over `µg/L`, sperm concentration `10⁶/mL`
  * over `G/L`, HbA1c `0.057` → `5.7 %`). No unit-system conversion: the item states how it reads.
  *
- * Unit precedence: `display.suffix`, then (unscaled only) the variation option label `unitLabel`, then the eventType
- * symbol. A scaled value (`multiplier` ≠ 1) without a suffix shows no unit: neither the label nor the symbol names it.
+ * Unit precedence: `suffix` (`display.suffix` when it names this event's unit, `displaySuffixOf`: not on an event in
+ * another variation than the item's own eventType, hds-lib-js#224), then (unscaled only) the variation option label
+ * `unitLabel`, then the eventType symbol. A scaled value (`multiplier` ≠ 1) without a suffix shows no unit: neither the
+ * label nor the symbol names it.
  */
-function formatNumberDisplay (eventType: string, content: number, display: any, model: any, unitLabel: string | null = null): string {
+function formatNumberDisplay (eventType: string, content: number, display: any, suffix: string | null, model: any, unitLabel: string | null = null): string {
   const multiplier: number = typeof display.multiplier === 'number' ? display.multiplier : 1;
   const scaled = content * multiplier;
   const text = typeof display.precision === 'number'
     ? localDigits(scaled, display.precision)
     : localDigits(Number(scaled.toPrecision(FLOAT_NOISE_PRECISION)));
-  const suffix = display.suffix ? localizeText(display.suffix) : null;
   const unit = suffix || (multiplier === 1 ? (unitLabel ?? getSymbol(eventType, model)) : null);
   return unit ? `${text} ${unit}` : text;
 }

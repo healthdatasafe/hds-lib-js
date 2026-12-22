@@ -82,6 +82,23 @@ function makeModel () {
         },
         references: { loinc: ['2345-7', '14749-6'], loincMethod: ['41653-7'] }
       },
+      // synthetic (hds-lib-js#224): a display suffix naming one of two unit variations
+      'test-glucose-suffixed': {
+        version: 'v1',
+        label: { en: 'Glucose (suffixed)' },
+        description: { en: 'A display suffix and two unit variations.' },
+        streamId: 'test-glucose-suffixed',
+        type: 'number',
+        number: { display: { suffix: { en: 'mg/dL' } } },
+        variations: {
+          eventType: {
+            options: [
+              { value: 'concentration/mg-dl', label: { en: 'mg/dL' } },
+              { value: 'concentration/mmol-l', label: { en: 'mmol/L' } }
+            ]
+          }
+        }
+      },
       'body-blood-coagulation-inr': {
         version: 'v1',
         label: { en: 'INR' },
@@ -122,6 +139,7 @@ function makeModel () {
       { id: 'future-thing', name: 'Future', parentId: null },
       { id: 'old-ferritin', name: 'Old', parentId: null },
       { id: 'body-blood-serum-glucose-random', name: 'Glucose (random)', parentId: 'body-blood' },
+      { id: 'test-glucose-suffixed', name: 'Glucose (suffixed)', parentId: 'body-blood' },
       { id: 'body-blood-coagulation', name: 'Coagulation', parentId: 'body-blood' },
       { id: 'body-blood-coagulation-inr', name: 'INR', parentId: 'body-blood-coagulation' },
       { id: 'body-ratio-other', name: 'Another ratio', parentId: 'body' },
@@ -175,6 +193,19 @@ describe('[LABR] lab results', () => {
     assert.equal(eventToShortText(coded({ analyte: { label: { en: 'Rubella IgG' }, codes: [{ system: 'urn:oid:1.2.3', code: 'RUB' }] }, value: 3.2, unit: '{index}', valueText: 'positive' })), 'Rubella IgG 3.2 index (positive)');
     // shown the same on a stream with no item (the items ship one data-model release later)
     assert.equal(eventToShortText({ ...coded({ analyte: hiv, value: 20, unit: '{copies}/mL' }), streamIds: ['body-blood'] }), 'HIV-1 RNA (viral load) 20 copies/mL');
+  });
+
+  // hds-lib-js#224: a display suffix names the unit of one variation, never of an event in another
+  const suffixed = (type, content, clientData) => ({ streamIds: ['test-glucose-suffixed'], type, content, clientData });
+
+  it('[LABR-SUFX] a display suffix is not the unit of an event in another variation', () => {
+    assert.equal(eventToShortText(suffixed('concentration/mmol-l', 5.5)), '5.5 mmol/L');
+    assert.equal(eventToShortText(suffixed('concentration/mmol-l', 5.5, { hdsComparator: '<' })), '< 5.5 mmol/L');
+    assert.equal(eventToShortText(suffixed('concentration/mg-dl', 99)), '99 mg/dL');
+    assert.deepEqual(labValueToFhir(suffixed('concentration/mmol-l', 5.5, { hdsComparator: '<' })), { valueQuantity: { value: 5.5, comparator: '<', unit: 'mmol/L' } });
+    assert.deepEqual(labValueToFhir(suffixed('concentration/mg-dl', 99)), { valueQuantity: { value: 99, unit: 'mg/dL' } });
+    // an item without variations keeps its suffix (HbA1c `%`)
+    assert.equal(eventToShortText({ streamIds: ['body-blood-hba1c'], type: 'ratio/proportion', content: 0.057 }), '5.7 %');
   });
 
   // data-model 3.33.0: INR is a number item on ratio/generic, its content `{ value, relativeTo: 1 }`
@@ -306,7 +337,7 @@ describe('[LABR] lab results', () => {
     assert.equal(coded.isImported, true);
     assert.equal(coded.isEnterable, false);
     assert.equal(model.itemsDefs.forKey('body-blood-serum-ferritin').isImported, false);
-    assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
+    assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
     assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood-coded'], type: 'lab-result/coded-v1' }).key, 'body-blood-coded');
     assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood'], type: 'lab-result/coded-v1' }, false), null);
     assert.deepEqual(cmcFormSpec.validateFormSpecItemKeys({ sections: [{ key: 's', itemKeys: ['body-blood-coded'] }] }, model), []);

@@ -172,10 +172,24 @@ export function labValueToFhir (event: LabEventLike, model: any = getModel()): L
   const multiplier: number = typeof display?.multiplier === 'number' ? display.multiplier : 1;
   const q: LabFhirValue['valueQuantity'] = { value: Number((value * multiplier).toPrecision(12)) };
   if (comparator) q.comparator = comparator;
-  const suffix = display?.suffix ? localizeText(display.suffix) : null;
+  const suffix = displaySuffixOf(event.type, itemDef);
   const unit = suffix || (multiplier === 1 ? itemUnitLabel(event, itemDef, model) : null);
   if (unit) q.unit = unit;
   return { valueQuantity: q };
+}
+
+/**
+ * The item's `number.display.suffix`, localized, when it names the unit of an event of `eventType`; else null
+ * (hds-lib-js#224). The suffix names the unit of one eventType: on an item with `variations.eventType` it applies only
+ * to an event in the item's own `eventType`, so a value in another variation (`mmol/L` beside a `mg/dL` suffix) reads
+ * with that variation's unit, as on an item without a display.
+ */
+export function displaySuffixOf (eventType: string | undefined, itemDef: any): string | null {
+  const data = itemDef?.data;
+  const suffix = data?.number?.display?.suffix;
+  if (!suffix) return null;
+  if (data.variations?.eventType != null && eventType !== data.eventType) return null;
+  return localizeText(suffix) || null;
 }
 
 /**
