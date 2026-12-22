@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [2.139.1] - 2026-12-22
+
+### Fixed
+
+- **`eventToShortText` / `labValueToFhir`: a `number.display.suffix` no longer names the unit of an event in another
+  unit variation** (hds-lib-js#224, B-2026-12-22-18). On an item with both a suffix and `variations.eventType`, the
+  suffix applies only to an event in the item's own `eventType`; an event in another variation reads with that
+  variation's option label or its eventType symbol, as on an item without a display (`5.5 mmol/L` and `< 5.5 mmol/L`,
+  no longer `5.5 mg/dL`). No published item has this combination today (model 4.95.3). Test `[LABR-SUFX]` in
+  `tests/labResults.test.js`.
+
 ## [2.139.0] - 2026-12-21
 
 ### Added
