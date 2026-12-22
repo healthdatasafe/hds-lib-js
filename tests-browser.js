@@ -22881,7 +22881,7 @@ function formatWithItemDef(event, content, itemDef, model) {
         const display = itemDef.data?.number?.display;
         const optionUnit = variationUnitLabel(event.type, itemDef);
         if (display)
-            return withComparator(event, formatNumberDisplay(event.type, content, display, model, optionUnit));
+            return withComparator(event, formatNumberDisplay(event.type, content, display, (0, labResults_ts_1.displaySuffixOf)(event.type, itemDef), model, optionUnit));
         return withComparator(event, formatNumber(event.type, content, model, optionUnit));
     }
     if (typeof content === 'string') {
@@ -23011,16 +23011,17 @@ const FLOAT_NOISE_PRECISION = 12;
  * `suffix` in place of the eventType symbol (AMH `ng/mL` over `µg/L`, sperm concentration `10⁶/mL`
  * over `G/L`, HbA1c `0.057` → `5.7 %`). No unit-system conversion: the item states how it reads.
  *
- * Unit precedence: `display.suffix`, then (unscaled only) the variation option label `unitLabel`, then the eventType
- * symbol. A scaled value (`multiplier` ≠ 1) without a suffix shows no unit: neither the label nor the symbol names it.
+ * Unit precedence: `suffix` (`display.suffix` when it names this event's unit, `displaySuffixOf`: not on an event in
+ * another variation than the item's own eventType, hds-lib-js#224), then (unscaled only) the variation option label
+ * `unitLabel`, then the eventType symbol. A scaled value (`multiplier` ≠ 1) without a suffix shows no unit: neither the
+ * label nor the symbol names it.
  */
-function formatNumberDisplay(eventType, content, display, model, unitLabel = null) {
+function formatNumberDisplay(eventType, content, display, suffix, model, unitLabel = null) {
     const multiplier = typeof display.multiplier === 'number' ? display.multiplier : 1;
     const scaled = content * multiplier;
     const text = typeof display.precision === 'number'
         ? localDigits(scaled, display.precision)
         : localDigits(Number(scaled.toPrecision(FLOAT_NOISE_PRECISION)));
-    const suffix = display.suffix ? (0, localizeText_ts_1.localizeText)(display.suffix) : null;
     const unit = suffix || (multiplier === 1 ? (unitLabel ?? getSymbol(eventType, model)) : null);
     return unit ? `${text} ${unit}` : text;
 }
@@ -23698,6 +23699,7 @@ exports.isExactLabValue = isExactLabValue;
 exports.labUnitText = labUnitText;
 exports.labResultCodedText = labResultCodedText;
 exports.labValueToFhir = labValueToFhir;
+exports.displaySuffixOf = displaySuffixOf;
 exports.labLoincOf = labLoincOf;
 exports.labSeriesKey = labSeriesKey;
 exports.isValidLoincCode = isValidLoincCode;
@@ -23878,11 +23880,26 @@ function labValueToFhir(event, model = (0, HDSModelInitAndSingleton_ts_1.getMode
     const q = { value: Number((value * multiplier).toPrecision(12)) };
     if (comparator)
         q.comparator = comparator;
-    const suffix = display?.suffix ? (0, localizeText_ts_1.localizeText)(display.suffix) : null;
+    const suffix = displaySuffixOf(event.type, itemDef);
     const unit = suffix || (multiplier === 1 ? itemUnitLabel(event, itemDef, model) : null);
     if (unit)
         q.unit = unit;
     return { valueQuantity: q };
+}
+/**
+ * The item's `number.display.suffix`, localized, when it names the unit of an event of `eventType`; else null
+ * (hds-lib-js#224). The suffix names the unit of one eventType: on an item with `variations.eventType` it applies only
+ * to an event in the item's own `eventType`, so a value in another variation (`mmol/L` beside a `mg/dL` suffix) reads
+ * with that variation's unit, as on an item without a display.
+ */
+function displaySuffixOf(eventType, itemDef) {
+    const data = itemDef?.data;
+    const suffix = data?.number?.display?.suffix;
+    if (!suffix)
+        return null;
+    if (data.variations?.eventType != null && eventType !== data.eventType)
+        return null;
+    return (0, localizeText_ts_1.localizeText)(suffix) || null;
 }
 /**
  * The unit an item event reads in: its `concentration/*` variation option label (`ng/mL` on `ug-l`; other option
@@ -73103,6 +73120,23 @@ function makeModel () {
         },
         references: { loinc: ['2345-7', '14749-6'], loincMethod: ['41653-7'] }
       },
+      // synthetic (hds-lib-js#224): a display suffix naming one of two unit variations
+      'test-glucose-suffixed': {
+        version: 'v1',
+        label: { en: 'Glucose (suffixed)' },
+        description: { en: 'A display suffix and two unit variations.' },
+        streamId: 'test-glucose-suffixed',
+        type: 'number',
+        number: { display: { suffix: { en: 'mg/dL' } } },
+        variations: {
+          eventType: {
+            options: [
+              { value: 'concentration/mg-dl', label: { en: 'mg/dL' } },
+              { value: 'concentration/mmol-l', label: { en: 'mmol/L' } }
+            ]
+          }
+        }
+      },
       'body-blood-coagulation-inr': {
         version: 'v1',
         label: { en: 'INR' },
@@ -73143,6 +73177,7 @@ function makeModel () {
       { id: 'future-thing', name: 'Future', parentId: null },
       { id: 'old-ferritin', name: 'Old', parentId: null },
       { id: 'body-blood-serum-glucose-random', name: 'Glucose (random)', parentId: 'body-blood' },
+      { id: 'test-glucose-suffixed', name: 'Glucose (suffixed)', parentId: 'body-blood' },
       { id: 'body-blood-coagulation', name: 'Coagulation', parentId: 'body-blood' },
       { id: 'body-blood-coagulation-inr', name: 'INR', parentId: 'body-blood-coagulation' },
       { id: 'body-ratio-other', name: 'Another ratio', parentId: 'body' },
@@ -73196,6 +73231,19 @@ describe('[LABR] lab results', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(coded({ analyte: { label: { en: 'Rubella IgG' }, codes: [{ system: 'urn:oid:1.2.3', code: 'RUB' }] }, value: 3.2, unit: '{index}', valueText: 'positive' })), 'Rubella IgG 3.2 index (positive)');
     // shown the same on a stream with no item (the items ship one data-model release later)
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)({ ...coded({ analyte: hiv, value: 20, unit: '{copies}/mL' }), streamIds: ['body-blood'] }), 'HIV-1 RNA (viral load) 20 copies/mL');
+  });
+
+  // hds-lib-js#224: a display suffix names the unit of one variation, never of an event in another
+  const suffixed = (type, content, clientData) => ({ streamIds: ['test-glucose-suffixed'], type, content, clientData });
+
+  it('[LABR-SUFX] a display suffix is not the unit of an event in another variation', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(suffixed('concentration/mmol-l', 5.5)), '5.5 mmol/L');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(suffixed('concentration/mmol-l', 5.5, { hdsComparator: '<' })), '< 5.5 mmol/L');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(suffixed('concentration/mg-dl', 99)), '99 mg/dL');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labValueToFhir)(suffixed('concentration/mmol-l', 5.5, { hdsComparator: '<' })), { valueQuantity: { value: 5.5, comparator: '<', unit: 'mmol/L' } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labValueToFhir)(suffixed('concentration/mg-dl', 99)), { valueQuantity: { value: 99, unit: 'mg/dL' } });
+    // an item without variations keeps its suffix (HbA1c `%`)
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)({ streamIds: ['body-blood-hba1c'], type: 'ratio/proportion', content: 0.057 }), '5.7 %');
   });
 
   // data-model 3.33.0: INR is a number item on ratio/generic, its content `{ value, relativeTo: 1 }`
@@ -73327,7 +73375,7 @@ describe('[LABR] lab results', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(coded.isImported, true);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(coded.isEnterable, false);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forKey('body-blood-serum-ferritin').isImported, false);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood-coded'], type: 'lab-result/coded-v1' }).key, 'body-blood-coded');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood'], type: 'lab-result/coded-v1' }, false), null);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcFormSpec.validateFormSpecItemKeys({ sections: [{ key: 's', itemKeys: ['body-blood-coded'] }] }, model), []);
