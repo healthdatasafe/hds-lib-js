@@ -1,7 +1,7 @@
 {
-  "commit": "39a73eb3c49a189d35ba0d2091325a6ad222fb79",
-  "commitShort": "39a73eb",
+  "commit": "63a3a8f9b3e67d956cf7d1ef6bf4d851bc37cbe9",
+  "commitShort": "63a3a8f",
   "branch": "main",
-  "version": "2.140.0",
-  "buildDate": "2026-12-23T11:43:48Z"
+  "version": "2.141.0",
+  "buildDate": "2026-12-23T12:04:16Z"
 }

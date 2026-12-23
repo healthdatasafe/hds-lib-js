@@ -24843,10 +24843,13 @@ exports.HDSService = void 0;
 const settings = __importStar(__webpack_require__(/*! ./settings.js */ "./ts/settings.ts"));
 const patchedPryv_ts_1 = __webpack_require__(/*! ./patchedPryv.js */ "./ts/patchedPryv.ts");
 // makes Pryv service aware of default serviceUrl
+// Its own calls (service info, login) and the connections it creates use the default API timeout
+// (PRYV_DEFAULT_TIMEOUTS.api, B-2026-12-04-4); `options.timeoutMs` reads the default in force at each call.
 class HDSService extends patchedPryv_ts_1.pryv.Service {
     constructor(serviceInfoUrl, serviceCustomizations) {
         serviceInfoUrl = serviceInfoUrl || settings.getServiceInfoURL();
-        super(serviceInfoUrl, serviceCustomizations);
+        const options = { signal: null, get timeoutMs() { return (0, patchedPryv_ts_1.getPryvDefaultTimeouts)().api; } };
+        super(serviceInfoUrl, serviceCustomizations, options);
     }
 }
 exports.HDSService = HDSService;
@@ -38883,9 +38886,9 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.NUTRITION_REGIMEN = exports.codedStreamForTheme = exports.codedStreamFor = exports.labResultThemeOf = exports.labResultThemesOf = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
-exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.nutritionRegimenText = exports.nutritionRegimenState = exports.checkNutritionRegimen = void 0;
-exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = void 0;
+exports.labResultThemeOf = exports.labResultThemesOf = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.getPryvDefaultTimeouts = exports.setPryvDefaultTimeouts = exports.PRYV_DEFAULT_TIMEOUTS = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
+exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.nutritionRegimenText = exports.nutritionRegimenState = exports.checkNutritionRegimen = exports.NUTRITION_REGIMEN = exports.codedStreamForTheme = exports.codedStreamFor = void 0;
+exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -38898,6 +38901,9 @@ Object.defineProperty(exports, "pryv", ({ enumerable: true, get: function () { r
 Object.defineProperty(exports, "cmc", ({ enumerable: true, get: function () { return patchedPryv_ts_1.cmc; } }));
 Object.defineProperty(exports, "encryption", ({ enumerable: true, get: function () { return patchedPryv_ts_1.encryption; } }));
 Object.defineProperty(exports, "delegation", ({ enumerable: true, get: function () { return patchedPryv_ts_1.delegation; } }));
+Object.defineProperty(exports, "PRYV_DEFAULT_TIMEOUTS", ({ enumerable: true, get: function () { return patchedPryv_ts_1.PRYV_DEFAULT_TIMEOUTS; } }));
+Object.defineProperty(exports, "setPryvDefaultTimeouts", ({ enumerable: true, get: function () { return patchedPryv_ts_1.setPryvDefaultTimeouts; } }));
+Object.defineProperty(exports, "getPryvDefaultTimeouts", ({ enumerable: true, get: function () { return patchedPryv_ts_1.getPryvDefaultTimeouts; } }));
 const HDSModel_ts_1 = __webpack_require__(/*! ./HDSModel/HDSModel.js */ "./ts/HDSModel/HDSModel.ts");
 Object.defineProperty(exports, "HDSModel", ({ enumerable: true, get: function () { return HDSModel_ts_1.HDSModel; } }));
 const appTemplates = __importStar(__webpack_require__(/*! ./appTemplates/appTemplates.js */ "./ts/appTemplates/appTemplates.ts"));
@@ -39056,6 +39062,9 @@ const HDSLib = {
     corrections,
     curation,
     pryv: patchedPryv_ts_1.pryv,
+    PRYV_DEFAULT_TIMEOUTS: patchedPryv_ts_1.PRYV_DEFAULT_TIMEOUTS,
+    setPryvDefaultTimeouts: patchedPryv_ts_1.setPryvDefaultTimeouts,
+    getPryvDefaultTimeouts: patchedPryv_ts_1.getPryvDefaultTimeouts,
     cmc: patchedPryv_ts_1.cmc,
     encryption: patchedPryv_ts_1.encryption,
     delegation: patchedPryv_ts_1.delegation,
@@ -39387,7 +39396,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.delegation = exports.encryption = exports.cmc = exports.pryv = void 0;
+exports.delegation = exports.encryption = exports.cmc = exports.PRYV_DEFAULT_TIMEOUTS = exports.pryv = void 0;
+exports.setPryvDefaultTimeouts = setPryvDefaultTimeouts;
+exports.getPryvDefaultTimeouts = getPryvDefaultTimeouts;
 /**
  * CJS→ESM interop for the pryv package with plugin patching.
  *
@@ -39406,6 +39417,50 @@ const _delegation = __importStar(__webpack_require__(/*! @pryv/delegation */ "./
 // @ts-expect-error CJS plugin pattern: module.exports = function(pryv) { ... }
 (0, socket_io_1.default)(pryv_1.default);
 exports.pryv = pryv_1.default;
+/**
+ * Default request timeouts, in milliseconds, for every pryv `Connection` (B-2026-12-04-4). pryv has them since 3.24.0
+ * but leaves them off (0), so a core that never answers held a call for the runtime's own limit (300 s on Node, the
+ * browser's in apps). Body-heavy calls get longer defaults because pryv's timeout counts the whole transfer, not idle
+ * time: `upload` for the `createEventWith*` calls (a photo or PDF sent over mobile data), `stream` for
+ * `getEventsStreamed`. A call's own `timeoutMs` always wins (0 turns it off for that call); a connection's own
+ * `options.timeoutMs` wins for API calls. 0 here turns a default off.
+ */
+exports.PRYV_DEFAULT_TIMEOUTS = Object.freeze({ api: 60_000, upload: 600_000, stream: 300_000 });
+const timeouts = { ...exports.PRYV_DEFAULT_TIMEOUTS };
+/** Change the default timeouts (ms, 0 = none) for every connection, already created or not. */
+function setPryvDefaultTimeouts(t) {
+    for (const k of ['api', 'upload', 'stream']) {
+        const v = t[k];
+        if (v == null)
+            continue;
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < 0)
+            throw new Error(`setPryvDefaultTimeouts: ${k} must be a number of ms >= 0`);
+        timeouts[k] = v;
+    }
+}
+/** The default timeouts in force. */
+function getPryvDefaultTimeouts() {
+    return { ...timeouts };
+}
+// Patched on the prototype, so connections built inside pryv (Service.login, connectFromKey) are covered too.
+// `_requestOptions` and `_postEventFormData` are private in pryv: tests/pryvTimeouts.test.js fails if a pryv bump
+// renames them.
+const proto = pryv_1.default.Connection.prototype;
+const requestOptions0 = proto._requestOptions;
+proto._requestOptions = function (call) {
+    const merged = requestOptions0.call(this, call);
+    if (call?.timeoutMs == null && !merged.timeoutMs && timeouts.api > 0)
+        merged.timeoutMs = timeouts.api;
+    return merged;
+};
+const postEventFormData0 = proto._postEventFormData;
+proto._postEventFormData = function (formData, call) {
+    return postEventFormData0.call(this, formData, { ...call, timeoutMs: call?.timeoutMs ?? timeouts.upload });
+};
+const getEventsStreamed0 = proto.getEventsStreamed;
+proto.getEventsStreamed = function (queryParams, forEachEvent, call) {
+    return getEventsStreamed0.call(this, queryParams, forEachEvent, { ...call, timeoutMs: call?.timeoutMs ?? timeouts.stream });
+};
 exports.cmc = _cmc;
 // Official client-side encryption add-on (EventsCipher + Keyring, WebCrypto, zero runtime deps).
 // Re-exported so consumers reach it through hds-lib and version-alignment with the embedded
