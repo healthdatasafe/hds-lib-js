@@ -34,6 +34,53 @@ type PryvAugmented = typeof _PryvTypes & {
 
 export const pryv = _pryv as unknown as PryvAugmented;
 
+/**
+ * Default request timeouts, in milliseconds, for every pryv `Connection` (B-2026-12-04-4). pryv has them since 3.24.0
+ * but leaves them off (0), so a core that never answers held a call for the runtime's own limit (300 s on Node, the
+ * browser's in apps). Body-heavy calls get longer defaults because pryv's timeout counts the whole transfer, not idle
+ * time: `upload` for the `createEventWith*` calls (a photo or PDF sent over mobile data), `stream` for
+ * `getEventsStreamed`. A call's own `timeoutMs` always wins (0 turns it off for that call); a connection's own
+ * `options.timeoutMs` wins for API calls. 0 here turns a default off.
+ */
+export const PRYV_DEFAULT_TIMEOUTS = Object.freeze({ api: 60_000, upload: 600_000, stream: 300_000 });
+export type PryvTimeouts = { api: number; upload: number; stream: number };
+const timeouts: PryvTimeouts = { ...PRYV_DEFAULT_TIMEOUTS };
+
+/** Change the default timeouts (ms, 0 = none) for every connection, already created or not. */
+export function setPryvDefaultTimeouts (t: Partial<PryvTimeouts>): void {
+  for (const k of ['api', 'upload', 'stream'] as const) {
+    const v = t[k];
+    if (v == null) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw new Error(`setPryvDefaultTimeouts: ${k} must be a number of ms >= 0`);
+    timeouts[k] = v;
+  }
+}
+
+/** The default timeouts in force. */
+export function getPryvDefaultTimeouts (): PryvTimeouts {
+  return { ...timeouts };
+}
+
+type RequestOptions = { timeoutMs?: number | null; signal?: unknown } | undefined;
+// Patched on the prototype, so connections built inside pryv (Service.login, connectFromKey) are covered too.
+// `_requestOptions` and `_postEventFormData` are private in pryv: tests/pryvTimeouts.test.js fails if a pryv bump
+// renames them.
+const proto = (_pryv as any).Connection.prototype;
+const requestOptions0 = proto._requestOptions;
+proto._requestOptions = function (call: RequestOptions) {
+  const merged = requestOptions0.call(this, call);
+  if (call?.timeoutMs == null && !merged.timeoutMs && timeouts.api > 0) merged.timeoutMs = timeouts.api;
+  return merged;
+};
+const postEventFormData0 = proto._postEventFormData;
+proto._postEventFormData = function (formData: unknown, call: RequestOptions) {
+  return postEventFormData0.call(this, formData, { ...call, timeoutMs: call?.timeoutMs ?? timeouts.upload });
+};
+const getEventsStreamed0 = proto.getEventsStreamed;
+proto.getEventsStreamed = function (queryParams: unknown, forEachEvent: unknown, call: RequestOptions) {
+  return getEventsStreamed0.call(this, queryParams, forEachEvent, { ...call, timeoutMs: call?.timeoutMs ?? timeouts.stream });
+};
+
 // eslint-disable-next-line @typescript-eslint/no-namespace -- declaration merging: value + type namespace
 export namespace pryv {
   export type Connection = _PryvTypes.Connection;

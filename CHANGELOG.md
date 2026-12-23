@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [2.141.0] - 2026-12-23
+
+### Changed
+
+- **Default request timeouts on every pryv `Connection` (B-2026-12-04-4):** pryv ≥ 3.24.0 can cut a request but leaves
+  it off, so a core that never answered held a call for the runtime's own limit (about 300 s on Node). hds-lib's
+  patched `pryv` now applies `PRYV_DEFAULT_TIMEOUTS`: **60 s** per HTTP request for API calls (`api`, `apiOne`,
+  `accessInfo`, ...), **10 min** for uploads (`createEventWithFile`, `createEventWithFileFromBuffer`,
+  `createEventWithFormData`) and **5 min** for `getEventsStreamed`, since pryv's timeout counts the whole transfer, not
+  idle time. A timed-out request rejects with `pryv.TimeoutError`. Patched on the prototype, so connections built inside
+  pryv (`Service.login`, `connectFromKey`) are covered; `HDSService` passes the API default to its own calls.
+  A call's own `{ timeoutMs }` always wins (0 turns it off for that call), and a connection's own `options.timeoutMs`
+  wins for API calls (hds-reader-engine's 60 s keeps working). Same defaults in browsers and Node.
+  **Consumers to check:** a call that can legitimately run longer than 60 s outside uploads and streams (a very large
+  `events.get` page, a big batch) must pass its own `timeoutMs`.
+
+### Added
+
+- `setPryvDefaultTimeouts({ api, upload, stream })` (ms, 0 = none; applies to connections already created),
+  `getPryvDefaultTimeouts()`, `PRYV_DEFAULT_TIMEOUTS`, type `PryvTimeouts`. Tests `[PRTO1]`-`[PRTO9]` (a local server
+  that never answers, a stalled body, per-call and connection overrides, a slow upload and a slow stream not cut, and a
+  guard that fails if a pryv bump renames the private methods the patch wraps).
+
 ## [2.140.0] - 2026-12-23
 
 ### Added
