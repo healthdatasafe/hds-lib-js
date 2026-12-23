@@ -19392,6 +19392,45 @@ class HDSItemDef {
     get reminder() {
         return this.#data.reminder || null;
     }
+    /**
+     * The plausibility envelope for `eventType` (data-model `number.plausible`, site-agents#94): `{ min, max }`,
+     * inclusive, on the stored scale (no `number.display.multiplier`). Defaults to the item's own `eventType`; a
+     * variation item has none, so it needs `eventType` passed (no unit is guessed). Null when the item declares no envelope for it (every item
+     * of a pack older than the field, an eventType the item does not declare, a malformed entry). Advisory only.
+     */
+    plausibleRange(eventType) {
+        const type = eventType ?? this.#data.eventType;
+        if (typeof type !== 'string')
+            return null;
+        const entry = this.#data.number?.plausible?.[type];
+        if (entry == null || !Number.isFinite(entry.min) || !Number.isFinite(entry.max) || entry.min > entry.max)
+            return null;
+        return { min: entry.min, max: entry.max };
+    }
+    /**
+     * Whether `value` lies inside the plausibility envelope of `eventType` (default: the item's own), bounds included.
+     * Null when there is no envelope (see {@link plausibleRange}); false for a non-finite value. Advisory: never refuse
+     * or drop a value on this answer.
+     */
+    isPlausible(value, eventType) {
+        const range = this.plausibleRange(eventType);
+        if (range == null)
+            return null;
+        return Number.isFinite(value) && value >= range.min && value <= range.max;
+    }
+    /**
+     * The eventTypes of this item, in declared order, whose plausibility envelope contains `value` (bounds included);
+     * eventTypes without an envelope are left out, so an item without any gives `[]`.
+     *
+     * For a number read without its unit, a consumer may PRE-SELECT the unit when exactly one eventType matches, for
+     * the person to confirm. Never assign a unit silently from this answer: envelopes of different units can overlap,
+     * and a value inside one is plausible, not proven to be in that unit.
+     */
+    plausibleEventTypes(value) {
+        if (!Number.isFinite(value))
+            return [];
+        return this.eventTypes.filter((type) => this.isPlausible(value, type) === true);
+    }
     /** label Localized */
     get label() {
         return (0, localizeText_ts_1.localizeText)(this.#data.label);
@@ -20624,7 +20663,7 @@ const ITEM_MUTABLE_FIELDS = new Set(['label', 'description', 'repeatable', 'remi
 /** Fields on an existing itemDef that an overload must NOT change. */
 const ITEM_IMMUTABLE_FIELDS = new Set([
     'type', 'streamId', 'eventType', 'variations', 'options', 'composite', 'datasource', 'converter-engine',
-    'unitConversions'
+    'unitConversions', 'number'
 ]);
 /** Fields on an existing stream that an overload must NOT change (`parentId` is checked on its own). */
 const STREAM_IMMUTABLE_FIELDS = ['role', 'clientData'];
@@ -22881,7 +22920,7 @@ function formatWithItemDef(event, content, itemDef, model) {
         const display = itemDef.data?.number?.display;
         const optionUnit = variationUnitLabel(event.type, itemDef);
         if (display)
-            return withComparator(event, formatNumberDisplay(event.type, content, display, (0, labResults_ts_1.displaySuffixOf)(event.type, itemDef), model, optionUnit));
+            return withComparator(event, formatNumberDisplay(event.type, content, display, (0, labResults_ts_1.displaySuffixOf)(event.type, itemDef, model), model, optionUnit));
         return withComparator(event, formatNumber(event.type, content, model, optionUnit));
     }
     if (typeof content === 'string') {
@@ -23011,8 +23050,8 @@ const FLOAT_NOISE_PRECISION = 12;
  * `suffix` in place of the eventType symbol (AMH `ng/mL` over `µg/L`, sperm concentration `10⁶/mL`
  * over `G/L`, HbA1c `0.057` → `5.7 %`). No unit-system conversion: the item states how it reads.
  *
- * Unit precedence: `suffix` (`display.suffix` when it names this event's unit, `displaySuffixOf`: not on an event in
- * another variation than the item's own eventType, hds-lib-js#224), then (unscaled only) the variation option label
+ * Unit precedence: `suffix` (`display.suffix` when it names this event's unit, `displaySuffixOf`: on a variation item
+ * only for the variation whose label or symbol it matches, hds-lib-js#224), then (unscaled only) the variation option label
  * `unitLabel`, then the eventType symbol. A scaled value (`multiplier` ≠ 1) without a suffix shows no unit: neither the
  * label nor the symbol names it.
  */
@@ -23880,7 +23919,7 @@ function labValueToFhir(event, model = (0, HDSModelInitAndSingleton_ts_1.getMode
     const q = { value: Number((value * multiplier).toPrecision(12)) };
     if (comparator)
         q.comparator = comparator;
-    const suffix = displaySuffixOf(event.type, itemDef);
+    const suffix = displaySuffixOf(event.type, itemDef, model);
     const unit = suffix || (multiplier === 1 ? itemUnitLabel(event, itemDef, model) : null);
     if (unit)
         q.unit = unit;
@@ -23888,18 +23927,37 @@ function labValueToFhir(event, model = (0, HDSModelInitAndSingleton_ts_1.getMode
 }
 /**
  * The item's `number.display.suffix`, localized, when it names the unit of an event of `eventType`; else null
- * (hds-lib-js#224). The suffix names the unit of one eventType: on an item with `variations.eventType` it applies only
- * to an event in the item's own `eventType`, so a value in another variation (`mmol/L` beside a `mg/dL` suffix) reads
- * with that variation's unit, as on an item without a display.
+ * (hds-lib-js#224). An item without `variations.eventType` keeps its suffix always. On a variation item (which has no
+ * own `eventType`) the suffix names the unit of the variations it matches only: the event's option label or its
+ * eventType symbol, compared ignoring case and whitespace (`mg/dL` matches a `mg/dl` label). An event in any other
+ * variation (`mmol/L` beside a `mg/dL` suffix) reads with that variation's unit, as on an item without a display; a
+ * suffix that matches no variation is never shown on a variation item.
  */
-function displaySuffixOf(eventType, itemDef) {
+function displaySuffixOf(eventType, itemDef, model = null) {
     const data = itemDef?.data;
     const suffix = data?.number?.display?.suffix;
     if (!suffix)
         return null;
-    if (data.variations?.eventType != null && eventType !== data.eventType)
+    const text = (0, localizeText_ts_1.localizeText)(suffix) || null;
+    if (text == null || data.variations?.eventType == null)
+        return text;
+    const option = data.variations.eventType.options?.find((o) => o?.value === eventType);
+    if (option == null)
         return null;
-    return (0, localizeText_ts_1.localizeText)(suffix) || null;
+    const key = unitKey(text);
+    const label = option.label == null ? null : (typeof option.label === 'string' ? option.label : (0, localizeText_ts_1.localizeText)(option.label));
+    if (label && unitKey(label) === key)
+        return text;
+    let symbol = null;
+    try {
+        symbol = model?.eventTypes?.getEventTypeSymbol(eventType) || null;
+    }
+    catch { /* a model without extras: no symbol */ }
+    return symbol && unitKey(symbol) === key ? text : null;
+}
+/** A unit text compared ignoring case and whitespace (`mg / dL` = `mg/dl`). */
+function unitKey(unit) {
+    return unit.replace(/\s+/g, '').toLowerCase();
 }
 /**
  * The unit an item event reads in: its `concentration/*` variation option label (`ng/mL` on `ug-l`; other option
@@ -54888,6 +54946,15 @@ describe('[OVRX] HDSModel overload', () => {
         /cannot override immutable field "unitConversions"/
       );
     });
+    it('[OVBP] treats an existing item\'s number block (display, plausible) as immutable (site-agents#94)', () => {
+      const m = makeBaseModel();
+      m.items['body-weight'].number = { plausible: { 'mass/kg': { min: 0.2, max: 650 } } };
+      (0,_ts_HDSModel_HDSModel_Overload_ts__WEBPACK_IMPORTED_MODULE_1__.validateOverload)(m, { items: { 'body-weight': { number: structuredClone(m.items['body-weight'].number) } } });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(
+        () => (0,_ts_HDSModel_HDSModel_Overload_ts__WEBPACK_IMPORTED_MODULE_1__.validateOverload)(m, { items: { 'body-weight': { number: { plausible: { 'mass/kg': { min: 1, max: 300 } } } } } }),
+        /cannot override immutable field "number"/
+      );
+    });
     it('[OVBJ] rejects setting or changing role on an existing stream (site-agents#34)', () => {
       const m = makeBaseModel();
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(
@@ -73036,6 +73103,8 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
 /* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
 /* harmony import */ var _ts_HDSModel_HDSModelInitAndSingleton_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/HDSModel/HDSModelInitAndSingleton.ts */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
+/* harmony import */ var _ts_HDSModel_labResults_ts__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ../ts/HDSModel/labResults.ts */ "./ts/HDSModel/labResults.ts");
+
 
 
 
@@ -73137,6 +73206,38 @@ function makeModel () {
           }
         }
       },
+      'test-glucose-suffixed-lc': {
+        version: 'v1',
+        label: { en: 'Glucose (suffix, label spelled apart)' },
+        description: { en: 'A display suffix matching one option label up to case and spaces.' },
+        streamId: 'test-glucose-suffixed-lc',
+        type: 'number',
+        number: { display: { suffix: { en: 'mg/dL' } } },
+        variations: {
+          eventType: {
+            options: [
+              { value: 'concentration/mg-dl', label: { en: 'MG / dl' } },
+              { value: 'concentration/mmol-l', label: { en: 'mmol/L' } }
+            ]
+          }
+        }
+      },
+      'test-glucose-suffixed-none': {
+        version: 'v1',
+        label: { en: 'Glucose (suffix matching no variation)' },
+        description: { en: 'A display suffix that names none of the unit variations.' },
+        streamId: 'test-glucose-suffixed-none',
+        type: 'number',
+        number: { display: { suffix: { en: 'g/L' } } },
+        variations: {
+          eventType: {
+            options: [
+              { value: 'concentration/mg-dl', label: { en: 'mg/dL' } },
+              { value: 'concentration/mmol-l', label: { en: 'mmol/L' } }
+            ]
+          }
+        }
+      },
       'body-blood-coagulation-inr': {
         version: 'v1',
         label: { en: 'INR' },
@@ -73178,6 +73279,8 @@ function makeModel () {
       { id: 'old-ferritin', name: 'Old', parentId: null },
       { id: 'body-blood-serum-glucose-random', name: 'Glucose (random)', parentId: 'body-blood' },
       { id: 'test-glucose-suffixed', name: 'Glucose (suffixed)', parentId: 'body-blood' },
+      { id: 'test-glucose-suffixed-lc', name: 'Glucose (suffix, label spelled apart)', parentId: 'body-blood' },
+      { id: 'test-glucose-suffixed-none', name: 'Glucose (suffix matching no variation)', parentId: 'body-blood' },
       { id: 'body-blood-coagulation', name: 'Coagulation', parentId: 'body-blood' },
       { id: 'body-blood-coagulation-inr', name: 'INR', parentId: 'body-blood-coagulation' },
       { id: 'body-ratio-other', name: 'Another ratio', parentId: 'body' },
@@ -73244,6 +73347,38 @@ describe('[LABR] lab results', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labValueToFhir)(suffixed('concentration/mg-dl', 99)), { valueQuantity: { value: 99, unit: 'mg/dL' } });
     // an item without variations keeps its suffix (HbA1c `%`)
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)({ streamIds: ['body-blood-hba1c'], type: 'ratio/proportion', content: 0.057 }), '5.7 %');
+  });
+
+  it('[LABR-SUFX2] on a variation item the suffix names the variation it matches, case and spaces ignored', () => {
+    const lc = (type, content) => ({ streamIds: ['test-glucose-suffixed-lc'], type, content });
+    // the suffix, not the label `MG / dl`: it matches the mg-dl option
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(lc('concentration/mg-dl', 99)), '99 mg/dL');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labValueToFhir)(lc('concentration/mg-dl', 99)), { valueQuantity: { value: 99, unit: 'mg/dL' } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(lc('concentration/mmol-l', 5.5)), '5.5 mmol/L');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labValueToFhir)(lc('concentration/mmol-l', 5.5)), { valueQuantity: { value: 5.5, unit: 'mmol/L' } });
+    // a suffix matching no variation is never shown on a variation item
+    const none = (type, content) => ({ streamIds: ['test-glucose-suffixed-none'], type, content });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(none('concentration/mg-dl', 99)), '99 mg/dL');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.eventToShortText)(none('concentration/mmol-l', 5.5)), '5.5 mmol/L');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labValueToFhir)(none('concentration/mg-dl', 99)), { valueQuantity: { value: 99, unit: 'mg/dL' } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.labValueToFhir)(none('concentration/mmol-l', 5.5)), { valueQuantity: { value: 5.5, unit: 'mmol/L' } });
+  });
+
+  it('[LABR-SUFX3] displaySuffixOf matches a variation by its eventType symbol too', () => {
+    const symbolModel = {
+      eventTypes: { getEventTypeSymbol: (t) => ({ 'mass/kg': 'kg', 'mass/lb': 'lb' })[t] || null }
+    };
+    const itemDef = {
+      data: {
+        number: { display: { suffix: { en: ' KG ' } } },
+        variations: { eventType: { options: [{ value: 'mass/kg', label: { en: 'Kilos' } }, { value: 'mass/lb', label: { en: 'Lbs' } }] } }
+      }
+    };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_HDSModel_labResults_ts__WEBPACK_IMPORTED_MODULE_3__.displaySuffixOf)('mass/kg', itemDef, symbolModel), ' KG ');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_HDSModel_labResults_ts__WEBPACK_IMPORTED_MODULE_3__.displaySuffixOf)('mass/lb', itemDef, symbolModel), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_HDSModel_labResults_ts__WEBPACK_IMPORTED_MODULE_3__.displaySuffixOf)('mass/kg', itemDef), null, 'no model: no symbol to match, label `Kilos` does not');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_HDSModel_labResults_ts__WEBPACK_IMPORTED_MODULE_3__.displaySuffixOf)('mass/g', itemDef, symbolModel), null, 'not a declared variation');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_HDSModel_labResults_ts__WEBPACK_IMPORTED_MODULE_3__.displaySuffixOf)('anything', { data: { eventType: 'x/y', number: { display: { suffix: 'u' } } } }), 'u', 'no variations: always');
   });
 
   // data-model 3.33.0: INR is a number item on ratio/generic, its content `{ value, relativeTo: 1 }`
@@ -73375,7 +73510,7 @@ describe('[LABR] lab results', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(coded.isImported, true);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(coded.isEnterable, false);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forKey('body-blood-serum-ferritin').isImported, false);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'test-glucose-suffixed-lc', 'test-glucose-suffixed-none', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood-coded'], type: 'lab-result/coded-v1' }).key, 'body-blood-coded');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood'], type: 'lab-result/coded-v1' }, false), null);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcFormSpec.validateFormSpecItemKeys({ sections: [{ key: 's', itemKeys: ['body-blood-coded'] }] }, model), []);
@@ -74493,6 +74628,188 @@ describe('[PLBL] permission labels', function () {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([ja.name, ja.description], [frName, desc.fr], 'an unsupported locale: name and description both from the preferred ones');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(permissionView({ streamId: 'documents' }, { locale: 'fr' }).description.startsWith('Tous les documents médicaux'));
     for (const streamId of ['*', ':system:email', 'custom-x', 'share-aaaaaaaaaaaa']) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(permissionView({ streamId }).description, null, streamId);
+  });
+});
+
+
+/***/ },
+
+/***/ "./tests/plausibleRange.test.js"
+/*!**************************************!*\
+  !*** ./tests/plausibleRange.test.js ***!
+  \**************************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_HDSModel_HDSModel_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/HDSModel/HDSModel.ts */ "./ts/HDSModel/HDSModel.ts");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+
+
+
+
+/**
+ * Plausibility envelopes (data-model `number.plausible`, site-agents#94): per-eventType `{ min, max }` on number
+ * items, inclusive, on the stored scale, advisory only.
+ */
+
+const UNITS = {
+  eventType: {
+    options: [
+      { value: 'concentration/mmol-l', label: 'mmol/L' },
+      { value: 'concentration/mg-dl', label: 'mg/dL' }
+    ]
+  }
+};
+
+function makeModel () {
+  return {
+    items: {
+      'body-blood-glucose': {
+        version: 'v1',
+        label: { en: 'Glucose' },
+        description: { en: 'Blood sugar.' },
+        streamId: 'body-blood-glucose',
+        type: 'number',
+        variations: structuredClone(UNITS),
+        number: {
+          display: { precision: 1 },
+          plausible: {
+            'concentration/mmol-l': { min: 0.5, max: 60, minSource: 'a', maxSource: 'b' },
+            'concentration/mg-dl': { min: 9, max: 1081, derivedFrom: 'concentration/mmol-l' }
+          }
+        },
+        repeatable: 'any'
+      },
+      'body-blood-ldl': {
+        version: 'v1',
+        label: { en: 'LDL' },
+        description: { en: 'LDL cholesterol.' },
+        streamId: 'body-blood-ldl',
+        type: 'number',
+        variations: structuredClone(UNITS),
+        number: { plausible: { 'concentration/mg-dl': { min: 5, max: 1000 } } },
+        repeatable: 'any'
+      },
+      'body-weight': {
+        version: 'v1',
+        label: { en: 'Body weight' },
+        description: { en: 'Your weight.' },
+        streamId: 'body-weight',
+        eventType: 'mass/kg',
+        type: 'number',
+        number: { plausible: { 'mass/kg': { min: 0.2, max: 650 } } },
+        repeatable: 'any'
+      },
+      'body-height': {
+        version: 'v1',
+        label: { en: 'Body height' },
+        description: { en: 'Your height.' },
+        streamId: 'body-height',
+        eventType: 'length/cm',
+        type: 'number',
+        repeatable: 'any'
+      }
+    },
+    streams: [
+      { id: 'body-blood-glucose', name: 'Glucose', parentId: null },
+      { id: 'body-blood-ldl', name: 'LDL', parentId: null },
+      { id: 'body-weight', name: 'Body weight', parentId: null },
+      { id: 'body-height', name: 'Body height', parentId: null }
+    ],
+    eventTypes: { types: {}, extras: {} },
+    settings: {},
+    datasources: {}
+  };
+}
+
+function load (data = makeModel()) {
+  const model = new _ts_HDSModel_HDSModel_ts__WEBPACK_IMPORTED_MODULE_1__.HDSModel('http://fake/pack.json');
+  model.loadFromObject(data);
+  return model;
+}
+
+const MMOL = 'concentration/mmol-l';
+const MGDL = 'concentration/mg-dl';
+
+describe('[PLAU] plausibility envelopes', () => {
+  it('[PLAU-1] plausibleRange gives the envelope per eventType, the item\'s own eventType by default', () => {
+    const model = load();
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(model.itemsDefs.forKey('body-weight').plausibleRange(), { min: 0.2, max: 650 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(model.itemsDefs.forKey('body-weight').plausibleRange('mass/kg'), { min: 0.2, max: 650 });
+    const glucose = model.itemsDefs.forKey('body-blood-glucose');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleRange(MMOL), { min: 0.5, max: 60 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleRange(MGDL), { min: 9, max: 1081 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.plausibleRange(), null, 'a variation item has no own eventType: pass one');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.plausibleRange('mass/kg'), null);
+  });
+
+  it('[PLAU-2] isPlausible is inclusive at both bounds, false outside or on a non-finite value', () => {
+    const glucose = load().itemsDefs.forKey('body-blood-glucose');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(0.5, MMOL), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(60, MMOL), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(0.49, MMOL), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(60.01, MMOL), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(9, MGDL), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(1081, MGDL), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(1081.5, MGDL), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(NaN, MMOL), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(glucose.isPlausible(Infinity, MMOL), false);
+    const weight = load().itemsDefs.forKey('body-weight');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(weight.isPlausible(650), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(weight.isPlausible(651), false);
+  });
+
+  it('[PLAU-3] plausibleEventTypes lists the units whose envelope holds the value, in declared order', () => {
+    const glucose = load().itemsDefs.forKey('body-blood-glucose');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleEventTypes(5.5), [MMOL]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleEventTypes(0.5), [MMOL]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleEventTypes(100), [MGDL]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleEventTypes(1081), [MGDL]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleEventTypes(30), [MMOL, MGDL]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleEventTypes(0.1), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleEventTypes(2000), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(glucose.plausibleEventTypes(NaN), []);
+  });
+
+  it('[PLAU-4] no envelope gives null (and [] for plausibleEventTypes)', () => {
+    const model = load();
+    const height = model.itemsDefs.forKey('body-height');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(height.plausibleRange(), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(height.isPlausible(170), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(height.plausibleEventTypes(170), []);
+    const ldl = model.itemsDefs.forKey('body-blood-ldl');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(ldl.plausibleRange(MMOL), null, 'a unit without an envelope');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(ldl.isPlausible(3, MMOL), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(ldl.plausibleRange(MGDL), { min: 5, max: 1000 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(ldl.plausibleEventTypes(100), [MGDL]);
+  });
+
+  it('[PLAU-5] a malformed entry reads as no envelope', () => {
+    const data = makeModel();
+    data.items['body-weight'].number = { plausible: { 'mass/kg': { min: 10 } } };
+    data.items['body-blood-ldl'].number = { plausible: { [MGDL]: { min: 1000, max: 5 } } };
+    const model = load(data);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forKey('body-weight').plausibleRange(), null);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forKey('body-blood-ldl').plausibleRange(MGDL), null);
+  });
+
+  it('[PLAU-6] the published pack: every item answers, consistently, without throwing', async function () {
+    this.timeout(10000);
+    await (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.initHDSModel)();
+    for (const item of (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_2__.getHDSModel)().itemsDefs.getAll()) {
+      for (const type of item.eventTypes) {
+        const range = item.plausibleRange(type);
+        if (range == null) {
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(item.isPlausible(1, type), null);
+          continue;
+        }
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(range.min <= range.max, `${item.key} ${type}: min <= max`);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(item.isPlausible(range.min, type), true);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(item.plausibleEventTypes(range.max).includes(type));
+      }
+    }
   });
 });
 
@@ -79757,24 +80074,26 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
 /* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
 /* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_81__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_82__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _plausibleRange_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./plausibleRange.test.js */ "./tests/plausibleRange.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_81__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_82__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_83__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
