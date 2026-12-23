@@ -74,8 +74,11 @@ export interface FormSpec {
   permissions: Permission[];
   /** Sections shown to the patient on the Tasks / Chat pages. */
   sections: AppTemplateSection[];
-  /** Optional feature gates (chat is independent — it's CMC-level). */
-  features?: { chat?: boolean };
+  /**
+   * Optional feature gates (chat is independent — it's CMC-level). `reach`: the data set is delegable with reach, its
+   * invites ask `accessType: 'app'` and `features.reach: true` (`cmcReach.inviteOptionsFor`, plan 133 E2).
+   */
+  features?: { chat?: boolean; reach?: boolean };
   /** Optional provision-new declarations (Plan 45 §2.9 mode-2). */
   customFields?: CustomFieldDeclaration[];
   /** Optional existing-stream-refs (Plan 45 §2.9 mode-3). */
@@ -447,7 +450,12 @@ export async function createInviteWithFormSpec (
     title?: localizableText;
     description?: localizableText;
     consent?: localizableText;
-    features?: { chat?: boolean; systemMessaging?: boolean };
+    /**
+     * `reach: true` (open-pryv.io rc.111+): the practice's connected systems may read through the grant once the
+     * patient accepts with reach too. Needs `accessType: 'app'`, else this throws (`cmcReach.inviteOptionsFor` gives
+     * both from a data set).
+     */
+    features?: { chat?: boolean; systemMessaging?: boolean; reach?: boolean };
     requesterMeta?: Record<string, any>;
     /**
      * Opt-in, recommended (APP-DESCRIPTION.md § The requester's profile, plan 147): point the invite at the
@@ -461,6 +469,9 @@ export async function createInviteWithFormSpec (
 ): Promise<{ inviteEventId: string; capabilityUrl: string; mode: string; expiresAt: number | null | undefined }> {
   if (params.expiresAt === null && params.mode !== 'open-link') {
     throw new Error('createInviteWithFormSpec: expiresAt null (no expiry) requires mode "open-link"');
+  }
+  if (params.features?.reach === true && params.accessType !== 'app') {
+    throw new Error('createInviteWithFormSpec: features.reach needs accessType "app" (a delegable grant)');
   }
   const requesterMeta: Record<string, any> = Object.assign(
     { displayName: params.displayName, appId: params.appCode },
