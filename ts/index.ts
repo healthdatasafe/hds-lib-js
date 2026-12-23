@@ -42,6 +42,7 @@ import * as cmcDocuments from './cmc/documents.ts';
 import * as cmcItemReminders from './cmc/itemReminders.ts';
 import * as cmcConversation from './cmc/conversation.ts';
 import * as cmcHandOver from './cmc/handOver.ts';
+import * as cmcReach from './cmc/reach.ts';
 import * as curation from './cmc/curation.ts';
 import * as correctionsHelpers from './HDSModel/corrections.ts';
 import * as correctionIds from './cmc/correctionIds.ts';
@@ -86,7 +87,8 @@ export type { Curation, CurationChange, CurationBadge, CurationReason, CurationF
 export { curation };
 export { PRYV_DEFAULT_TIMEOUTS, setPryvDefaultTimeouts, getPryvDefaultTimeouts };
 export type { PryvTimeouts };
-export { corrections, pryv, cmc, encryption, delegation, settings, HDSService, HDSModel, appTemplates, localizeText, localizeText as l, toolkit, logger, durationToSeconds, durationToLabel, formatDuration, cycleDayAt, eventDayNumber, cyclePhaseAt, shiftOf, shiftInCycle, coverlinesOf, temperatureRuleOf, isManualTemperatureRule, TEMPERATURE_RULES, computeReminders, eventToShortText, eventToShortTextWithOrigin, formatEventDate, compositeParts, LAB_RESULT_CODED, LAB_COMPARATORS, labComparatorOf, isExactLabValue, labNumberOf, labUnitText, labResultCodedText, labValueToFhir, labLoincOf, labSeriesKey, isValidLoincCode, checkLabResultCoded, labResultThemesOf, labResultThemeOf, codedStreamFor, codedStreamForTheme, NUTRITION_REGIMEN, checkNutritionRegimen, nutritionRegimenState, nutritionRegimenText, ENCOUNTER_VISIT, PROVIDER_PRACTITIONER, PROVIDER_ORGANIZATION, IDENTIFIER_SYSTEM_GLN, IDENTIFIER_SYSTEM_ZSR, IDENTIFIER_SYSTEM_URI, DOCUMENT_UNIQUE_ID_KEY, contentEventIds, withRelatedMirror, checkRelatedMirror, normalizeDocumentUniqueId, documentUniqueIdKey, GENETIC_VARIANT_CODED, geneticVariantText, IMMUNIZATION_CODED, immunizationText, MEDICATION_INTAKE_TYPES, MEDICATION_PRESCRIPTION_TYPES, medicationIntakeKind, isSkipped, isCodedDrug, ENTERABLE_ITEM_TYPES, MonitorScope, HDSSettings, SETTING_TYPES, HDSProfile, PROFILE_FIELDS, resolveAccountPreference, hasAccountPreference, saveLanguage, HDSModelConversions, HDSModelConverters, HDSModelPreferred, getPreferredInput, getPreferredDisplay, CERVICAL_FLUID_METHOD_KEY, CERVICAL_FLUID_METHOD_LEGACY_KEY, HDSModelAppStreams, EuclidianDistanceEngine, HDSLibError, extractOverloadAsDefinitions, cmcFormSpec, cmcAppScope, cmcConstants, cmcDataExport, cmcScope, cmcDocuments, cmcItemReminders, cmcConversation, cmcHandOver, cmcText, appDescription, researchEligibility, researchRelationship, readerQuota, readerSession };
+export { corrections, pryv, cmc, encryption, delegation, settings, HDSService, HDSModel, appTemplates, localizeText, localizeText as l, toolkit, logger, durationToSeconds, durationToLabel, formatDuration, cycleDayAt, eventDayNumber, cyclePhaseAt, shiftOf, shiftInCycle, coverlinesOf, temperatureRuleOf, isManualTemperatureRule, TEMPERATURE_RULES, computeReminders, eventToShortText, eventToShortTextWithOrigin, formatEventDate, compositeParts, LAB_RESULT_CODED, LAB_COMPARATORS, labComparatorOf, isExactLabValue, labNumberOf, labUnitText, labResultCodedText, labValueToFhir, labLoincOf, labSeriesKey, isValidLoincCode, checkLabResultCoded, labResultThemesOf, labResultThemeOf, codedStreamFor, codedStreamForTheme, NUTRITION_REGIMEN, checkNutritionRegimen, nutritionRegimenState, nutritionRegimenText, ENCOUNTER_VISIT, PROVIDER_PRACTITIONER, PROVIDER_ORGANIZATION, IDENTIFIER_SYSTEM_GLN, IDENTIFIER_SYSTEM_ZSR, IDENTIFIER_SYSTEM_URI, DOCUMENT_UNIQUE_ID_KEY, contentEventIds, withRelatedMirror, checkRelatedMirror, normalizeDocumentUniqueId, documentUniqueIdKey, GENETIC_VARIANT_CODED, geneticVariantText, IMMUNIZATION_CODED, immunizationText, MEDICATION_INTAKE_TYPES, MEDICATION_PRESCRIPTION_TYPES, medicationIntakeKind, isSkipped, isCodedDrug, ENTERABLE_ITEM_TYPES, MonitorScope, HDSSettings, SETTING_TYPES, HDSProfile, PROFILE_FIELDS, resolveAccountPreference, hasAccountPreference, saveLanguage, HDSModelConversions, HDSModelConverters, HDSModelPreferred, getPreferredInput, getPreferredDisplay, CERVICAL_FLUID_METHOD_KEY, CERVICAL_FLUID_METHOD_LEGACY_KEY, HDSModelAppStreams, EuclidianDistanceEngine, HDSLibError, extractOverloadAsDefinitions, cmcFormSpec, cmcAppScope, cmcConstants, cmcDataExport, cmcScope, cmcDocuments, cmcItemReminders, cmcConversation, cmcHandOver, cmcReach, cmcText, appDescription, researchEligibility, researchRelationship, readerQuota, readerSession };
+export type { ReachInviteOptions, AcceptWithReachOptions, AcceptWithReachResult, TurnReachOffResult, ReachTextKey } from './cmc/reach.ts';
 /** The Reader's quota state (plan 128 phase Q): what an app may offer now. */
 export type { QuotaState as ReaderQuotaState, QuotaStateName as ReaderQuotaStateName, QuotaWhat as ReaderQuotaWhat, QuotaScope as ReaderQuotaScope, ReaderIntake, FetchedQuota as FetchedReaderQuota } from './reader/quota.ts';
 /** The Reader session client (plan 128 phase S): the partner service, the session API, a draft as a conversation. */
@@ -244,6 +246,7 @@ const HDSLib = {
   cmcItemReminders,
   cmcConversation,
   cmcHandOver,
+  cmcReach,
   cmcText,
   appDescription,
   researchEligibility,

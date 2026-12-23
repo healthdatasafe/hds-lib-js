@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [2.142.0] - 2026-12-23
+
+### Added
+
+- **`cmcReach`, relationship reach (plan 133 E2, open-pryv.io rc.111+):** a data set delegable with reach
+  (`FormSpec.features.reach`, `dataSetOffersReach`, `withReachOption`, `inviteOptionsFor` → `accessType: 'app'` +
+  `features.reach: true`), `offerAsksReach(offer)`, `featuresHaveReach(features)`, `acceptInvite(conn, url, { ...,
+  reach })` (the accept trigger with `features.reach: true`, written by hds-lib until `@pryv/cmc` 3.30.0 carries it),
+  `turnReachOff(conn, collectorStreamId)` and `reachOffStreamId(appCode, slug)` (the patient's
+  `consent/scope-update-cmc` `features: { reach: false }`), and `REACH_TEXTS` / `reachText` for both sides' consent
+  wording (en, fr, es, it, pt-BR). Tests `[CRCH1]`-`[CRCH7]`, live `[CRCL1]` on demo.
+
+### Changed
+
+- `createInviteWithFormSpec` takes `features.reach` and throws when it comes without `accessType: 'app'`.
+
 ## [2.141.0] - 2026-12-23
 
 ### Changed
