@@ -101,6 +101,23 @@ describe('[CRCH] cmcReach: relationship reach (plan 133 E2)', function () {
     await assert.rejects(cmcReach.turnReachOff(failed, sid, { completionPollIntervalMs: 1 }), (e) => e.id === 'cmc-scope-update-feature-refused');
   });
 
+  it('[CRCH8] no wait, a trigger that never completes, and an accept without reach through cmc.acceptInvite', async () => {
+    const nowait = fakeConn({});
+    const r1 = await cmcReach.acceptInvite(nowait, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, waitForCompletion: false });
+    assert.deepEqual([r1.status, r1.reach, r1.acceptEventId], ['pending', true, 'ev1']);
+    const off = await cmcReach.turnReachOff(fakeConn({}), 'c', { waitForCompletion: false });
+    assert.deepEqual(off, { updateEventId: 'ev1', status: 'pending' });
+    const stuck = fakeConn({ status: 'pending' });
+    await assert.rejects(cmcReach.acceptInvite(stuck, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, completionTimeoutMs: 5, completionPollIntervalMs: 1 }),
+      (e) => e.id === cmc.errorIds.CAPABILITY_TIMEOUT);
+    // reach asked but the offer cannot be read (or does not ask it): the plain accept, no reach in the trigger
+    const plain = fakeConn({ status: 'completed', dataGrantAccessId: 'acc2' });
+    const r2 = await cmcReach.acceptInvite(plain, 'https://cap@x.invalid/', { scopeStreamId: 's', reach: true, completionPollIntervalMs: 1 });
+    assert.equal(r2.reach, false);
+    assert.equal(r2.dataGrantAccessId, 'acc2');
+    assert.equal(plain.writes[0].content.features.reach, undefined);
+  });
+
   it('[CRCH7] texts: every key in every language, the name filled in', () => {
     for (const [key, texts] of Object.entries(cmcReach.REACH_TEXTS)) {
       assert.deepEqual(Object.keys(texts).sort(), ['en', 'es', 'fr', 'it', 'pt-BR'], key);
