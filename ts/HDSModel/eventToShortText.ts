@@ -486,7 +486,7 @@ function formatWithItemDef (event: any, content: any, itemDef: any, model: any):
   if (typeof content === 'number') {
     const display = itemDef.data?.number?.display;
     const optionUnit = variationUnitLabel(event.type, itemDef);
-    if (display) return withComparator(event, formatNumberDisplay(event.type, content, display, displaySuffixOf(event.type, itemDef), model, optionUnit));
+    if (display) return withComparator(event, formatNumberDisplay(event.type, content, display, displaySuffixOf(event.type, itemDef, model), model, optionUnit));
     return withComparator(event, formatNumber(event.type, content, model, optionUnit));
   }
 
@@ -623,8 +623,8 @@ const FLOAT_NOISE_PRECISION = 12;
  * `suffix` in place of the eventType symbol (AMH `ng/mL` over `µg/L`, sperm concentration `10⁶/mL`
  * over `G/L`, HbA1c `0.057` → `5.7 %`). No unit-system conversion: the item states how it reads.
  *
- * Unit precedence: `suffix` (`display.suffix` when it names this event's unit, `displaySuffixOf`: not on an event in
- * another variation than the item's own eventType, hds-lib-js#224), then (unscaled only) the variation option label
+ * Unit precedence: `suffix` (`display.suffix` when it names this event's unit, `displaySuffixOf`: on a variation item
+ * only for the variation whose label or symbol it matches, hds-lib-js#224), then (unscaled only) the variation option label
  * `unitLabel`, then the eventType symbol. A scaled value (`multiplier` ≠ 1) without a suffix shows no unit: neither the
  * label nor the symbol names it.
  */

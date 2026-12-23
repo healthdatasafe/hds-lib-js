@@ -1,6 +1,7 @@
 import { assert } from './test-utils/deps-node.js';
 import { eventToShortText, labComparatorOf, isExactLabValue, labNumberOf, labUnitText, labValueToFhir, labLoincOf, labSeriesKey, isValidLoincCode, checkLabResultCoded, cmcFormSpec } from '../ts/index.ts';
 import { getModel, resetModel } from '../ts/HDSModel/HDSModelInitAndSingleton.ts';
+import { displaySuffixOf } from '../ts/HDSModel/labResults.ts';
 
 /**
  * Lab results (site-agents#22 #28, data-model 3.27.0): a printed limit (`hdsComparator` / `comparator`), coded
@@ -99,6 +100,38 @@ function makeModel () {
           }
         }
       },
+      'test-glucose-suffixed-lc': {
+        version: 'v1',
+        label: { en: 'Glucose (suffix, label spelled apart)' },
+        description: { en: 'A display suffix matching one option label up to case and spaces.' },
+        streamId: 'test-glucose-suffixed-lc',
+        type: 'number',
+        number: { display: { suffix: { en: 'mg/dL' } } },
+        variations: {
+          eventType: {
+            options: [
+              { value: 'concentration/mg-dl', label: { en: 'MG / dl' } },
+              { value: 'concentration/mmol-l', label: { en: 'mmol/L' } }
+            ]
+          }
+        }
+      },
+      'test-glucose-suffixed-none': {
+        version: 'v1',
+        label: { en: 'Glucose (suffix matching no variation)' },
+        description: { en: 'A display suffix that names none of the unit variations.' },
+        streamId: 'test-glucose-suffixed-none',
+        type: 'number',
+        number: { display: { suffix: { en: 'g/L' } } },
+        variations: {
+          eventType: {
+            options: [
+              { value: 'concentration/mg-dl', label: { en: 'mg/dL' } },
+              { value: 'concentration/mmol-l', label: { en: 'mmol/L' } }
+            ]
+          }
+        }
+      },
       'body-blood-coagulation-inr': {
         version: 'v1',
         label: { en: 'INR' },
@@ -140,6 +173,8 @@ function makeModel () {
       { id: 'old-ferritin', name: 'Old', parentId: null },
       { id: 'body-blood-serum-glucose-random', name: 'Glucose (random)', parentId: 'body-blood' },
       { id: 'test-glucose-suffixed', name: 'Glucose (suffixed)', parentId: 'body-blood' },
+      { id: 'test-glucose-suffixed-lc', name: 'Glucose (suffix, label spelled apart)', parentId: 'body-blood' },
+      { id: 'test-glucose-suffixed-none', name: 'Glucose (suffix matching no variation)', parentId: 'body-blood' },
       { id: 'body-blood-coagulation', name: 'Coagulation', parentId: 'body-blood' },
       { id: 'body-blood-coagulation-inr', name: 'INR', parentId: 'body-blood-coagulation' },
       { id: 'body-ratio-other', name: 'Another ratio', parentId: 'body' },
@@ -206,6 +241,38 @@ describe('[LABR] lab results', () => {
     assert.deepEqual(labValueToFhir(suffixed('concentration/mg-dl', 99)), { valueQuantity: { value: 99, unit: 'mg/dL' } });
     // an item without variations keeps its suffix (HbA1c `%`)
     assert.equal(eventToShortText({ streamIds: ['body-blood-hba1c'], type: 'ratio/proportion', content: 0.057 }), '5.7 %');
+  });
+
+  it('[LABR-SUFX2] on a variation item the suffix names the variation it matches, case and spaces ignored', () => {
+    const lc = (type, content) => ({ streamIds: ['test-glucose-suffixed-lc'], type, content });
+    // the suffix, not the label `MG / dl`: it matches the mg-dl option
+    assert.equal(eventToShortText(lc('concentration/mg-dl', 99)), '99 mg/dL');
+    assert.deepEqual(labValueToFhir(lc('concentration/mg-dl', 99)), { valueQuantity: { value: 99, unit: 'mg/dL' } });
+    assert.equal(eventToShortText(lc('concentration/mmol-l', 5.5)), '5.5 mmol/L');
+    assert.deepEqual(labValueToFhir(lc('concentration/mmol-l', 5.5)), { valueQuantity: { value: 5.5, unit: 'mmol/L' } });
+    // a suffix matching no variation is never shown on a variation item
+    const none = (type, content) => ({ streamIds: ['test-glucose-suffixed-none'], type, content });
+    assert.equal(eventToShortText(none('concentration/mg-dl', 99)), '99 mg/dL');
+    assert.equal(eventToShortText(none('concentration/mmol-l', 5.5)), '5.5 mmol/L');
+    assert.deepEqual(labValueToFhir(none('concentration/mg-dl', 99)), { valueQuantity: { value: 99, unit: 'mg/dL' } });
+    assert.deepEqual(labValueToFhir(none('concentration/mmol-l', 5.5)), { valueQuantity: { value: 5.5, unit: 'mmol/L' } });
+  });
+
+  it('[LABR-SUFX3] displaySuffixOf matches a variation by its eventType symbol too', () => {
+    const symbolModel = {
+      eventTypes: { getEventTypeSymbol: (t) => ({ 'mass/kg': 'kg', 'mass/lb': 'lb' })[t] || null }
+    };
+    const itemDef = {
+      data: {
+        number: { display: { suffix: { en: ' KG ' } } },
+        variations: { eventType: { options: [{ value: 'mass/kg', label: { en: 'Kilos' } }, { value: 'mass/lb', label: { en: 'Lbs' } }] } }
+      }
+    };
+    assert.equal(displaySuffixOf('mass/kg', itemDef, symbolModel), ' KG ');
+    assert.equal(displaySuffixOf('mass/lb', itemDef, symbolModel), null);
+    assert.equal(displaySuffixOf('mass/kg', itemDef), null, 'no model: no symbol to match, label `Kilos` does not');
+    assert.equal(displaySuffixOf('mass/g', itemDef, symbolModel), null, 'not a declared variation');
+    assert.equal(displaySuffixOf('anything', { data: { eventType: 'x/y', number: { display: { suffix: 'u' } } } }), 'u', 'no variations: always');
   });
 
   // data-model 3.33.0: INR is a number item on ratio/generic, its content `{ value, relativeTo: 1 }`
@@ -337,7 +404,7 @@ describe('[LABR] lab results', () => {
     assert.equal(coded.isImported, true);
     assert.equal(coded.isEnterable, false);
     assert.equal(model.itemsDefs.forKey('body-blood-serum-ferritin').isImported, false);
-    assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
+    assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'test-glucose-suffixed-lc', 'test-glucose-suffixed-none', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
     assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood-coded'], type: 'lab-result/coded-v1' }).key, 'body-blood-coded');
     assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood'], type: 'lab-result/coded-v1' }, false), null);
     assert.deepEqual(cmcFormSpec.validateFormSpecItemKeys({ sections: [{ key: 's', itemKeys: ['body-blood-coded'] }] }, model), []);

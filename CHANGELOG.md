@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+## [2.140.0] - 2026-12-23
+
+### Added
+
+- **Plausibility envelopes on number items (data-model `number.plausible`, site-agents#94):**
+  `HDSItemDef.plausibleRange(eventType?)` (`{ min, max }`, bounds included, on the stored scale; default the item's
+  own eventType, a variation item needs one passed), `isPlausible(value, eventType?)` (null without an envelope) and
+  `plausibleEventTypes(value)` (the eventTypes whose envelope holds the value, declared order). Advisory only: a
+  consumer may pre-select a unit when exactly one eventType matches, never assign it silently. Type `PlausibleRange`
+  exported. Every item answers "no envelope" (null / `[]`) on a pack without the field (model 4.95.x today). Doc in
+  `docs/hds-model.md`; tests `[PLAU]` in `tests/plausibleRange.test.js`.
+
+### Fixed
+
+- **`eventToShortText` / `labValueToFhir`: a `number.display.suffix` on a variation item names the unit of the
+  variation it matches** (hds-lib-js#224 follow-up). 2.139.1 kept the suffix for "the item's own eventType" only, but a
+  variation item has none (the model refuses `eventType` beside `variations.eventType`), so the suffix never showed on
+  any variation item. Now `displaySuffixOf(eventType, itemDef, model?)` keeps it for an event whose option label or
+  eventType symbol equals the localized suffix (case and whitespace ignored): a `mg/dL` suffix reads `99 mg/dL` on a
+  `concentration/mg-dl` event and `5.5 mmol/L` on a `concentration/mmol-l` one, in the short text and in FHIR
+  `valueQuantity.unit`. A suffix matching no variation is never shown on a variation item; an item without variations
+  keeps its suffix always. No published item has a suffix and variations today. Tests `[LABR-SUFX2]`, `[LABR-SUFX3]`
+  in `tests/labResults.test.js`.
+
+### Changed
+
+- **`HDSModelOverload`: an existing item's `number` block is immutable** (it holds `display` and the advisory
+  `plausible` envelopes, both model-owned). An identical restatement now loads; a divergent one is refused as
+  `cannot override immutable field "number"` (before: `unknown overlay field "number"`, whatever the value). Test
+  `[OVBP]`.
+
 ## [2.139.1] - 2026-12-22
 
 ### Fixed

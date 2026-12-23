@@ -93,9 +93,11 @@ person's date format, a medication's drug and intake, a convertible observation 
 
 The unit of a number, first match wins:
 
-1. the item's `number.display.suffix`, when it names the event's unit: on an item with `variations.eventType` only
-   for an event in the item's own `eventType`, so a value in another variation never reads with the suffix's unit
-   (`5.5 mmol/L`, not `5.5 mg/dL`; `labValueToFhir` follows the same rule);
+1. the item's `number.display.suffix`, when it names the event's unit: always on an item without variations; on an
+   item with `variations.eventType` only for an event in a variation whose option label or eventType symbol the
+   suffix matches (case and whitespace ignored), so a value in another variation never reads with the suffix's unit
+   (`99 mg/dL` but `5.5 mmol/L`, not `5.5 mg/dL`), and a suffix that matches no variation is never shown there
+   (`labValueToFhir` follows the same rule);
 2. for an unscaled value (no `number.display.multiplier`, or 1), the label of the item's `variations.eventType` option
    for the event's type, **`concentration/*` types only**: AMH on `concentration/ug-l` reads `2.1 ng/mL` (not
    `µg/L`), prolactin on `concentration/uiu-ml` `250 mIU/L` (not `μIU/mL`). Other variation labels are form words

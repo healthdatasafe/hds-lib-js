@@ -243,6 +243,15 @@ describe('[OVRX] HDSModel overload', () => {
         /cannot override immutable field "unitConversions"/
       );
     });
+    it('[OVBP] treats an existing item\'s number block (display, plausible) as immutable (site-agents#94)', () => {
+      const m = makeBaseModel();
+      m.items['body-weight'].number = { plausible: { 'mass/kg': { min: 0.2, max: 650 } } };
+      validateOverload(m, { items: { 'body-weight': { number: structuredClone(m.items['body-weight'].number) } } });
+      assert.throws(
+        () => validateOverload(m, { items: { 'body-weight': { number: { plausible: { 'mass/kg': { min: 1, max: 300 } } } } } }),
+        /cannot override immutable field "number"/
+      );
+    });
     it('[OVBJ] rejects setting or changing role on an existing stream (site-agents#34)', () => {
       const m = makeBaseModel();
       assert.throws(

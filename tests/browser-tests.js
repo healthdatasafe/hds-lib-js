@@ -75,6 +75,7 @@ import './vocabularies.test.js';
 import './modelLoadRetry.test.js';
 import './MonitorScope.test.js';
 import './permissionLabels.test.js';
+import './plausibleRange.test.js';
 import './preferred.test.js';
 import './questionnaire.test.js';
 import './reminders.test.js';
