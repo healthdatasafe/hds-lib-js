@@ -10,6 +10,16 @@ export interface ReminderConfig {
   importance?: 'may' | 'should' | 'must';
 }
 
+/**
+ * A plausibility envelope for one eventType of a number item (data-model `number.plausible[eventType]`,
+ * site-agents#94): the physiologically possible values, inclusive, on the stored scale (before any
+ * `number.display.multiplier`). Advisory only: a value outside it is suspicious, never invalid.
+ */
+export interface PlausibleRange {
+  min: number;
+  max: number;
+}
+
 /** Item types a form renders (data-model `entryType` + the structured types). Anything else is never offered. */
 export const ENTERABLE_ITEM_TYPES: readonly string[] = [
   'number', 'text', 'select', 'checkbox', 'date', 'picture',
@@ -102,6 +112,44 @@ export class HDSItemDef {
 
   get reminder (): ReminderConfig | null {
     return this.#data.reminder || null;
+  }
+
+  /**
+   * The plausibility envelope for `eventType` (data-model `number.plausible`, site-agents#94): `{ min, max }`,
+   * inclusive, on the stored scale (no `number.display.multiplier`). Defaults to the item's own `eventType`; a
+   * variation item has none, so it needs `eventType` passed (no unit is guessed). Null when the item declares no envelope for it (every item
+   * of a pack older than the field, an eventType the item does not declare, a malformed entry). Advisory only.
+   */
+  plausibleRange (eventType?: string): PlausibleRange | null {
+    const type = eventType ?? this.#data.eventType;
+    if (typeof type !== 'string') return null;
+    const entry = this.#data.number?.plausible?.[type];
+    if (entry == null || !Number.isFinite(entry.min) || !Number.isFinite(entry.max) || entry.min > entry.max) return null;
+    return { min: entry.min, max: entry.max };
+  }
+
+  /**
+   * Whether `value` lies inside the plausibility envelope of `eventType` (default: the item's own), bounds included.
+   * Null when there is no envelope (see {@link plausibleRange}); false for a non-finite value. Advisory: never refuse
+   * or drop a value on this answer.
+   */
+  isPlausible (value: number, eventType?: string): boolean | null {
+    const range = this.plausibleRange(eventType);
+    if (range == null) return null;
+    return Number.isFinite(value) && value >= range.min && value <= range.max;
+  }
+
+  /**
+   * The eventTypes of this item, in declared order, whose plausibility envelope contains `value` (bounds included);
+   * eventTypes without an envelope are left out, so an item without any gives `[]`.
+   *
+   * For a number read without its unit, a consumer may PRE-SELECT the unit when exactly one eventType matches, for
+   * the person to confirm. Never assign a unit silently from this answer: envelopes of different units can overlap,
+   * and a value inside one is plausible, not proven to be in that unit.
+   */
+  plausibleEventTypes (value: number): string[] {
+    if (!Number.isFinite(value)) return [];
+    return this.eventTypes.filter((type) => this.isPlausible(value, type) === true);
   }
 
   /** label Localized */

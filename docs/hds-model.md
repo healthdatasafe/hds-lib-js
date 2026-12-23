@@ -106,6 +106,30 @@ itemDef.key; // "body-weight"
 | `repeatable` | `string` | How many times item can be collected (default: `"unlimited"`) |
 | `reminder` | `ReminderConfig \| null` | Reminder configuration |
 
+### HDSItemDef plausibility envelopes
+
+A number item may declare, per unit, the physiologically possible values (data-model `number.plausible`,
+site-agents#94): `{ min, max }`, bounds included, on the stored scale (before any `number.display.multiplier`).
+They are **advisory**: a value outside is suspicious, never invalid, so never refuse or drop it on this answer. Every
+method answers "no envelope" for an item (or a unit) without one, which is every item of a pack older than the field.
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `plausibleRange(eventType?)` | `PlausibleRange \| null` | `{ min, max }` for that eventType; default the item's own `eventType` (a variation item has none: pass one). Null without an envelope. |
+| `isPlausible(value, eventType?)` | `boolean \| null` | Whether `value` lies inside that envelope; null without one, false for a non-finite value. |
+| `plausibleEventTypes(value)` | `string[]` | The item's eventTypes (declared order) whose envelope holds `value`; `[]` when none. |
+
+```javascript
+const glucose = model.itemsDefs.forKey('body-blood-serum-glucose-random');
+glucose.plausibleRange('concentration/mmol-l'); // { min, max } or null
+glucose.isPlausible(5.5, 'concentration/mmol-l'); // true | false | null
+glucose.plausibleEventTypes(100); // e.g. ['concentration/mg-dl']
+```
+
+`plausibleEventTypes` is for a number read without its unit: when exactly one eventType matches, a form may
+**pre-select** that unit for the person to confirm. Never assign the unit silently from it: envelopes of different
+units can overlap, and a value inside one is plausible, not proven to be in that unit.
+
 ### HDSItemDef.eventTemplate()
 
 Returns a template for creating events for this item.

@@ -18,7 +18,8 @@ import { HDSLibError } from '../errors.ts';
  *    (tree structure and context markers are frozen)
  *  - change `type` or json-schema of an existing eventType
  *  - change `type`, `streamId`, `eventType` (or variations / options /
- *    composite / datasource / converter-engine / unitConversions) of an existing itemDef
+ *    composite / datasource / converter-engine / unitConversions / number) of an existing itemDef
+ *    (`number` holds `display` and the advisory `plausible` envelopes: model-owned, an app does not retune them)
  *  - change `type` or `eventType` of an existing setting
  *  - change `endpoint` / `queryParam` / `resultKey` of an existing datasource
  *
@@ -43,7 +44,7 @@ const ITEM_MUTABLE_FIELDS = new Set(['label', 'description', 'repeatable', 'remi
 /** Fields on an existing itemDef that an overload must NOT change. */
 const ITEM_IMMUTABLE_FIELDS = new Set([
   'type', 'streamId', 'eventType', 'variations', 'options', 'composite', 'datasource', 'converter-engine',
-  'unitConversions'
+  'unitConversions', 'number'
 ]);
 
 /** Fields on an existing stream that an overload must NOT change (`parentId` is checked on its own). */

@@ -172,7 +172,7 @@ export function labValueToFhir (event: LabEventLike, model: any = getModel()): L
   const multiplier: number = typeof display?.multiplier === 'number' ? display.multiplier : 1;
   const q: LabFhirValue['valueQuantity'] = { value: Number((value * multiplier).toPrecision(12)) };
   if (comparator) q.comparator = comparator;
-  const suffix = displaySuffixOf(event.type, itemDef);
+  const suffix = displaySuffixOf(event.type, itemDef, model);
   const unit = suffix || (multiplier === 1 ? itemUnitLabel(event, itemDef, model) : null);
   if (unit) q.unit = unit;
   return { valueQuantity: q };
@@ -180,16 +180,33 @@ export function labValueToFhir (event: LabEventLike, model: any = getModel()): L
 
 /**
  * The item's `number.display.suffix`, localized, when it names the unit of an event of `eventType`; else null
- * (hds-lib-js#224). The suffix names the unit of one eventType: on an item with `variations.eventType` it applies only
- * to an event in the item's own `eventType`, so a value in another variation (`mmol/L` beside a `mg/dL` suffix) reads
- * with that variation's unit, as on an item without a display.
+ * (hds-lib-js#224). An item without `variations.eventType` keeps its suffix always. On a variation item (which has no
+ * own `eventType`) the suffix names the unit of the variations it matches only: the event's option label or its
+ * eventType symbol, compared ignoring case and whitespace (`mg/dL` matches a `mg/dl` label). An event in any other
+ * variation (`mmol/L` beside a `mg/dL` suffix) reads with that variation's unit, as on an item without a display; a
+ * suffix that matches no variation is never shown on a variation item.
  */
-export function displaySuffixOf (eventType: string | undefined, itemDef: any): string | null {
+export function displaySuffixOf (eventType: string | undefined, itemDef: any, model: any = null): string | null {
   const data = itemDef?.data;
   const suffix = data?.number?.display?.suffix;
   if (!suffix) return null;
-  if (data.variations?.eventType != null && eventType !== data.eventType) return null;
-  return localizeText(suffix) || null;
+  const text = localizeText(suffix) || null;
+  if (text == null || data.variations?.eventType == null) return text;
+  const option = data.variations.eventType.options?.find((o: any) => o?.value === eventType);
+  if (option == null) return null;
+  const key = unitKey(text);
+  const label = option.label == null ? null : (typeof option.label === 'string' ? option.label : localizeText(option.label));
+  if (label && unitKey(label) === key) return text;
+  let symbol: string | null = null;
+  try {
+    symbol = model?.eventTypes?.getEventTypeSymbol(eventType) || null;
+  } catch { /* a model without extras: no symbol */ }
+  return symbol && unitKey(symbol) === key ? text : null;
+}
+
+/** A unit text compared ignoring case and whitespace (`mg / dL` = `mg/dl`). */
+function unitKey (unit: string): string {
+  return unit.replace(/\s+/g, '').toLowerCase();
 }
 
 /**
