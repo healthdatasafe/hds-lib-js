@@ -553,6 +553,40 @@ const res = await cmcScope.acceptDataSetUpdate(connection, note, acceptEventId);
 out in order), `delivery-failed` or `delivery-pending` (with `scopeRequestEventId`). An unanswered request carrying a
 data set is `superseded` once a later one carries a data set, answered or not.
 
+### Relationship reach (delegable data sets)
+
+A data set can let the practice's connected systems and apps (a FHIR backend client, an EHR app it authorized) read
+through the patient's grant: CMC's `reach` feature (open-pryv.io 2.0.0-rc.111+, CMC README § "Relationship reach").
+The invite asks a delegable grant (`accessType: 'app'`) and `features.reach: true`; the patient accepts with
+`features.reach: true` too, on a separate line she can untick, and may turn it off later without ending the
+relationship. Only a new accept turns it on again. A scope update cannot change the access type, so a patient
+connected before the option needs an updated invitation (a new relationship, the old one ended once it is accepted).
+
+```javascript
+import { cmc, cmcFormSpec, cmcReach } from 'hds-lib';
+
+// Practice side: the data-set option, then the invite options it gives
+const formSpec = cmcReach.withReachOption(spec, true);    // features.reach = true
+await cmcFormSpec.createInviteWithFormSpec(connection, {
+  ...params, formSpec, ...cmcReach.inviteOptionsFor(formSpec) // { accessType: 'app', features: { chat, reach: true } }
+});
+cmcReach.featuresHaveReach(arrival.features);              // the accepted relationship has reach
+
+// Patient side: the line is shown when cmcReach.offerAsksReach(offer); her choice is `reach`
+const res = await cmcReach.acceptInvite(connection, capabilityUrl, { scopeStreamId, accessName, reach: true, offer });
+// later: reach off on the relationship's collectors stream (personal token)
+await cmcReach.turnReachOff(connection, cmcReach.reachOffStreamId(requesterAppCode, counterpartySlug));
+```
+
+- `acceptInvite` takes `cmc.acceptInvite`'s options and returns its result plus `reach`. `@pryv/cmc` 3.29.0 drops
+  `reach` from the accept trigger, so with reach it writes the trigger itself (same checks: a used or withdrawn link
+  writes nothing, a failed trigger throws `CmcError`); it is the one place to switch to `@pryv/cmc` 3.30.0's
+  `opts.features.reach`. Without reach, or on an offer that does not ask it, it calls `cmc.acceptInvite`.
+- `createInviteWithFormSpec` throws on `features.reach` without `accessType: 'app'`.
+- `REACH_TEXTS` / `reachText(key, { name, locale })` hold both sides' wording in en, fr, es, it, pt-BR: `acceptLine`,
+  `acceptHint`, `statusOn`, `statusOff`, `stopAction`, `stopConfirm`, `updateLine` (patient); `dataSetOption`,
+  `dataSetOptionHelp`, `patientReachOn`, `reinviteAction`, `reinviteHelp`, `updatePending` (practice).
+
 ### Documents in a conversation
 
 `cmcDocuments` shares one document with one contact, takes it back, and lets a contact send documents (data-model

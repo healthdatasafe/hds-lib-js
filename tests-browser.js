@@ -36533,6 +36533,9 @@ async function createInviteWithFormSpec(connection, params) {
     if (params.expiresAt === null && params.mode !== 'open-link') {
         throw new Error('createInviteWithFormSpec: expiresAt null (no expiry) requires mode "open-link"');
     }
+    if (params.features?.reach === true && params.accessType !== 'app') {
+        throw new Error('createInviteWithFormSpec: features.reach needs accessType "app" (a delegable grant)');
+    }
     const requesterMeta = Object.assign({ displayName: params.displayName, appId: params.appCode }, params.requesterMeta ?? {});
     if (params.shareProfile) {
         const apiEndpoint = typeof params.shareProfile === 'string'
@@ -37582,6 +37585,344 @@ const TEXT = {
     fr: { title: 'Rappel', body: 'Votre contact vous demande de compléter une saisie.' },
     es: { title: 'Recordatorio', body: 'Su contacto le pide que complete un registro.' }
 };
+
+
+/***/ },
+
+/***/ "./ts/cmc/reach.ts"
+/*!*************************!*\
+  !*** ./ts/cmc/reach.ts ***!
+  \*************************/
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+/**
+ * Relationship reach (plan 133 Part E2, open-pryv.io 2.0.0-rc.111+, CMC README § "Relationship reach").
+ *
+ * A practice's data set can be **delegable with reach**: the invite asks `accessType: 'app'` (the grant is delegable)
+ * and `features.reach: true`. When the patient accepts with `features.reach: true` too, the practice's connected
+ * systems and apps (a FHIR backend client, an EHR app it authorized) may obtain short-lived, read-only accesses on her
+ * account through the grant, each named on her access list. She can turn it off later without ending the relationship
+ * (a `consent/scope-update-cmc` carrying `features: { reach: false }`); only a new accept turns it on again.
+ *
+ * This module holds every HDS piece of it: the data-set option, the invite options it gives, the offer check, the
+ * accept with reach, the patient's reach off, and the texts both sides show.
+ */
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.REACH_TEXTS = exports.REACH_ACCESS_TYPE = exports.REACH_FEATURE = void 0;
+exports.dataSetOffersReach = dataSetOffersReach;
+exports.withReachOption = withReachOption;
+exports.inviteOptionsFor = inviteOptionsFor;
+exports.offerAsksReach = offerAsksReach;
+exports.featuresHaveReach = featuresHaveReach;
+exports.acceptInvite = acceptInvite;
+exports.reachOffStreamId = reachOffStreamId;
+exports.turnReachOff = turnReachOff;
+exports.reachText = reachText;
+const patchedPryv_ts_1 = __webpack_require__(/*! ../patchedPryv.js */ "./ts/patchedPryv.ts");
+const localizeText_ts_1 = __webpack_require__(/*! ../localizeText.js */ "./ts/localizeText.ts");
+/** The CMC relationship feature. */
+exports.REACH_FEATURE = 'reach';
+/** The access type a reach invite asks: a delegable grant. */
+exports.REACH_ACCESS_TYPE = 'app';
+/** Event type of the accept trigger and of the patient's scope update. */
+const ET_ACCEPT = 'consent/accept-cmc';
+const ET_SCOPE_UPDATE = 'consent/scope-update-cmc';
+// ---------------------------------------------------------------------------------------------------------------------
+// Data set (practice side)
+// ---------------------------------------------------------------------------------------------------------------------
+/** Whether a data set is delegable with reach (`formSpec.features.reach`). */
+function dataSetOffersReach(formSpec) {
+    return formSpec?.features?.reach === true;
+}
+/** The data set with the reach option set or removed (a copy; `features` dropped when it ends up empty). */
+function withReachOption(formSpec, on) {
+    const features = { ...(formSpec.features ?? {}) };
+    if (on)
+        features.reach = true;
+    else
+        delete features.reach;
+    const out = { ...formSpec };
+    if (Object.keys(features).length > 0)
+        out.features = features;
+    else
+        delete out.features;
+    return out;
+}
+/**
+ * The invite options of a data set: `chat` always explicit (the patient app does not guess from an absent field), and
+ * on a data set with reach a delegable grant with `features.reach: true`. Never delegable otherwise (V2: only a data
+ * set the practice made delegable).
+ */
+function inviteOptionsFor(formSpec) {
+    const options = { features: { chat: !!formSpec?.features?.chat } };
+    if (dataSetOffersReach(formSpec)) {
+        options.accessType = exports.REACH_ACCESS_TYPE;
+        options.features.reach = true;
+    }
+    return options;
+}
+/** Whether an offer asks reach: a delegable invite (`accessType: 'app'`) with `features.reach: true`. */
+function offerAsksReach(offer) {
+    if (offer == null)
+        return false;
+    const accessType = offer.request?.accessType ?? offer.accessType;
+    const features = (offer.request?.features ?? offer.features);
+    return accessType === exports.REACH_ACCESS_TYPE && features?.reach === true;
+}
+/**
+ * Whether a relationship has reach on, from its resolved features: a grant's `clientData.cmc.features`, the accept
+ * trigger's or the inbox arrival's `features`. Absent is off.
+ */
+function featuresHaveReach(features) {
+    return features?.reach === true;
+}
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+/** Poll a trigger until the core marks it `completed` or `failed`; the last content read on timeout. */
+async function pollTrigger(conn, eventId, timeoutMs, intervalMs) {
+    const deadline = Date.now() + timeoutMs;
+    let content = null;
+    for (;;) {
+        try {
+            const ev = await conn.apiOne('events.getOne', { id: eventId }, 'event');
+            content = ev?.content ?? content;
+        }
+        catch {
+            // keep the last read; the core may not have stored it yet
+        }
+        if (content?.status === 'completed' || content?.status === 'failed')
+            return content;
+        if (Date.now() >= deadline)
+            return content;
+        await sleep(intervalMs);
+    }
+}
+/**
+ * Accept an invite, with reach when the offer asks it and the patient left it on. Same options and result as
+ * `cmc.acceptInvite`, plus `reach`.
+ *
+ * `@pryv/cmc` 3.29.0's `acceptInvite` writes only `chat` / `systemMessaging` in the accept trigger, so with reach this
+ * writes the trigger itself, the way `acceptInvite` does (offer read first, consumed or withdrawn link refused before
+ * anything is written, `features` resolved from the offer, completion polled, a failed trigger thrown as `CmcError`).
+ * Swap to `cmc.acceptInvite(conn, url, { ...opts, features: { reach: true } })` once `@pryv/cmc` 3.30.0 ships its
+ * `opts.features.reach`: this function is the only place to change.
+ */
+async function acceptInvite(conn, capabilityUrl, opts) {
+    const { reach: wanted, offer: givenOffer, pryv: pryvMod, ...cmcOpts } = opts;
+    if (!cmcOpts.scopeStreamId)
+        throw new Error('cmcReach.acceptInvite: opts.scopeStreamId is required');
+    let offer = givenOffer ?? null;
+    if (wanted === true && offer == null) {
+        try {
+            offer = await patchedPryv_ts_1.cmc.readOffer(capabilityUrl, pryvMod ? { pryv: pryvMod } : undefined);
+        }
+        catch {
+            offer = null;
+        }
+    }
+    if (wanted !== true || !offerAsksReach(offer)) {
+        const res = await patchedPryv_ts_1.cmc.acceptInvite(conn, capabilityUrl, cmcOpts);
+        return { ...res, reach: false };
+    }
+    // offer is set and asks reach from here
+    const o = offer;
+    if (o.capabilityState === 'consumed') {
+        throw new patchedPryv_ts_1.cmc.CmcError('CMC accept refused: the capability was already accepted', patchedPryv_ts_1.cmc.errorIds.CAPABILITY_CONSUMED);
+    }
+    if (o.capabilityState === 'invalidated') {
+        throw new patchedPryv_ts_1.cmc.CmcError('CMC accept refused: the capability was withdrawn by the requester', patchedPryv_ts_1.cmc.errorIds.CAPABILITY_INVALIDATED);
+    }
+    const offerFeatures = (o.features ?? {});
+    const features = {
+        chat: offerFeatures.chat !== false,
+        systemMessaging: offerFeatures.systemMessaging !== false,
+        reach: true
+    };
+    const content = { capabilityUrl, features };
+    if (cmcOpts.accessName)
+        content.accessName = cmcOpts.accessName;
+    if (cmcOpts.grantedPermissions != null)
+        content.grantedPermissions = cmcOpts.grantedPermissions;
+    const event = await conn.apiOne('events.create', { streamIds: [cmcOpts.scopeStreamId], type: ET_ACCEPT, content }, 'event');
+    const counterparty = {
+        username: o.requester?.username ?? null,
+        host: o.requester?.host ?? null,
+        displayName: o.requester?.displayName
+    };
+    if (cmcOpts.waitForCompletion === false) {
+        return {
+            acceptEventId: event.id,
+            dataGrantAccessId: event?.content?.dataGrantAccessId ?? null,
+            counterparty,
+            features: o.features ?? {},
+            status: event?.content?.status ?? 'pending',
+            reach: true
+        };
+    }
+    const fc = await pollTrigger(conn, event.id, cmcOpts.completionTimeoutMs ?? 10000, cmcOpts.completionPollIntervalMs ?? 200) ?? {};
+    if (fc.status === 'failed') {
+        const reason = fc.failure?.reason ?? 'cmc-handler-threw';
+        throw new patchedPryv_ts_1.cmc.CmcError('CMC accept failed: ' + reason, reason, fc.failure);
+    }
+    if (fc.status !== 'completed') {
+        throw new patchedPryv_ts_1.cmc.CmcError('CMC accept did not complete in time', patchedPryv_ts_1.cmc.errorIds.CAPABILITY_TIMEOUT, fc);
+    }
+    return {
+        acceptEventId: event.id,
+        dataGrantAccessId: fc.dataGrantAccessId ?? null,
+        counterparty,
+        features: (o.features ?? fc.features ?? {}),
+        reach: true
+    };
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// Reach off (patient side)
+// ---------------------------------------------------------------------------------------------------------------------
+/**
+ * The stream the patient writes her reach off on: the relationship's collectors stream on her account, under the
+ * requester's app code (`:_cmc:apps:<requester appCode>:collectors:<counterparty slug>`).
+ */
+function reachOffStreamId(requesterAppCode, counterpartySlug) {
+    return patchedPryv_ts_1.cmc.collectorStreamUnder(patchedPryv_ts_1.cmc.appScope(requesterAppCode), counterpartySlug);
+}
+/**
+ * Turn reach off on a relationship, keeping the relationship: a `consent/scope-update-cmc` carrying
+ * `features: { reach: false }` on its collectors stream ({@link reachOffStreamId}); her core deletes the reach accesses
+ * of the grant first. Needs her personal token. Only a new invitation turns it on again. Throws `CmcError` when the
+ * core marks the update failed (`err.id` its reason).
+ */
+async function turnReachOff(conn, collectorStreamId, opts = {}) {
+    const event = await conn.apiOne('events.create', {
+        streamIds: [collectorStreamId],
+        type: ET_SCOPE_UPDATE,
+        content: { features: { reach: false } }
+    }, 'event');
+    if (opts.waitForCompletion === false)
+        return { updateEventId: event.id, status: event?.content?.status ?? 'pending' };
+    const fc = await pollTrigger(conn, event.id, opts.completionTimeoutMs ?? 20000, opts.completionPollIntervalMs ?? 200) ?? {};
+    if (fc.status === 'failed') {
+        const reason = fc.failure?.reason ?? 'cmc-handler-threw';
+        throw new patchedPryv_ts_1.cmc.CmcError('CMC reach off failed: ' + reason, reason, fc.failure);
+    }
+    return { updateEventId: event.id, status: fc.status ?? 'pending' };
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// Texts
+// ---------------------------------------------------------------------------------------------------------------------
+/** The texts of reach, shown by the patient's apps and the practice's dashboard. `{name}`: the practice's name. */
+exports.REACH_TEXTS = {
+    /** Patient, at accept: the separate line (a checkbox, on by default when offered). */
+    acceptLine: {
+        en: 'Connected systems and apps of {name} may read this data',
+        fr: 'Les systèmes et applications connectés de {name} peuvent lire ces données',
+        es: 'Los sistemas y aplicaciones conectados de {name} pueden leer estos datos',
+        it: 'I sistemi e le app collegati di {name} possono leggere questi dati',
+        'pt-BR': 'Os sistemas e aplicativos conectados de {name} podem ler estes dados'
+    },
+    /** Patient, at accept: under the line. */
+    acceptHint: {
+        en: 'For example the practice\'s medical records system. Each one is listed on your account. You can turn this off later without ending the connection.',
+        fr: 'Par exemple le dossier médical du cabinet. Chacun est indiqué sur votre compte. Vous pourrez le désactiver plus tard sans mettre fin à la connexion.',
+        es: 'Por ejemplo, el sistema de historias clínicas de la consulta. Cada uno aparece en su cuenta. Puede desactivarlo más tarde sin poner fin a la conexión.',
+        it: 'Ad esempio la cartella clinica dello studio. Ognuno è indicato sul suo account. Potrà disattivarlo più tardi senza terminare la connessione.',
+        'pt-BR': 'Por exemplo, o prontuário eletrônico do consultório. Cada um aparece na sua conta. Você pode desativar isso depois sem encerrar a conexão.'
+    },
+    /** Patient, on the relationship: reach on. */
+    statusOn: {
+        en: 'Connected systems and apps of {name} may read',
+        fr: 'Les systèmes et applications connectés de {name} peuvent lire',
+        es: 'Los sistemas y aplicaciones conectados de {name} pueden leer',
+        it: 'I sistemi e le app collegati di {name} possono leggere',
+        'pt-BR': 'Os sistemas e aplicativos conectados de {name} podem ler'
+    },
+    /** Patient, on the relationship: reach off. */
+    statusOff: {
+        en: 'Connected systems and apps of {name}: off',
+        fr: 'Systèmes et applications connectés de {name} : désactivé',
+        es: 'Sistemas y aplicaciones conectados de {name}: desactivado',
+        it: 'Sistemi e app collegati di {name}: disattivato',
+        'pt-BR': 'Sistemas e aplicativos conectados de {name}: desativado'
+    },
+    /** Patient: the action that turns reach off. */
+    stopAction: {
+        en: 'Stop connected systems of {name} reading',
+        fr: 'Empêcher les systèmes connectés de {name} de lire',
+        es: 'Impedir que los sistemas conectados de {name} lean',
+        it: 'Impedire ai sistemi collegati di {name} di leggere',
+        'pt-BR': 'Impedir que os sistemas conectados de {name} leiam'
+    },
+    /** Patient: confirmation of the action. */
+    stopConfirm: {
+        en: 'They lose access at once. The connection with {name} stays. Only a new invitation from {name} can turn this on again.',
+        fr: 'Ils perdent l\'accès immédiatement. La connexion avec {name} reste. Seule une nouvelle invitation de {name} pourra le réactiver.',
+        es: 'Pierden el acceso de inmediato. La conexión con {name} se mantiene. Solo una nueva invitación de {name} puede volver a activarlo.',
+        it: 'Perdono l\'accesso subito. La connessione con {name} resta. Solo un nuovo invito di {name} può riattivarlo.',
+        'pt-BR': 'Eles perdem o acesso na hora. A conexão com {name} continua. Só um novo convite de {name} pode reativar isso.'
+    },
+    /** Patient: an invitation that updates an existing connection (re-invite). */
+    updateLine: {
+        en: 'This invitation updates your connection with {name}. Your current connection ends once you accept it.',
+        fr: 'Cette invitation met à jour votre connexion avec {name}. Votre connexion actuelle prend fin dès que vous l\'acceptez.',
+        es: 'Esta invitación actualiza su conexión con {name}. Su conexión actual termina en cuanto la acepte.',
+        it: 'Questo invito aggiorna la sua connessione con {name}. La connessione attuale termina non appena lo accetta.',
+        'pt-BR': 'Este convite atualiza sua conexão com {name}. Sua conexão atual termina assim que você aceitar.'
+    },
+    /** Practice: the data-set option. */
+    dataSetOption: {
+        en: 'Connected systems and apps of the practice may read this data',
+        fr: 'Les systèmes et applications connectés du cabinet peuvent lire ces données',
+        es: 'Los sistemas y aplicaciones conectados de la consulta pueden leer estos datos',
+        it: 'I sistemi e le app collegati dello studio possono leggere questi dati',
+        'pt-BR': 'Os sistemas e aplicativos conectados do consultório podem ler estes dados'
+    },
+    /** Practice: under the option. */
+    dataSetOptionHelp: {
+        en: 'For the systems you connect (FHIR backend services, bulk export, EHR apps). Each patient is asked separately, may say no and may turn it off later. Patients already connected keep their current consent until they accept an updated invitation.',
+        fr: 'Pour les systèmes que vous connectez (services FHIR, export en masse, applications de dossier médical). Chaque patient est consulté séparément, peut refuser et le désactiver plus tard. Les patients déjà connectés gardent leur consentement actuel jusqu\'à ce qu\'ils acceptent une invitation mise à jour.',
+        es: 'Para los sistemas que conecte (servicios FHIR, exportación masiva, aplicaciones de historia clínica). A cada paciente se le pregunta por separado, puede negarse y desactivarlo más tarde. Los pacientes ya conectados conservan su consentimiento actual hasta que acepten una invitación actualizada.',
+        it: 'Per i sistemi che collega (servizi FHIR, esportazione in blocco, app di cartella clinica). A ogni paziente viene chiesto separatamente, può rifiutare e disattivarlo più tardi. I pazienti già collegati mantengono il consenso attuale finché non accettano un invito aggiornato.',
+        'pt-BR': 'Para os sistemas que você conecta (serviços FHIR, exportação em massa, aplicativos de prontuário). Cada paciente é consultado separadamente, pode recusar e desativar isso depois. Pacientes já conectados mantêm o consentimento atual até aceitarem um convite atualizado.'
+    },
+    /** Practice: a patient whose relationship has reach on. */
+    patientReachOn: {
+        en: 'Connected systems may read',
+        fr: 'Lisible par les systèmes connectés',
+        es: 'Legible por los sistemas conectados',
+        it: 'Leggibile dai sistemi collegati',
+        'pt-BR': 'Legível pelos sistemas conectados'
+    },
+    /** Practice: send an updated invitation to a patient connected before the option. */
+    reinviteAction: {
+        en: 'Send updated invitation',
+        fr: 'Envoyer une invitation mise à jour',
+        es: 'Enviar invitación actualizada',
+        it: 'Invia invito aggiornato',
+        'pt-BR': 'Enviar convite atualizado'
+    },
+    /** Practice: under the action. */
+    reinviteHelp: {
+        en: 'The current connection stays until the patient accepts the updated invitation, then it ends.',
+        fr: 'La connexion actuelle reste jusqu\'à ce que le patient accepte l\'invitation mise à jour, puis elle prend fin.',
+        es: 'La conexión actual se mantiene hasta que el paciente acepte la invitación actualizada; después termina.',
+        it: 'La connessione attuale resta finché il paziente non accetta l\'invito aggiornato, poi termina.',
+        'pt-BR': 'A conexão atual continua até o paciente aceitar o convite atualizado; depois ela termina.'
+    },
+    /** Practice: a re-invite sent, not accepted yet. */
+    updatePending: {
+        en: 'Update pending',
+        fr: 'Mise à jour en attente',
+        es: 'Actualización pendiente',
+        it: 'Aggiornamento in sospeso',
+        'pt-BR': 'Atualização pendente'
+    }
+};
+/** A reach text in the preferred locale (or `opts.locale`), `{name}` replaced. */
+function reachText(key, opts = {}) {
+    const texts = exports.REACH_TEXTS[key];
+    const text = (opts.locale != null ? texts[opts.locale] : undefined) ?? (0, localizeText_ts_1.localizeText)(texts);
+    return opts.name != null ? text.split('{name}').join(opts.name) : text;
+}
 
 
 /***/ },
@@ -38888,7 +39229,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.labResultThemeOf = exports.labResultThemesOf = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.getPryvDefaultTimeouts = exports.setPryvDefaultTimeouts = exports.PRYV_DEFAULT_TIMEOUTS = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
 exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.nutritionRegimenText = exports.nutritionRegimenState = exports.checkNutritionRegimen = exports.NUTRITION_REGIMEN = exports.codedStreamForTheme = exports.codedStreamFor = void 0;
-exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = void 0;
+exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcReach = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -39035,6 +39376,8 @@ const cmcConversation = __importStar(__webpack_require__(/*! ./cmc/conversation.
 exports.cmcConversation = cmcConversation;
 const cmcHandOver = __importStar(__webpack_require__(/*! ./cmc/handOver.js */ "./ts/cmc/handOver.ts"));
 exports.cmcHandOver = cmcHandOver;
+const cmcReach = __importStar(__webpack_require__(/*! ./cmc/reach.js */ "./ts/cmc/reach.ts"));
+exports.cmcReach = cmcReach;
 const curation = __importStar(__webpack_require__(/*! ./cmc/curation.js */ "./ts/cmc/curation.ts"));
 exports.curation = curation;
 const correctionsHelpers = __importStar(__webpack_require__(/*! ./HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts"));
@@ -39163,6 +39506,7 @@ const HDSLib = {
     cmcItemReminders,
     cmcConversation,
     cmcHandOver,
+    cmcReach,
     cmcText: cmcText_ts_1.cmcText,
     appDescription,
     researchEligibility,
@@ -64832,6 +65176,188 @@ describe('[CREM] cmcItemReminders', function () {
 
 /***/ },
 
+/***/ "./tests/cmcReach.test.js"
+/*!********************************!*\
+  !*** ./tests/cmcReach.test.js ***!
+  \********************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+/* harmony import */ var _test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./test-utils/pryvService.js */ "./tests/test-utils/pryvService.js");
+
+
+
+
+const spec = (features) => ({
+  version: 1,
+  title: { en: 'Reach test' },
+  description: { en: '' },
+  permissions: [{ streamId: 'reach-test-a', level: 'read' }],
+  sections: [],
+  ...(features ? { features } : {})
+});
+
+/** A connection stand-in: records the writes, answers the trigger as the core would */
+function fakeConn (final) {
+  const writes = [];
+  return {
+    writes,
+    async apiOne (method, params) {
+      if (method === 'events.create') { writes.push(params); return { id: 'ev1', content: { ...params.content, status: 'pending' } }; }
+      if (method === 'events.getOne') return { id: params.id, content: { ...writes[0].content, ...final } };
+      throw new Error(method);
+    }
+  };
+}
+
+const OFFER = {
+  requester: { username: 'dr', host: 'demo.datasafe.dev', displayName: 'Dr' },
+  capabilityState: 'open',
+  requestedPermissions: [],
+  allowUserChoice: false,
+  accessType: 'app',
+  membership: false,
+  mode: 'single-use',
+  features: { chat: false, reach: true }
+};
+
+describe('[CRCH] cmcReach: relationship reach (plan 133 E2)', function () {
+  it('[CRCH1] data-set option: on, off, and the invite options it gives', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.dataSetOffersReach(spec()), false);
+    const on = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.withReachOption(spec({ chat: true }), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(on.features, { chat: true, reach: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.dataSetOffersReach(on), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.inviteOptionsFor(on), { accessType: 'app', features: { chat: true, reach: true } });
+    const off = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.withReachOption(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.withReachOption(spec(), true), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal('features' in off, false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.inviteOptionsFor(off), { features: { chat: false } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.inviteOptionsFor(null), { features: { chat: false } });
+  });
+
+  it('[CRCH2] an offer asks reach only on a delegable invite with features.reach true', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.offerAsksReach(OFFER), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.offerAsksReach({ ...OFFER, accessType: 'shared' }), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.offerAsksReach({ ...OFFER, features: { reach: 'yes' } }), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.offerAsksReach({ request: { accessType: 'app', features: { reach: true } } }), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.offerAsksReach({ request: { features: { reach: true } } }), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.offerAsksReach(null), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.featuresHaveReach({ chat: true, reach: true }), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.featuresHaveReach({ chat: true }), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.featuresHaveReach(null), false);
+  });
+
+  it('[CRCH3] createInviteWithFormSpec refuses reach on a grant that is not delegable', async () => {
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(
+      _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcFormSpec.createInviteWithFormSpec(fakeConn({}), { appCode: 'x', scopeStreamId: ':_cmc:apps:x:y', displayName: 'X', requestedPermissions: [], formSpec: spec(), features: { reach: true } }),
+      /needs accessType "app"/
+    );
+  });
+
+  it('[CRCH4] accept with reach writes the trigger with features.reach true and returns the grant', async () => {
+    const conn = fakeConn({ status: 'completed', dataGrantAccessId: 'acc1' });
+    const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.acceptInvite(conn, 'https://cap@x.invalid/', { scopeStreamId: ':_cmc:apps:hds-patient', accessName: 'n', reach: true, offer: OFFER, completionPollIntervalMs: 1 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(conn.writes.length, 1);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(conn.writes[0].type, 'consent/accept-cmc');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.writes[0].streamIds, [':_cmc:apps:hds-patient']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.writes[0].content, { capabilityUrl: 'https://cap@x.invalid/', features: { chat: false, systemMessaging: true, reach: true }, accessName: 'n' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.dataGrantAccessId, 'acc1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.reach, true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.counterparty.username, 'dr');
+  });
+
+  it('[CRCH5] accept with reach: a failed trigger throws its reason, a used link writes nothing', async () => {
+    const failed = fakeConn({ status: 'failed', failure: { reason: 'cmc-stamp-required' } });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.acceptInvite(failed, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, completionPollIntervalMs: 1 }),
+      (e) => e instanceof _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmc.CmcError && e.id === 'cmc-stamp-required');
+    const used = fakeConn({});
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.acceptInvite(used, 'u', { scopeStreamId: 's', reach: true, offer: { ...OFFER, capabilityState: 'consumed' } }),
+      (e) => e.id === _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmc.errorIds.CAPABILITY_CONSUMED);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(used.writes.length, 0);
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.acceptInvite(used, 'u', { reach: true, offer: OFFER }), /scopeStreamId/);
+  });
+
+  it('[CRCH6] reach off: the scope update on the collectors stream, its failure thrown', async () => {
+    const sid = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.reachOffStreamId('hds-collector', 'dr--demo-datasafe-dev');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(sid, ':_cmc:apps:hds-collector:collectors:dr--demo-datasafe-dev');
+    const conn = fakeConn({ status: 'completed' });
+    const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.turnReachOff(conn, sid, { completionPollIntervalMs: 1 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(conn.writes[0], { streamIds: [sid], type: 'consent/scope-update-cmc', content: { features: { reach: false } } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.status, 'completed');
+    const failed = fakeConn({ status: 'failed', failure: { reason: 'cmc-scope-update-feature-refused' } });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.turnReachOff(failed, sid, { completionPollIntervalMs: 1 }), (e) => e.id === 'cmc-scope-update-feature-refused');
+  });
+
+  it('[CRCH8] no wait, a trigger that never completes, and an accept without reach through cmc.acceptInvite', async () => {
+    const nowait = fakeConn({});
+    const r1 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.acceptInvite(nowait, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, waitForCompletion: false });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual([r1.status, r1.reach, r1.acceptEventId], ['pending', true, 'ev1']);
+    const off = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.turnReachOff(fakeConn({}), 'c', { waitForCompletion: false });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(off, { updateEventId: 'ev1', status: 'pending' });
+    const stuck = fakeConn({ status: 'pending' });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.acceptInvite(stuck, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, completionTimeoutMs: 5, completionPollIntervalMs: 1 }),
+      (e) => e.id === _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmc.errorIds.CAPABILITY_TIMEOUT);
+    // reach asked but the offer cannot be read (or does not ask it): the plain accept, no reach in the trigger
+    const plain = fakeConn({ status: 'completed', dataGrantAccessId: 'acc2' });
+    const r2 = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.acceptInvite(plain, 'https://cap@x.invalid/', { scopeStreamId: 's', reach: true, completionPollIntervalMs: 1 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(r2.reach, false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(r2.dataGrantAccessId, 'acc2');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(plain.writes[0].content.features.reach, undefined);
+  });
+
+  it('[CRCH7] texts: every key in every language, the name filled in', () => {
+    for (const [key, texts] of Object.entries(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.REACH_TEXTS)) {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(Object.keys(texts).sort(), ['en', 'es', 'fr', 'it', 'pt-BR'], key);
+      for (const t of Object.values(texts)) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(t.length > 0 && !t.includes('—'), key);
+    }
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.reachText('acceptLine', { name: 'Dr X', locale: 'en' }), 'Connected systems and apps of Dr X may read this data');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.reachText('updatePending', { locale: 'fr' }), 'Mise à jour en attente');
+  });
+
+  describe('[CRCL] on demo (open-pryv.io rc.111+ with reach on)', function () {
+    this.timeout(60000);
+    let practice, patient;
+    before(async () => {
+      await (0,_test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__.init)();
+      practice = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.pryv.Connection((await (0,_test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__.createUser)()).apiEndpoint);
+      patient = new _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.pryv.Connection((await (0,_test_utils_pryvService_js__WEBPACK_IMPORTED_MODULE_2__.createUser)()).apiEndpoint);
+    });
+
+    it('[CRCL1] a data set with reach: accepted with reach, then turned off by the patient', async () => {
+      const app = 'hds-reach-test';
+      const scope = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmc.appScope(app);
+      await practice.apiOne('streams.create', { id: scope, parentId: ':_cmc:apps', name: app });
+      await patient.apiOne('streams.create', { id: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmc.appScope('hds-patient'), parentId: ':_cmc:apps', name: 'hds-patient' });
+      await patient.apiOne('streams.create', { id: 'reach-test-a', name: 'Reach test A' });
+      const formSpec = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.withReachOption(spec(), true);
+      const invite = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcFormSpec.createInviteWithFormSpec(practice, {
+        appCode: app, scopeStreamId: scope, displayName: 'Reach test practice', requestedPermissions: formSpec.permissions, formSpec, ..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.inviteOptionsFor(formSpec)
+      });
+      const offer = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmc.readOffer(invite.capabilityUrl);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.offerAsksReach(offer), true, 'the offer asks reach');
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.acceptInvite(patient, invite.capabilityUrl, { scopeStreamId: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmc.appScope('hds-patient'), reach: true, offer });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(res.reach, true);
+      const grant = (await patient.apiOne('accesses.get', {}, 'accesses')).find(a => a.id === res.dataGrantAccessId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(grant?.type, 'app');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.featuresHaveReach(grant?.clientData?.cmc?.features), true, 'the grant has reach');
+
+      const collector = (await patient.apiOne('streams.get', {}, 'streams'))
+        .flatMap(function flat (s) { return [s, ...(s.children ?? []).flatMap(flat)]; })
+        .map(s => s.id).find(id => id.startsWith(scope + ':collectors:'));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(collector, 'the relationship has a collectors stream on the patient side');
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.turnReachOff(patient, collector);
+      const after = (await patient.apiOne('accesses.get', {}, 'accesses')).find(a => a.id === res.dataGrantAccessId || a.id.split(':')[0] === res.dataGrantAccessId);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(after, 'the relationship stays');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcReach.featuresHaveReach(after?.clientData?.cmc?.features), false, 'reach is off');
+    });
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/cmcScope.test.js"
 /*!********************************!*\
   !*** ./tests/cmcScope.test.js ***!
@@ -80074,80 +80600,82 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _cmcConversation_test_js__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(/*! ./cmcConversation.test.js */ "./tests/cmcConversation.test.js");
 /* harmony import */ var _cmcConversationExisting_test_js__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(/*! ./cmcConversationExisting.test.js */ "./tests/cmcConversationExisting.test.js");
 /* harmony import */ var _cmcHandOver_test_js__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ./cmcHandOver.test.js */ "./tests/cmcHandOver.test.js");
-/* harmony import */ var _readerQuota_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./readerQuota.test.js */ "./tests/readerQuota.test.js");
-/* harmony import */ var _readCache_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./readCache.test.js */ "./tests/readCache.test.js");
-/* harmony import */ var _readerSession_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./readerSession.test.js */ "./tests/readerSession.test.js");
-/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
-/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
-/* harmony import */ var _cmcConversationGridRows_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./cmcConversationGridRows.test.js */ "./tests/cmcConversationGridRows.test.js");
-/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
-/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
-/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
-/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
-/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
-/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
-/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
-/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
-/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
-/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
-/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
-/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
-/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
-/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
-/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
-/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
-/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
-/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
-/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
-/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
-/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
-/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
-/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
-/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
-/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
-/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
-/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
-/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
-/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
-/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
-/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
-/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
-/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
-/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
-/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
-/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
-/* harmony import */ var _labResultThemes_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./labResultThemes.test.js */ "./tests/labResultThemes.test.js");
-/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
-/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
-/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
-/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
-/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
-/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
-/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
-/* harmony import */ var _nutrition_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./nutrition.test.js */ "./tests/nutrition.test.js");
-/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
-/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
-/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
-/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
-/* harmony import */ var _plausibleRange_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./plausibleRange.test.js */ "./tests/plausibleRange.test.js");
-/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
-/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
-/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_81__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_82__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_83__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _cmcReach_test_js__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ./cmcReach.test.js */ "./tests/cmcReach.test.js");
+/* harmony import */ var _readerQuota_test_js__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./readerQuota.test.js */ "./tests/readerQuota.test.js");
+/* harmony import */ var _readCache_test_js__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./readCache.test.js */ "./tests/readCache.test.js");
+/* harmony import */ var _readerSession_test_js__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./readerSession.test.js */ "./tests/readerSession.test.js");
+/* harmony import */ var _cmcConversationDone_test_js__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./cmcConversationDone.test.js */ "./tests/cmcConversationDone.test.js");
+/* harmony import */ var _cmcConversationDocument_test_js__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./cmcConversationDocument.test.js */ "./tests/cmcConversationDocument.test.js");
+/* harmony import */ var _cmcConversationGridRows_test_js__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./cmcConversationGridRows.test.js */ "./tests/cmcConversationGridRows.test.js");
+/* harmony import */ var _cmcScope_test_js__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./cmcScope.test.js */ "./tests/cmcScope.test.js");
+/* harmony import */ var _codedMedicationTemplate_test_js__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./codedMedicationTemplate.test.js */ "./tests/codedMedicationTemplate.test.js");
+/* harmony import */ var _connectors_test_js__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./connectors.test.js */ "./tests/connectors.test.js");
+/* harmony import */ var _contact_test_js__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./contact.test.js */ "./tests/contact.test.js");
+/* harmony import */ var _contextResolution_test_js__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./contextResolution.test.js */ "./tests/contextResolution.test.js");
+/* harmony import */ var _conversions_test_js__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./conversions.test.js */ "./tests/conversions.test.js");
+/* harmony import */ var _converterEngine_test_js__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./converterEngine.test.js */ "./tests/converterEngine.test.js");
+/* harmony import */ var _converterEngineFlags_test_js__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./converterEngineFlags.test.js */ "./tests/converterEngineFlags.test.js");
+/* harmony import */ var _converterPackVersion_test_js__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./converterPackVersion.test.js */ "./tests/converterPackVersion.test.js");
+/* harmony import */ var _converterTexts_test_js__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./converterTexts.test.js */ "./tests/converterTexts.test.js");
+/* harmony import */ var _corrections_test_js__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./corrections.test.js */ "./tests/corrections.test.js");
+/* harmony import */ var _curation_test_js__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./curation.test.js */ "./tests/curation.test.js");
+/* harmony import */ var _correctionStreams_test_js__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./correctionStreams.test.js */ "./tests/correctionStreams.test.js");
+/* harmony import */ var _cyclePhase_test_js__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./cyclePhase.test.js */ "./tests/cyclePhase.test.js");
+/* harmony import */ var _cycleDayPrecision_test_js__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./cycleDayPrecision.test.js */ "./tests/cycleDayPrecision.test.js");
+/* harmony import */ var _datasetTemplate_test_js__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./datasetTemplate.test.js */ "./tests/datasetTemplate.test.js");
+/* harmony import */ var _delegation_test_js__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./delegation.test.js */ "./tests/delegation.test.js");
+/* harmony import */ var _documentKinds_test_js__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./documentKinds.test.js */ "./tests/documentKinds.test.js");
+/* harmony import */ var _encounters_test_js__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./encounters.test.js */ "./tests/encounters.test.js");
+/* harmony import */ var _errors_test_js__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./errors.test.js */ "./tests/errors.test.js");
+/* harmony import */ var _eventDetails_test_js__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./eventDetails.test.js */ "./tests/eventDetails.test.js");
+/* harmony import */ var _eventToShortText_test_js__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./eventToShortText.test.js */ "./tests/eventToShortText.test.js");
+/* harmony import */ var _formatEventDate_test_js__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./formatEventDate.test.js */ "./tests/formatEventDate.test.js");
+/* harmony import */ var _genetics_test_js__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./genetics.test.js */ "./tests/genetics.test.js");
+/* harmony import */ var _immunization_test_js__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./immunization.test.js */ "./tests/immunization.test.js");
+/* harmony import */ var _getAttachmentUrl_test_js__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./getAttachmentUrl.test.js */ "./tests/getAttachmentUrl.test.js");
+/* harmony import */ var _hdsLib_test_js__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./hdsLib.test.js */ "./tests/hdsLib.test.js");
+/* harmony import */ var _hdsModel_test_js__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./hdsModel.test.js */ "./tests/hdsModel.test.js");
+/* harmony import */ var _HDSModel_Overload_test_js__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./HDSModel-Overload.test.js */ "./tests/HDSModel-Overload.test.js");
+/* harmony import */ var _HDSProfile_test_js__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./HDSProfile.test.js */ "./tests/HDSProfile.test.js");
+/* harmony import */ var _HDSProfileLocale_test_js__WEBPACK_IMPORTED_MODULE_53__ = __webpack_require__(/*! ./HDSProfileLocale.test.js */ "./tests/HDSProfileLocale.test.js");
+/* harmony import */ var _HDSSettings_test_js__WEBPACK_IMPORTED_MODULE_54__ = __webpack_require__(/*! ./HDSSettings.test.js */ "./tests/HDSSettings.test.js");
+/* harmony import */ var _initHDSModel_test_js__WEBPACK_IMPORTED_MODULE_55__ = __webpack_require__(/*! ./initHDSModel.test.js */ "./tests/initHDSModel.test.js");
+/* harmony import */ var _itemLabels_test_js__WEBPACK_IMPORTED_MODULE_56__ = __webpack_require__(/*! ./itemLabels.test.js */ "./tests/itemLabels.test.js");
+/* harmony import */ var _itemsDefsAliases_test_js__WEBPACK_IMPORTED_MODULE_57__ = __webpack_require__(/*! ./itemsDefsAliases.test.js */ "./tests/itemsDefsAliases.test.js");
+/* harmony import */ var _labResults_test_js__WEBPACK_IMPORTED_MODULE_58__ = __webpack_require__(/*! ./labResults.test.js */ "./tests/labResults.test.js");
+/* harmony import */ var _labResultThemes_test_js__WEBPACK_IMPORTED_MODULE_59__ = __webpack_require__(/*! ./labResultThemes.test.js */ "./tests/labResultThemes.test.js");
+/* harmony import */ var _legacyChat_test_js__WEBPACK_IMPORTED_MODULE_60__ = __webpack_require__(/*! ./legacyChat.test.js */ "./tests/legacyChat.test.js");
+/* harmony import */ var _libSettings_test_js__WEBPACK_IMPORTED_MODULE_61__ = __webpack_require__(/*! ./libSettings.test.js */ "./tests/libSettings.test.js");
+/* harmony import */ var _loader_test_js__WEBPACK_IMPORTED_MODULE_62__ = __webpack_require__(/*! ./loader.test.js */ "./tests/loader.test.js");
+/* harmony import */ var _cmcText_test_js__WEBPACK_IMPORTED_MODULE_63__ = __webpack_require__(/*! ./cmcText.test.js */ "./tests/cmcText.test.js");
+/* harmony import */ var _localizeText_test_js__WEBPACK_IMPORTED_MODULE_64__ = __webpack_require__(/*! ./localizeText.test.js */ "./tests/localizeText.test.js");
+/* harmony import */ var _logger_test_js__WEBPACK_IMPORTED_MODULE_65__ = __webpack_require__(/*! ./logger.test.js */ "./tests/logger.test.js");
+/* harmony import */ var _medication_test_js__WEBPACK_IMPORTED_MODULE_66__ = __webpack_require__(/*! ./medication.test.js */ "./tests/medication.test.js");
+/* harmony import */ var _nutrition_test_js__WEBPACK_IMPORTED_MODULE_67__ = __webpack_require__(/*! ./nutrition.test.js */ "./tests/nutrition.test.js");
+/* harmony import */ var _vocabularies_test_js__WEBPACK_IMPORTED_MODULE_68__ = __webpack_require__(/*! ./vocabularies.test.js */ "./tests/vocabularies.test.js");
+/* harmony import */ var _modelLoadRetry_test_js__WEBPACK_IMPORTED_MODULE_69__ = __webpack_require__(/*! ./modelLoadRetry.test.js */ "./tests/modelLoadRetry.test.js");
+/* harmony import */ var _MonitorScope_test_js__WEBPACK_IMPORTED_MODULE_70__ = __webpack_require__(/*! ./MonitorScope.test.js */ "./tests/MonitorScope.test.js");
+/* harmony import */ var _permissionLabels_test_js__WEBPACK_IMPORTED_MODULE_71__ = __webpack_require__(/*! ./permissionLabels.test.js */ "./tests/permissionLabels.test.js");
+/* harmony import */ var _plausibleRange_test_js__WEBPACK_IMPORTED_MODULE_72__ = __webpack_require__(/*! ./plausibleRange.test.js */ "./tests/plausibleRange.test.js");
+/* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
+/* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
+/* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_81__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_82__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_83__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_84__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
