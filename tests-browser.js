@@ -21952,6 +21952,7 @@ const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ./HDSModelInitAndS
 const correctionIds_ts_1 = __webpack_require__(/*! ../cmc/correctionIds.js */ "./ts/cmc/correctionIds.ts");
 Object.defineProperty(exports, "CORRECTIONS_ROOT_ID", ({ enumerable: true, get: function () { return correctionIds_ts_1.CORRECTIONS_ROOT_ID; } }));
 const conversation_ts_1 = __webpack_require__(/*! ../cmc/conversation.js */ "./ts/cmc/conversation.ts");
+const rescale_ts_1 = __webpack_require__(/*! ./rescale.js */ "./ts/HDSModel/rescale.ts");
 /**
  * A professional's correction of one entry (data-model 4.43.0, `documentation/CORRECTIONS.md`): `correction/entry-v1`
  * on the contact's own `corr-` child of `entry-corrections`. The entry itself is never changed by the professional;
@@ -22012,6 +22013,9 @@ function itemOf(itemKey, model) {
  * - `writer: true`: the writer's checks; only then is an `authorRole` its pack does not know an issue (`unknown-role`).
  *   A reader reads such a role as `other`;
  * - the item checks need a loaded model; without one they are skipped.
+ * - 2.145.0 (data-model 4.101.0), `writer: true`: an `add` with `clientData.hdsRescaledFrom` carries `hdsExtraction`
+ *   not `corrected` (`field-for-kind`, a value handed over as proposed), and the key holds the invariant against
+ *   `corrected` on the item (`rescaled-from`). A reader ignores a key that fails (`addProvenanceOf`).
  */
 function checkCorrection(event, opts = {}) {
     const issues = [];
@@ -22077,6 +22081,11 @@ function checkCorrection(event, opts = {}) {
                 issues.push({ code: 'field-for-kind', field: 'clientData.' + k });
         if (event.clientData?.hdsSourceGrid != null && anchor == null)
             issues.push({ code: 'field-for-kind', field: 'clientData.hdsSourceGrid' });
+        // 4.101.0: the printed figure of a value handed over as proposed, beside the program's reading
+        const x = event.clientData?.hdsExtraction;
+        if (kind === 'add' && event.clientData?.[rescale_ts_1.RESCALED_FROM_KEY] != null && (x == null || x.corrected === true)) {
+            issues.push({ code: 'field-for-kind', field: 'clientData.' + rescale_ts_1.RESCALED_FROM_KEY });
+        }
     }
     const model = opts.model ?? ((0, HDSModelInitAndSingleton_ts_1.getModel)().isLoaded ? (0, HDSModelInitAndSingleton_ts_1.getModel)() : null);
     const item = model ? itemOf(c.itemKey, model) : null;
@@ -22088,6 +22097,9 @@ function checkCorrection(event, opts = {}) {
             issues.push({ code: 'item-not-correctable' });
         if (hasOwn(corrected, 'type') && !item.eventTypes.includes(corrected.type))
             issues.push({ code: 'corrected-type-not-of-item' });
+        const key = event.clientData?.[rescale_ts_1.RESCALED_FROM_KEY];
+        if (opts.writer === true && kind === 'add' && key != null && !(0, rescale_ts_1.checkRescaledFrom)(item, corrected.type, corrected.content, key))
+            issues.push({ code: 'rescaled-from' });
         const entry = opts.entry;
         if (entry != null && withEntry) {
             const onItem = (entry.streamIds ?? []).some((s) => s === streamId || safeParents(model, s).includes(streamId));
@@ -22119,8 +22131,11 @@ function knownRole(role, model) {
         return false;
     }
 }
-/** The provenance keys an `add` may carry on its event (data-model 4.64.0, CORRECTIONS.md § A value a contact checked). */
-exports.ADD_PROVENANCE_KEYS = ['hdsSourceGrid', 'hdsExtraction'];
+/**
+ * The provenance keys an `add` may carry on its event (data-model 4.64.0, CORRECTIONS.md § A value a contact checked;
+ * 4.101.0 `hdsRescaledFrom`).
+ */
+exports.ADD_PROVENANCE_KEYS = ['hdsSourceGrid', 'hdsExtraction', rescale_ts_1.RESCALED_FROM_KEY];
 /**
  * The event to create for a correction: `time` from the entry (or `time` for `add`), `entryModified` from the entry,
  * every id in content mirrored in `clientData.related`. Throws an `HDSLibError` (with `issues`) when `checkCorrection`
@@ -22175,6 +22190,8 @@ function buildCorrection(p, opts = {}) {
         const { engine, engineVersion, kbVersion, backend } = p.extraction;
         clientData.hdsExtraction = { engine, engineVersion, kbVersion, backend, confirmedBy: 'contact', ...(p.extraction.corrected === true ? { corrected: true } : {}) };
     }
+    if (p.rescaledFrom != null)
+        clientData[rescale_ts_1.RESCALED_FROM_KEY] = { value: p.rescaledFrom.value, unit: p.rescaledFrom.unit };
     if (p.markdown === true)
         clientData[exports.TEXT_FORMAT_KEY] = exports.TEXT_FORMAT_MARKDOWN;
     const event = { streamIds: [p.streamId], type: exports.ENTRY_CORRECTION, time, content, clientData };
@@ -25006,6 +25023,7 @@ function computeReminders(itemDefs, events, overrides, now, timeZone) {
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.RESCALED_FROM_KEY = void 0;
 exports.ucumUnitKey = ucumUnitKey;
 exports.sameUcumReading = sameUcumReading;
 exports.shiftDecimal = shiftDecimal;
@@ -25017,6 +25035,8 @@ exports.checkedRescaledFrom = checkedRescaledFrom;
 exports.rescaledFromText = rescaledFromText;
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const labResults_ts_1 = __webpack_require__(/*! ./labResults.js */ "./ts/HDSModel/labResults.ts");
+/** The clientData key (data-model 4.101.0). */
+exports.RESCALED_FROM_KEY = 'hdsRescaledFrom';
 // ---- the UCUM reading (data-model src/fhir.js ucumUnitKey, the importer's reading: keep both identical) ---- //
 const UCUM_PREFIX = { k: 3, '': 0, d: -1, c: -2, m: -3, u: -6, n: -9, p: -12, f: -15 };
 const UCUM_TEN = /^10[*^]([+-]?\d{1,2})?$/;
@@ -31092,6 +31112,7 @@ exports.proposedDocumentItemsToDelete = proposedDocumentItemsToDelete;
 exports.itemsOfDocument = itemsOfDocument;
 exports.checkConversationItem = checkConversationItem;
 exports.checkAnswerFor = checkAnswerFor;
+exports.correctionInPrintedUnit = correctionInPrintedUnit;
 exports.checkValueProposal = checkValueProposal;
 exports.proposalRefusal = proposalRefusal;
 exports.profileMatch = profileMatch;
@@ -31144,6 +31165,7 @@ exports.deleteConversationItems = deleteConversationItems;
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ../HDSModel/HDSModelInitAndSingleton.js */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
 const schemaCheck_ts_1 = __webpack_require__(/*! ../utils/schemaCheck.js */ "./ts/utils/schemaCheck.ts");
+const rescale_ts_1 = __webpack_require__(/*! ../HDSModel/rescale.js */ "./ts/HDSModel/rescale.ts");
 const appScope_ts_1 = __webpack_require__(/*! ./appScope.js */ "./ts/cmc/appScope.ts");
 const cmcText_ts_1 = __webpack_require__(/*! ./cmcText.js */ "./ts/cmc/cmcText.ts");
 const dataExport_ts_1 = __webpack_require__(/*! ./dataExport.js */ "./ts/cmc/dataExport.ts");
@@ -32295,6 +32317,9 @@ function checkConversationItem(content) {
             issues.push('proposed-value: proposal with time needs clientData.hdsTimePrecision');
         if (p?.clientData?.hdsTimePrecision === 'unknown' && c.replaces == null)
             issues.push('proposed-value: hdsTimePrecision unknown only on a re-proposal (replaces)');
+        // 4.101.0: a rescaled value names an entry of its item's list, type its `to`, content the printed figure shifted
+        if (p?.clientData?.[rescale_ts_1.RESCALED_FROM_KEY] != null && !rescaledFromHolds(p))
+            issues.push('proposed-value: proposal.clientData.hdsRescaledFrom fails the check (an entry of the item\'s number.rescale whose from reads as its unit, type its to, content its value shifted)');
     }
     else if (c.kind === 'proposed-document') {
         const p = c.proposal ?? {};
@@ -32447,6 +32472,61 @@ function checkAnswerFor(content, target, conv) {
     return issues;
 }
 const COMPARATORS = new Set(['<', '<=', '>', '>=']);
+/** The loaded pack's item, or null (model not loaded, unknown key). */
+function itemDefOf(itemKey) {
+    if (typeof itemKey !== 'string')
+        return null;
+    try {
+        return (0, HDSModelInitAndSingleton_ts_1.getModel)().itemsDefs.forKey(itemKey, false) ?? null;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * R9, a rescaled value (data-model 4.101.0, § A value rescaled by its item): true when the value carries no
+ * `clientData.hdsRescaledFrom`, or one that passes the reader's check on its item (`checkRescaledFrom`: an entry of the
+ * item's `number.rescale` whose `from` reads as its `unit`, `to` the type, the content its `value` shifted by k).
+ */
+function rescaledFromHolds(p) {
+    const key = p?.clientData?.[rescale_ts_1.RESCALED_FROM_KEY];
+    if (key == null)
+        return true;
+    return (0, rescale_ts_1.checkRescaledFrom)(itemDefOf(p.itemKey), p.type, p.content, key);
+}
+/**
+ * Her `correct` typed in the printed unit (4.101.0): the correction's key passes the check on the proposal's item, and
+ * keeps the proposal's printed unit as given (only her figure is rewritten). Any other key on a correction fails.
+ */
+function printedUnitCorrectionHolds(proposal, correction) {
+    const mine = correction.clientData?.[rescale_ts_1.RESCALED_FROM_KEY];
+    const theirs = proposal?.clientData?.[rescale_ts_1.RESCALED_FROM_KEY];
+    if (mine == null || theirs == null || correction.itemKey !== proposal.itemKey || mine.unit !== theirs.unit)
+        return false;
+    return rescaledFromHolds(proposal) && rescaledFromHolds(correction);
+}
+/**
+ * Her `correct` of a rescaled proposed value, typed in the printed unit (data-model 4.101.0, CONVERSATION.md § A value
+ * rescaled by its item): `value` is her figure as on her document (dot decimal, "1.85" for a print of `1,85 g/L`); the
+ * item's entry for the printed unit is applied to it on its digits (`rescalePrinted`). Returns the `ValueCorrection` to
+ * pass as `Decision.correction` (`action: 'correct'`): the proposal's item and type, her figure shifted as `content`,
+ * the proposal's other clientData keys, and `hdsRescaledFrom` rewritten to her figure with the printed unit kept as
+ * given. Her app writes it with `hdsExtraction.corrected: true` (`acceptProposedValues`). Null when the proposal is not
+ * a rescaled value whose key passes the check (a correction on the stored scale is a plain `ValueCorrection`, written
+ * with no key). Throws an `HDSLibError` (`rescale-not-a-decimal`) on a figure that is not a dot-decimal number. Pure; the
+ * pack must be loaded.
+ */
+function correctionInPrintedUnit(pv, value) {
+    const p = pv?.content?.proposal;
+    const key = p?.clientData?.[rescale_ts_1.RESCALED_FROM_KEY];
+    if (p == null || key == null || !rescaledFromHolds(p))
+        return null;
+    const r = (0, rescale_ts_1.rescalePrinted)(itemDefOf(p.itemKey), value, key.unit);
+    if (r == null || r.eventType !== p.type)
+        return null;
+    const { [rescale_ts_1.RESCALED_FROM_KEY]: _proposed, ...rest } = p.clientData ?? {};
+    return { itemKey: p.itemKey, type: r.eventType, content: r.content, clientData: { ...rest, [rescale_ts_1.RESCALED_FROM_KEY]: r.hdsRescaledFrom } };
+}
 /**
  * R9, the value alone: `itemKey` an item of the loaded pack on `type`, whose own `type` is neither `system` nor
  * `attachments` and whose stream is not under an `explicitGrantOnly` root (an `imported` item is allowed), and
@@ -32493,6 +32573,9 @@ function checkValueProposal(p) {
  * A box's stamp (2.122.0, 4.78.0) proposed `clear` is `status`. A stamp that passes is still confirmed only from an act
  * that showed it (`stampsShown` of `acceptProposedValues`). 2.123.0 (4.79.0): a `yellow` or `yellow-baby` stamp passes as
  * any other.
+ *
+ * 2.145.0 (data-model 4.101.0): a proposal carrying `clientData.hdsRescaledFrom` that fails the reader's check
+ * (`checkRescaledFrom` on its item, type and content) is `rescaled-from`.
  */
 function proposalRefusal(pv, engines, opts = {}) {
     if (pv.state === 'replaced')
@@ -32515,6 +32598,9 @@ function proposalRefusal(pv, engines, opts = {}) {
     const comparator = c.proposal.clientData?.hdsComparator;
     if (comparator != null && !COMPARATORS.has(comparator))
         return 'comparator';
+    // 4.101.0: a rescaled value is confirmable only when its key passes the reader's check
+    if (!rescaledFromHolds(c.proposal))
+        return 'rescaled-from';
     if (!(engines ?? []).includes(c.extraction?.engine))
         return 'engine-not-vouched';
     return null;
@@ -32803,6 +32889,10 @@ async function listDocumentValues(connection, documentId) {
 function sourceKeyOf(engine, about, candidateId) {
     return `${engine}:document:${about}:${candidateId}`;
 }
+/**
+ * The proposal's clientData keys her app copies onto the value. 4.101.0: `hdsRescaledFrom` too, but apart (in
+ * `valueEventOf`): only under the reader's check, and after her `correct` only her figure in the printed unit.
+ */
 const PROPOSAL_CLIENT_DATA_KEYS = ['hdsRefRange', 'hdsFlag', 'hdsInterpretation', 'hdsComparator', 'hdsTimePrecision'];
 const INTERPRETATIONS = new Set(['H', 'L', 'N', 'A', 'HH', 'LL']);
 function knownClientDataValue(key, value) {
@@ -32818,7 +32908,10 @@ function knownClientDataValue(key, value) {
  * The value event her app writes for a proposed value (§ Writing a value): the item's stream, the proposal's (or her
  * correction's) type and content, the time from the proposal or from `date` (her `which-date` answer; `unknown`:
  * no time), the proposal's clientData keys, `related`, `sourceKey`, `hdsSourceAnchor` (with `hdsSourceGrid`, the box of
- * a dated grid, data-model 4.51.0) and `hdsExtraction`.
+ * a dated grid, data-model 4.51.0) and `hdsExtraction`. 2.145.0 (data-model 4.101.0): `hdsRescaledFrom`, the proposal's
+ * when it passes the reader's check; after her `correct`, only the correction's own key (`correctionInPrintedUnit`: her
+ * figure in the printed unit, same item and unit) when it passes the check, else none (a correction on the stored scale,
+ * or of the item or type, drops it).
  */
 function valueEventOf(pv, opts = {}) {
     const c = pv.content;
@@ -32831,6 +32924,13 @@ function valueEventOf(pv, opts = {}) {
     for (const k of PROPOSAL_CLIENT_DATA_KEYS)
         if (carried[k] != null && knownClientDataValue(k, carried[k]))
             clientData[k] = carried[k];
+    // 4.101.0: the printed figure and unit, only under the reader's check (R9); after her correct, only her figure typed
+    // in the printed unit, never the proposal's key
+    const rescaled = opts.correction != null
+        ? (printedUnitCorrectionHolds(p, opts.correction) ? opts.correction.clientData[rescale_ts_1.RESCALED_FROM_KEY] : null)
+        : (p.clientData?.[rescale_ts_1.RESCALED_FROM_KEY] != null && rescaledFromHolds(p) ? p.clientData[rescale_ts_1.RESCALED_FROM_KEY] : null);
+    if (rescaled != null)
+        clientData[rescale_ts_1.RESCALED_FROM_KEY] = { value: rescaled.value, unit: rescaled.unit };
     const event = { streamIds: [itemDef.data.streamId], type: source.type, content: source.content };
     if (p.time != null) {
         event.time = p.time;
@@ -33454,6 +33554,9 @@ function acceptRefusal(conv, decision, params) {
         const comparator = decision.correction.clientData?.hdsComparator;
         if (comparator != null && !COMPARATORS.has(comparator))
             return 'comparator';
+        // 4.101.0: a key on her correction is her figure in the printed unit, and passes the check
+        if (decision.correction.clientData?.[rescale_ts_1.RESCALED_FROM_KEY] != null && !printedUnitCorrectionHolds(pv.item.content.proposal, decision.correction))
+            return 'rescaled-from';
     }
     const date = answeredDateOf(conv, pv.candidateId);
     if (pv.item.content.proposal.time == null && date == null)
@@ -35099,6 +35202,7 @@ exports.curationBadgeOf = curationBadgeOf;
 exports.isCurationTrusted = isCurationTrusted;
 exports.originalVersionOf = originalVersionOf;
 exports.changedFieldsOf = changedFieldsOf;
+exports.staleRescaledFromOf = staleRescaledFromOf;
 exports.curationUpdateOf = curationUpdateOf;
 exports.curateValue = curateValue;
 exports.plainEditClientData = plainEditClientData;
@@ -35115,6 +35219,7 @@ exports.keepValue = keepValue;
 const patchedPryv_ts_1 = __webpack_require__(/*! ../patchedPryv.js */ "./ts/patchedPryv.ts");
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
+const rescale_ts_1 = __webpack_require__(/*! ../HDSModel/rescale.js */ "./ts/HDSModel/rescale.ts");
 exports.CURATION_KEY = 'hdsCuration';
 exports.CURATION_ACTIVITIES = ['correct', 'confirm'];
 exports.CURATION_REASONS = ['misread', 'entry-error', 'method-rule', 'date-misplaced', 'other'];
@@ -35130,6 +35235,8 @@ function confirmCurationOf(role, accessId, now) {
     return { activity: 'confirm', role, appliedBy: 'curator', accessId, recorded: now ?? Math.round(Date.now() / 1000), changed: [] };
 }
 const VALUE_FIELDS = ['type', 'content', 'time', 'duration', 'streamIds'];
+/** The fields whose change makes `hdsRescaledFrom` stale (data-model 4.101.0): the value and its item. */
+const RESCALE_FIELDS = ['type', 'content', 'streamIds'];
 /**
  * The curation of a value event, read tolerantly (readers never validate the key on read): null when there is none, or
  * no activity or `appliedBy`; a role or a reason this version does not know reads as `other`; unknown fields are dropped.
@@ -35247,9 +35354,22 @@ function changedFieldsOf(event, change) {
     return exports.CURATION_FIELDS.filter(f => out.includes(f));
 }
 /**
+ * The stale-key rule of `hdsRescaledFrom` (data-model 4.101.0, PROVENANCE.md § clientData.hdsRescaledFrom): `{
+ * hdsRescaledFrom: null }` to merge into the `clientData` of an `events.update` that changes the event's `type`,
+ * `content` or `streamIds` while it carries the key (a curation, an applied correction, an edit in a form; `events.update`
+ * merges `clientData` by key, so the key would otherwise survive), else `{}` (an index write, a change of `time`). Never
+ * counted in `hdsCuration.changed`. Her `correct` typed in the printed unit rewrites the key instead (`cmcConversation`).
+ */
+function staleRescaledFromOf(event, update) {
+    if (event?.clientData?.[rescale_ts_1.RESCALED_FROM_KEY] == null)
+        return {};
+    return RESCALE_FIELDS.some(f => Object.hasOwn(update ?? {}, f) && !same(event[f], update[f])) ? { [rescale_ts_1.RESCALED_FROM_KEY]: null } : {};
+}
+/**
  * The `events.update` of a curator's correction (`appliedBy: curator`): the changed fields and `hdsCuration`, with
  * `replacesModified` = the event's `modified`. Refuses a trashed event, a field or clientData key a curation does not
- * change, and a change that changes nothing.
+ * change, and a change that changes nothing. 2.145.0 (data-model 4.101.0): a change of `type`, `content` or `streamIds`
+ * also writes `hdsRescaledFrom: null` when the event carries it (`staleRescaledFromOf`), not listed in `changed`.
  */
 function curationUpdateOf(event, change, params) {
     if (event.trashed === true)
@@ -35281,10 +35401,13 @@ function curationUpdateOf(event, change, params) {
     for (const f of VALUE_FIELDS)
         if (changed.includes(f))
             update[f] = change[f];
-    update.clientData = { ...(changed.includes('clientData') ? change.clientData : {}), [exports.CURATION_KEY]: curation };
+    update.clientData = { ...(changed.includes('clientData') ? change.clientData : {}), ...staleRescaledFromOf(event, update), [exports.CURATION_KEY]: curation };
     return { update, curation };
 }
-/** The update that writes the replaced version's fields back (a refused curation's rollback, or her "Restore my value"). */
+/**
+ * The update that writes the replaced version's fields back (a refused curation's rollback). 4.101.0: with its
+ * `hdsRescaledFrom` when the value or its item is written back (the key it carried, or null).
+ */
 function writeBackOf(version, changed, curationValue) {
     const update = {};
     for (const f of VALUE_FIELDS)
@@ -35294,6 +35417,8 @@ function writeBackOf(version, changed, curationValue) {
     if (changed.includes('clientData'))
         for (const k of exports.CURATION_CLIENT_DATA_KEYS)
             update.clientData[k] = version.clientData?.[k] ?? null;
+    if (RESCALE_FIELDS.some(f => changed.includes(f)))
+        update.clientData[rescale_ts_1.RESCALED_FROM_KEY] = version.clientData?.[rescale_ts_1.RESCALED_FROM_KEY] ?? null;
     return update;
 }
 /**
@@ -35318,12 +35443,15 @@ async function curateValue(connection, eventId, change, params) {
 }
 /**
  * The clientData to add to a plain edit of a value (PROVENANCE.md § It describes the current version): `hdsCuration: null`
- * when the edit changes a value field of a curated event, else nothing (an index write leaves the key).
+ * when the edit changes a value field of a curated event, else nothing (an index write leaves the key). 2.145.0
+ * (data-model 4.101.0): also `hdsRescaledFrom: null` when the edit changes `type`, `content` or `streamIds` of an event
+ * that carries it (`staleRescaledFromOf`).
  */
 function plainEditClientData(event, update) {
-    if (event.clientData?.[exports.CURATION_KEY] == null)
-        return {};
-    return VALUE_FIELDS.some(f => Object.hasOwn(update, f) && !same(event[f], update[f])) ? { [exports.CURATION_KEY]: null } : {};
+    const out = { ...staleRescaledFromOf(event, update) };
+    if (event.clientData?.[exports.CURATION_KEY] != null && VALUE_FIELDS.some(f => Object.hasOwn(update, f) && !same(event[f], update[f])))
+        out[exports.CURATION_KEY] = null;
+    return out;
 }
 /**
  * A curated value with its history (one `events.getOne` with `includeHistory`), and her value before any curation
@@ -35337,7 +35465,8 @@ async function curationHistoryOf(connection, eventId) {
 /**
  * The `events.update` of her "Restore my value" (PROVENANCE.md § Restore my value): the value fields and the clientData
  * keys a curation may change, back as in `original`, and `hdsCuration: null`. Only what differs is written; the other
- * clientData keys are left as they are (an index written meanwhile stays).
+ * clientData keys are left as they are (an index written meanwhile stays). 2.145.0 (data-model 4.101.0): with that
+ * version's `hdsRescaledFrom` (the key it carried, or null when it carried none), when it differs.
  */
 function restoreUpdateOf(event, original) {
     const update = {};
@@ -35345,7 +35474,7 @@ function restoreUpdateOf(event, original) {
         if (!same(event[f], original[f]))
             update[f] = original[f] ?? null;
     update.clientData = { [exports.CURATION_KEY]: null };
-    for (const k of exports.CURATION_CLIENT_DATA_KEYS)
+    for (const k of [...exports.CURATION_CLIENT_DATA_KEYS, rescale_ts_1.RESCALED_FROM_KEY])
         if (!same(event.clientData?.[k], original.clientData?.[k]))
             update.clientData[k] = original.clientData?.[k] ?? null;
     return update;
@@ -37106,6 +37235,7 @@ exports.handOverProposedValues = handOverProposedValues;
 const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ../HDSModel/HDSModelInitAndSingleton.js */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
 const corrections_ts_1 = __webpack_require__(/*! ../HDSModel/corrections.js */ "./ts/HDSModel/corrections.ts");
+const rescale_ts_1 = __webpack_require__(/*! ../HDSModel/rescale.js */ "./ts/HDSModel/rescale.ts");
 const correctionIds_ts_1 = __webpack_require__(/*! ./correctionIds.js */ "./ts/cmc/correctionIds.ts");
 const conversation_ts_1 = __webpack_require__(/*! ./conversation.js */ "./ts/cmc/conversation.ts");
 const curation_ts_1 = __webpack_require__(/*! ./curation.js */ "./ts/cmc/curation.ts");
@@ -37264,6 +37394,9 @@ function handOverRefusal(conv, decision, params) {
  * document as `about`, the anchor on her attachment and the grid beside it (CORRECTIONS.md § A value a contact checked).
  * Without `source`, no `about`, no anchor, no grid. Never a `sourceKey` or a candidate id. Throws an `HDSLibError` with
  * `reason: 'no-date'` when the value has no day, and `buildCorrection`'s issues when it does not pass the writer's checks.
+ * 2.145.0 (data-model 4.101.0): a rescaled value sent as proposed carries the proposal's `hdsRescaledFrom` beside
+ * `hdsExtraction`, when it passes the reader's check; one sent corrected carries none (CORRECTIONS.md § A value a
+ * contact checked).
  */
 function correctionOfProposedValue(pv, p, opts = {}) {
     const proposal = pv.content.proposal;
@@ -37301,6 +37434,11 @@ function correctionOfProposedValue(pv, p, opts = {}) {
                 provenance.grid = grid;
         }
     }
+    // 4.101.0: as proposed only, beside hdsExtraction, under the reader's check
+    const key = proposal.clientData?.[rescale_ts_1.RESCALED_FROM_KEY];
+    if (p.correction == null && extraction != null && key != null && (0, rescale_ts_1.checkRescaledFrom)(itemOf(proposal.itemKey, opts.model), proposal.type, proposal.content, key)) {
+        provenance.rescaledFrom = { value: key.value, unit: key.unit };
+    }
     return (0, corrections_ts_1.buildCorrection)({
         ...provenance,
         ...(extraction != null ? { extraction } : {}),
@@ -37330,6 +37468,17 @@ function sameAddCorrection(event, existing) {
         return false;
     const proposal = { itemKey: a.itemKey, type: a.corrected?.type, content: a.corrected?.content, clientData: a.corrected?.clientData ?? {} };
     return (0, conversation_ts_1.holdsProposedValue)({ type: b.corrected?.type, content: b.corrected?.content, clientData: b.corrected?.clientData ?? {} }, { content: { proposal } });
+}
+/** The item of `model` (else the loaded pack), or null. */
+function itemOf(itemKey, model) {
+    if (typeof itemKey !== 'string')
+        return null;
+    try {
+        return (model ?? (0, HDSModelInitAndSingleton_ts_1.getModel)()).itemsDefs.forKey(itemKey, false) ?? null;
+    }
+    catch {
+        return null;
+    }
 }
 /** A dated grid's box (data-model 4.51.0 bounds, 1 to 99), or null. */
 function gridOf(g) {
@@ -37470,7 +37619,9 @@ function provenanceAdded(existing, event) {
     const has = event?.clientData ?? {};
     // 2.103.2 (B-2026-12-02-19): her document too, else an add sent without `source` was kept without `about`
     const aboutAdded = typeof event?.content?.about === 'string' && typeof existing?.content?.about !== 'string';
-    return aboutAdded || (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null);
+    return aboutAdded || (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null) ||
+        // 2.145.0 (data-model 4.101.0): the printed figure and unit of a rescaled value
+        (has[rescale_ts_1.RESCALED_FROM_KEY] != null && had[rescale_ts_1.RESCALED_FROM_KEY] == null);
 }
 const EXTRACTION_STRING_FIELDS = ['engine', 'engineVersion', 'kbVersion', 'backend'];
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -37486,6 +37637,9 @@ const isPercent = (n) => typeof n === 'number' && n >= 0 && n <= 100;
  * - `hdsExtraction`, copied as it is, only with `confirmedBy: 'contact'`; then `hdsCuration` `confirm`, `appliedBy:
  *   person`, `basedOn` the correction, `role` its `authorRole` when it `counts`, else `other`. One that is not
  *   `contact` or fails its shape is ignored whole: a plain add, no anchor, no grid (never `person` from a correction).
+ * - 2.145.0 (data-model 4.101.0): `hdsRescaledFrom`, copied only with that `hdsExtraction` and when it passes the
+ *   reader's check against `corrected`'s `type` and `content` on the add's item (the loaded pack); otherwise dropped,
+ *   the rest copied as before.
  * Her app calls it only when she writes the entry exactly as the add says, and never in a managed session.
  * `document` names the document to index (`hdsDocumentValues`) once the entry is written, null when none. Throws on
  * anything but an `add` with an id.
@@ -37509,6 +37663,10 @@ function addProvenanceOf(correction, p) {
     const role = p.counts && corrections_ts_1.PROFESSIONAL_ROLES.includes(c.authorRole) ? c.authorRole : 'other';
     const curation = { activity: 'confirm', role, appliedBy: 'person', basedOn: correction.id, recorded: p.now ?? Math.round(Date.now() / 1000), changed: [] };
     clientData[curation_ts_1.CURATION_KEY] = curation;
+    // 4.101.0: the printed figure and unit, under the reader's check against what is written
+    const key = cd[rescale_ts_1.RESCALED_FROM_KEY];
+    if (key != null && (0, rescale_ts_1.checkRescaledFrom)(itemOf(c.itemKey), c.corrected?.type, c.corrected?.content, key))
+        clientData[rescale_ts_1.RESCALED_FROM_KEY] = { value: key.value, unit: key.unit };
     const about = typeof c.about === 'string' ? c.about : null;
     if (about == null || p.document?.id !== about)
         return { clientData, document: null };
@@ -60260,6 +60418,100 @@ describe('[CNV] cmcConversation', function () {
     });
   });
 
+  describe('[CNV-RS] a value rescaled by its item (data-model 4.101.0)', () => {
+    // total cholesterol printed `1,85 g/L`, stored 185 mg/dL by the item's entry g/L -> mg/dL x 100
+    const RESCALED = { value: 1.85, unit: 'g/L' };
+    const cholesterol = (candidateId, over = {}, cd = {}) => pv(candidateId, {
+      printed: { label: 'Cholestérol total', value: '1,85', unit: 'g/L', refRange: '1,50 - 2,00' },
+      proposal: {
+        itemKey: 'body-blood-serum-cholesterol-total',
+        type: 'concentration/mg-dl',
+        content: 185,
+        time: 1773316800,
+        clientData: { hdsTimePrecision: 'day', hdsRefRange: { lowerLimit: 150, upperLimit: 200, text: '1,50 - 2,00' }, hdsRescaledFrom: RESCALED, ...cd }
+      },
+      ...over
+    });
+    const misapplied = (candidateId) => cholesterol(candidateId, { proposal: { ...cholesterol(candidateId).proposal, content: 18500 } });
+    const streams = { received: 'conv-rrrrrrrrrrrr', sent: 'conv-ssssssssssss' };
+    const viewOf = (content) => {
+      const e = { id: 'p-' + content.candidateId, streamIds: [streams.received], type: 'message/hds-conversation-v1', content, time: 1, created: 1, modified: 1 };
+      return _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.parseConversationItems([e], streams), DOC).proposedValues[0];
+    };
+
+    it('[CNVRS1] R9: a proposal with hdsRescaledFrom is confirmable only when the key passes the check (x100 misapplied, a wrong type or unit, an item stored as printed)', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(viewOf(cholesterol('c1')), ENGINES), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(viewOf(misapplied('c2')), ENGINES), 'rescaled-from', 'the factor applied twice');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(viewOf(cholesterol('c3', {}, { hdsRescaledFrom: { value: 1.85, unit: 'mg/L' } })), ENGINES), 'rescaled-from', 'a unit the item does not list');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(viewOf(cholesterol('c4', { proposal: { ...cholesterol('c4').proposal, type: 'concentration/mmol-l', content: 185 } })), ENGINES), 'rescaled-from', 'not the entry\'s to');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(viewOf(pv('c5', { proposal: { ...pv('c5').proposal, clientData: { hdsTimePrecision: 'day', hdsRescaledFrom: { value: 48, unit: 'ug/L' } } } })), ENGINES), 'rescaled-from', 'an item with no list: stored as printed, never a key');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(viewOf(cholesterol('c6', {}, { hdsRescaledFrom: { value: '1.85', unit: 'g/L' } })), ENGINES), 'rescaled-from', 'not the schema\'s shape');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.proposalRefusal(viewOf(cholesterol('c7', {}, { hdsRescaledFrom: { value: 1.85, unit: 'g/l' } })), ENGINES), null, 'the unit compared by reading');
+      // the contact's writer check (§ What a writer MUST include)
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(cholesterol('c1')), []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.match(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.checkConversationItem(misapplied('c2')).join(), /hdsRescaledFrom fails the check/);
+    });
+
+    it('[CNVRS2] writing: the key copied under the check; her correct in the printed unit rewrites it; a correct on the stored scale drops it', () => {
+      const item = (content) => ({ id: 'p-' + content.candidateId, about: DOC, content });
+      const confirmed = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.valueEventOf(item(cholesterol('c1')));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([confirmed.type, confirmed.content, confirmed.clientData.hdsRescaledFrom], ['concentration/mg-dl', 185, RESCALED]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(confirmed.clientData.hdsRefRange, { lowerLimit: 150, upperLimit: 200, text: '1,50 - 2,00' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(confirmed.clientData.hdsExtraction.corrected, undefined);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.valueEventOf(item(misapplied('c2'))).clientData.hdsRescaledFrom, undefined, 'a key that fails is never written');
+      // her figure, typed as printed: the same entry applied, the key rewritten, the printed unit kept
+      const printed = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.correctionInPrintedUnit(item(cholesterol('c1')), '1.9');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(printed, {
+        itemKey: 'body-blood-serum-cholesterol-total',
+        type: 'concentration/mg-dl',
+        content: 190,
+        clientData: { hdsTimePrecision: 'day', hdsRefRange: { lowerLimit: 150, upperLimit: 200, text: '1,50 - 2,00' }, hdsRescaledFrom: { value: 1.9, unit: 'g/L' } }
+      });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.correctionInPrintedUnit(item(cholesterol('c1')), '1.15').content, 115, 'on the digits, never 114.99999999999999');
+      const corrected = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.valueEventOf(item(cholesterol('c1')), { correction: printed });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([corrected.content, corrected.clientData.hdsRescaledFrom, corrected.clientData.hdsExtraction.corrected], [190, { value: 1.9, unit: 'g/L' }, true]);
+      // a correct on the stored scale: no key (none carried over from the proposal), the other keys as before
+      const stored = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.valueEventOf(item(cholesterol('c1')), { correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190 } });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([stored.content, stored.clientData.hdsRescaledFrom, stored.clientData.hdsRefRange?.upperLimit], [190, undefined, 200]);
+      const toMmol = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.valueEventOf(item(cholesterol('c1')), { correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mmol-l', content: 4.9, clientData: { ...cholesterol('c1').proposal.clientData } } });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(toMmol.clientData.hdsRescaledFrom, undefined, 'the proposal\'s key spread onto another unit is dropped');
+      // not a rescaled proposal, or one whose key fails: nothing to type in a printed unit; a comma figure throws
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.correctionInPrintedUnit(item(pv('c3')), '50'), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.correctionInPrintedUnit(item(misapplied('c2')), '1.9'), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.correctionInPrintedUnit(item(cholesterol('c1')), '1,9'), (e) => e.innerObject?.code === 'rescale-not-a-decimal');
+    });
+
+    it('[CNVRS3] acceptProposedValues: confirm and a printed-unit correct keep the key; a misapplied proposal and a forged correction key are refused rescaled-from', async () => {
+      const { person, rel: r, streams: s } = await setup();
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, s, DOC, [cholesterol('c1'), cholesterol('c2'), cholesterol('c3'), cholesterol('c4')]);
+      await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeProposedValues(person, s, DOC, [misapplied('c5')]), /hdsRescaledFrom fails the check/, 'the contact\'s writer refuses it');
+      // a contact that wrote it anyway (an older hds-lib, R8)
+      await person.apiOne('events.create', { streamIds: [s.received], type: 'message/hds-conversation-v1', content: misapplied('c5'), clientData: { related: { [DOC]: true } } }, 'event');
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.writeQuestion(person, s, identityQuestion);
+      await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.autoConfirmIdentity(person, r, { about: DOC, profile: PROFILE });
+      const shown = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.conversationOf(await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.listConversationItems(person, s, { about: DOC }), DOC);
+      const c2 = shown.proposedValues.find(p => p.candidateId === 'c2').item;
+      const res = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.acceptProposedValues(person, r, {
+        about: DOC,
+        shownAt: person.clock,
+        engines: ENGINES,
+        decisions: [
+          { candidateId: 'c1', action: 'confirm' },
+          { candidateId: 'c2', action: 'correct', correction: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcConversation.correctionInPrintedUnit(c2, '1.92') },
+          { candidateId: 'c3', action: 'correct', correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190, clientData: { hdsRescaledFrom: { value: 1.85, unit: 'g/L' } } } },
+          { candidateId: 'c4', action: 'correct', correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190 } },
+          { candidateId: 'c5', action: 'confirm' }
+        ]
+      });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(res.refused, [{ candidateId: 'c3', reason: 'rescaled-from' }, { candidateId: 'c5', reason: 'rescaled-from' }]);
+      const written = Object.fromEntries(res.answers.flatMap(a => a.written).map(w => [w.candidateId, person.events.get(w.eventId)]));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(Object.keys(written).sort(), ['c1', 'c2', 'c4']);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([written.c1.content, written.c1.clientData.hdsRescaledFrom], [185, RESCALED]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([written.c2.content, written.c2.clientData.hdsRescaledFrom, written.c2.clientData.hdsExtraction.corrected], [192, { value: 1.92, unit: 'g/L' }, true]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual([written.c4.content, written.c4.clientData.hdsRescaledFrom], [190, undefined]);
+    });
+  });
+
   describe('[CNV-T] a round trip', () => {
     it('[CNV40] the contact proposes and asks; her app reads, confirms her identity from her profile, confirms one value, corrects one, writes them; the contact reads the answers', async () => {
       const { person, contact, rel: r, streams } = await setup();
@@ -64929,6 +65181,74 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf({ ...add, content: { ...add.content, kind: 'change' } }, { document: doc, counts: true }));
   });
 
+  // data-model 4.101.0: total cholesterol printed `1,85 g/L`, stored 185 mg/dL by the item's entry g/L -> mg/dL x 100
+  const RESCALED = { value: 1.85, unit: 'g/L' };
+  const cholesterol = (candidateId, content = 185, over = {}) => ferritin(candidateId, content, {
+    printed: { label: 'Cholestérol total', value: '1,85', unit: 'g/L' },
+    proposal: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content, time: D, clientData: { hdsTimePrecision: 'day', hdsRescaledFrom: RESCALED } },
+    ...over
+  });
+
+  it('[HOV19] 4.101.0: a rescaled value handed over as proposed carries hdsRescaledFrom beside hdsExtraction; corrected, none; the writer\'s checks', () => {
+    const e = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue({ content: cholesterol('c1') }, { streamId: CORR, authorRole: 'physician' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(e, { writer: true }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.clientData, { hdsTimePrecision: 'day', hdsExtraction: { ...extraction, confirmedBy: 'contact' }, hdsRescaledFrom: RESCALED });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(e.content.corrected, { type: 'concentration/mg-dl', content: 185 });
+    const corrected = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue({ content: cholesterol('c1') }, { streamId: CORR, authorRole: 'physician', correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190 } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(corrected.clientData.hdsRescaledFrom, undefined, 'handed-over-corrected carries none');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue({ content: cholesterol('c2', 18500) }, { streamId: CORR, authorRole: 'physician' }).clientData.hdsRescaledFrom, undefined, 'x100 misapplied: never put on the add');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue({ content: cholesterol('c3', 185, { extraction: undefined }) }, { streamId: CORR, authorRole: 'physician' }).clientData.hdsRescaledFrom, undefined, 'only beside hdsExtraction');
+    // what a writer MUST include
+    const base = { streamId: CORR, kind: 'add', authorRole: 'physician', itemKey: 'body-blood-serum-cholesterol-total', corrected: { type: 'concentration/mg-dl', content: 185 }, time: D, extraction };
+    const codes = (p) => { try { _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.buildCorrection(p); } catch (err) { return err.innerObject?.issues?.map((i) => i.code + (i.field ? ':' + i.field : '')); } return []; };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(codes({ ...base, rescaledFrom: RESCALED }), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(codes({ ...base, rescaledFrom: RESCALED, corrected: { type: 'concentration/mg-dl', content: 18500 } }), ['rescaled-from']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(codes({ ...base, rescaledFrom: RESCALED, extraction: { ...extraction, corrected: true } }), ['field-for-kind:clientData.hdsRescaledFrom']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(codes({ ...base, rescaledFrom: RESCALED, extraction: undefined }), ['field-for-kind:clientData.hdsRescaledFrom']);
+    const change = { streamIds: [CORR], type: _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.ENTRY_CORRECTION, time: D, content: { kind: 'change', authorRole: 'other', itemKey: 'body-blood-serum-cholesterol-total', entryId: 'e1', entryModified: 1, corrected: { type: 'concentration/mg-dl', content: 185 } }, clientData: { related: { e1: true }, hdsRescaledFrom: RESCALED } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.corrections.checkCorrection(change, { writer: true }).some(i => i.field === 'clientData.hdsRescaledFrom'));
+    // an add sent before the key is superseded rather than reused
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.provenanceAdded({ ...e, clientData: { ...e.clientData, hdsRescaledFrom: undefined } }, e), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.provenanceAdded(e, e), false);
+  });
+
+  it('[HOV20] 4.101.0: applying a checked add copies hdsRescaledFrom only under the check against corrected; a failing key is dropped, the rest copied', () => {
+    const add = { id: 'ckcorr000002', ..._ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.correctionOfProposedValue({ content: cholesterol('c1') }, { streamId: CORR, authorRole: 'physician' }) };
+    const r = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf(add, { document: null, counts: true, now: 1773400000 });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(r.clientData.hdsRescaledFrom, RESCALED);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(r.clientData.hdsExtraction, add.clientData.hdsExtraction);
+    // a forged add: the content x100 misapplied, another unit, the key on a type that is not the entry's to
+    for (const forged of [
+      { ...add, content: { ...add.content, corrected: { type: 'concentration/mg-dl', content: 18500 } } },
+      { ...add, clientData: { ...add.clientData, hdsRescaledFrom: { value: 1.85, unit: 'mg/L' } } },
+      { ...add, content: { ...add.content, corrected: { type: 'concentration/mmol-l', content: 185 } } }
+    ]) {
+      const out = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf(forged, { document: null, counts: true, now: 1773400000 });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.strictEqual(out.clientData.hdsRescaledFrom, undefined, JSON.stringify(forged.content.corrected));
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(out.clientData.hdsExtraction && out.clientData.hdsCuration, 'the rest copied as before');
+    }
+    // no contact extraction: a plain add, no key either
+    const plain = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.addProvenanceOf({ ...add, clientData: { ...add.clientData, hdsExtraction: { ...extraction, confirmedBy: 'person' } } }, { document: null, counts: true });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(plain.clientData, { related: { ckcorr000002: true } });
+  });
+
+  it('[HOV21] 4.101.0: handOverProposedValues puts the key on the add sent as proposed only; a misapplied proposal is refused rescaled-from', async () => {
+    const { pro, rel, streams, her, contact } = await setup([cholesterol('c1'), cholesterol('c2')]);
+    // a contact that wrote a misapplied one anyway (an older hds-lib)
+    await pro.apiOne('events.create', { streamIds: [streams.received], type: 'message/hds-conversation-v1', content: cholesterol('c3', 18500), clientData: { related: { [DOC]: true } } }, 'event');
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'physician' };
+    const decisions = [
+      { candidateId: 'c1', action: 'confirm' },
+      { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190 } },
+      { candidateId: 'c3', action: 'confirm' }
+    ];
+    const out = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(out.refused, [{ candidateId: 'c3', reason: 'rescaled-from' }]);
+    const adds = [...her.events.values()].filter(e => e.type === 'correction/entry-v1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepStrictEqual(adds.map(e => [e.content.corrected.content, e.clientData.hdsRescaledFrom]), [[185, RESCALED], [190, undefined]]);
+  });
+
   it('[HOV2] her consent: on her corr- child, her own session only, read fresh by the contact; withdrawn by removing it', async () => {
     const { her, contact } = await setup([]);
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcHandOver.checkReaderCheckConsent(contact), (err) => err.innerObject?.reason === 'person-consent-required');
@@ -69216,8 +69536,8 @@ const CLIENT_DATA = { related: { doc1: true }, hdsTimePrecision: 'day', sourceKe
 const EVENT = { id: 'ev1', streamIds: ['body-vulva-bleeding'], type: 'ratio/proportion', content: 0.5, time: 1773316800, modified: 1773320000.5, modifiedBy: 'her', clientData: CLIENT_DATA };
 
 /** A fake connection: events.getOne / events.update on one event, with or without history. */
-function fakeConnection ({ keepsHistory = true, accessId = 'acc-curator' } = {}) {
-  let head = structuredClone(EVENT);
+function fakeConnection ({ keepsHistory = true, accessId = 'acc-curator', event = EVENT } = {}) {
+  let head = structuredClone(event);
   const history = [];
   const calls = [];
   return {
@@ -69353,6 +69673,47 @@ describe('[CURA] curation of a value (data-model 4.59.0)', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(restored.clientData.hdsCuration, undefined);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(restored.clientData.sourceKey, EVENT.clientData.sourceKey);
     await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'not-curated');
+  });
+
+  // data-model 4.101.0: a value rescaled by its item (1,85 g/L stored 185 mg/dL)
+  const RESCALED = { value: 1.85, unit: 'g/L' };
+  const RESCALED_EVENT = { ...EVENT, id: 'ev1', streamIds: ['body-blood-serum-cholesterol-total'], type: 'concentration/mg-dl', content: 185, clientData: { ...CLIENT_DATA, hdsRescaledFrom: RESCALED } };
+
+  it('[CURA12] staleRescaledFromOf / plainEditClientData: hdsRescaledFrom null when type, content or streamIds change, never on a time or index write', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.staleRescaledFromOf(RESCALED_EVENT, { content: 190 }), { hdsRescaledFrom: null });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.staleRescaledFromOf(RESCALED_EVENT, { type: 'concentration/mmol-l', content: 4.78 }), { hdsRescaledFrom: null });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.staleRescaledFromOf(RESCALED_EVENT, { streamIds: ['body-blood-serum-ldl'] }), { hdsRescaledFrom: null });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.staleRescaledFromOf(RESCALED_EVENT, { content: 185, time: EVENT.time + 86400 }), {}, 'the value unchanged');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.staleRescaledFromOf(RESCALED_EVENT, { clientData: { hdsPrintedIn: { d: true } } }), {});
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.staleRescaledFromOf(EVENT, { content: 1 }), {}, 'no key, nothing to null');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.plainEditClientData(RESCALED_EVENT, { content: 190 }), { hdsRescaledFrom: null });
+    const curated = { ...RESCALED_EVENT, clientData: { ...RESCALED_EVENT.clientData, hdsCuration: { activity: 'correct' } } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.plainEditClientData(curated, { content: 190 }), { hdsRescaledFrom: null, hdsCuration: null });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.plainEditClientData(curated, { time: EVENT.time + 86400 }), { hdsCuration: null });
+  });
+
+  it('[CURA13] a curation of the value nulls hdsRescaledFrom, not counted in changed; a change of time keeps it; the rollback writes it back', async () => {
+    const p = { role: 'physician', reason: 'misread', accessId: 'a', now: 1773400000 };
+    const { update, curation: c } = _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationUpdateOf(RESCALED_EVENT, { content: 190 }, p);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(update, { content: 190, clientData: { hdsRescaledFrom: null, hdsCuration: c } });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(c.changed, ['content']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationUpdateOf(RESCALED_EVENT, { time: EVENT.time + 86400 }, p).update.clientData.hdsRescaledFrom, undefined);
+    const conn = fakeConnection({ keepsHistory: false, event: RESCALED_EVENT });
+    await _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.rejects(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curateValue(conn, 'ev1', { content: 190 }, { role: 'other', reason: 'other' }), (e) => e.innerObject?.reason === 'no-history');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual([conn.head.content, conn.head.clientData.hdsRescaledFrom], [185, RESCALED], 'written back with its key');
+  });
+
+  it('[CURA14] Restore my value writes that version\'s hdsRescaledFrom back (or null when it carried none)', async () => {
+    const conn = fakeConnection({ event: RESCALED_EVENT });
+    await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curateValue(conn, 'ev1', { content: 190 }, { role: 'physician', reason: 'misread' });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(conn.head.clientData.hdsRescaledFrom, undefined, 'the curation dropped the stale key');
+    const { original } = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.curationHistoryOf(conn, 'ev1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreUpdateOf(conn.head, original), { content: 185, clientData: { hdsCuration: null, hdsRescaledFrom: RESCALED } });
+    const restored = await _ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreValue(conn, 'ev1');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual([restored.content, restored.clientData.hdsRescaledFrom], [185, RESCALED]);
+    // her version carried none, the curated one does (a later writer): null
+    const later = { ...RESCALED_EVENT, clientData: { ...RESCALED_EVENT.clientData, hdsCuration: { activity: 'correct' } } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.curation.restoreUpdateOf(later, { ...EVENT, type: RESCALED_EVENT.type, streamIds: RESCALED_EVENT.streamIds, content: 185 }).clientData, { hdsCuration: null, hdsRescaledFrom: null });
   });
 
   it('[CURA11] restoreValue refuses when the history no longer holds her version', async () => {
