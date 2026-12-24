@@ -13,7 +13,10 @@ import type { HDSItemDef, RescaleEntry } from './HDSItemDef.ts';
 
 export type { RescaleEntry };
 
-/** `clientData.hdsRescaledFrom`: the figure as printed (dot decimal) and the UCUM code of the unit as printed. */
+/** The clientData key (data-model 4.101.0). */
+export const RESCALED_FROM_KEY = 'hdsRescaledFrom';
+
+/** `clientData.hdsRescaledFrom`:the figure as printed (dot decimal) and the UCUM code of the unit as printed. */
 export interface RescaledFrom {
   value: number;
   unit: string;

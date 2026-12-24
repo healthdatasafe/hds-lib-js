@@ -205,6 +205,74 @@ describe('[HOV] a professional hands checked values to her (plan 128 D70)', func
     assert.throws(() => ho.addProvenanceOf({ ...add, content: { ...add.content, kind: 'change' } }, { document: doc, counts: true }));
   });
 
+  // data-model 4.101.0: total cholesterol printed `1,85 g/L`, stored 185 mg/dL by the item's entry g/L -> mg/dL x 100
+  const RESCALED = { value: 1.85, unit: 'g/L' };
+  const cholesterol = (candidateId, content = 185, over = {}) => ferritin(candidateId, content, {
+    printed: { label: 'Cholestérol total', value: '1,85', unit: 'g/L' },
+    proposal: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content, time: D, clientData: { hdsTimePrecision: 'day', hdsRescaledFrom: RESCALED } },
+    ...over
+  });
+
+  it('[HOV19] 4.101.0: a rescaled value handed over as proposed carries hdsRescaledFrom beside hdsExtraction; corrected, none; the writer\'s checks', () => {
+    const e = ho.correctionOfProposedValue({ content: cholesterol('c1') }, { streamId: CORR, authorRole: 'physician' });
+    assert.deepStrictEqual(corrections.checkCorrection(e, { writer: true }), []);
+    assert.deepStrictEqual(e.clientData, { hdsTimePrecision: 'day', hdsExtraction: { ...extraction, confirmedBy: 'contact' }, hdsRescaledFrom: RESCALED });
+    assert.deepStrictEqual(e.content.corrected, { type: 'concentration/mg-dl', content: 185 });
+    const corrected = ho.correctionOfProposedValue({ content: cholesterol('c1') }, { streamId: CORR, authorRole: 'physician', correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190 } });
+    assert.strictEqual(corrected.clientData.hdsRescaledFrom, undefined, 'handed-over-corrected carries none');
+    assert.strictEqual(ho.correctionOfProposedValue({ content: cholesterol('c2', 18500) }, { streamId: CORR, authorRole: 'physician' }).clientData.hdsRescaledFrom, undefined, 'x100 misapplied: never put on the add');
+    assert.strictEqual(ho.correctionOfProposedValue({ content: cholesterol('c3', 185, { extraction: undefined }) }, { streamId: CORR, authorRole: 'physician' }).clientData.hdsRescaledFrom, undefined, 'only beside hdsExtraction');
+    // what a writer MUST include
+    const base = { streamId: CORR, kind: 'add', authorRole: 'physician', itemKey: 'body-blood-serum-cholesterol-total', corrected: { type: 'concentration/mg-dl', content: 185 }, time: D, extraction };
+    const codes = (p) => { try { corrections.buildCorrection(p); } catch (err) { return err.innerObject?.issues?.map((i) => i.code + (i.field ? ':' + i.field : '')); } return []; };
+    assert.deepStrictEqual(codes({ ...base, rescaledFrom: RESCALED }), []);
+    assert.deepStrictEqual(codes({ ...base, rescaledFrom: RESCALED, corrected: { type: 'concentration/mg-dl', content: 18500 } }), ['rescaled-from']);
+    assert.deepStrictEqual(codes({ ...base, rescaledFrom: RESCALED, extraction: { ...extraction, corrected: true } }), ['field-for-kind:clientData.hdsRescaledFrom']);
+    assert.deepStrictEqual(codes({ ...base, rescaledFrom: RESCALED, extraction: undefined }), ['field-for-kind:clientData.hdsRescaledFrom']);
+    const change = { streamIds: [CORR], type: corrections.ENTRY_CORRECTION, time: D, content: { kind: 'change', authorRole: 'other', itemKey: 'body-blood-serum-cholesterol-total', entryId: 'e1', entryModified: 1, corrected: { type: 'concentration/mg-dl', content: 185 } }, clientData: { related: { e1: true }, hdsRescaledFrom: RESCALED } };
+    assert.ok(corrections.checkCorrection(change, { writer: true }).some(i => i.field === 'clientData.hdsRescaledFrom'));
+    // an add sent before the key is superseded rather than reused
+    assert.strictEqual(ho.provenanceAdded({ ...e, clientData: { ...e.clientData, hdsRescaledFrom: undefined } }, e), true);
+    assert.strictEqual(ho.provenanceAdded(e, e), false);
+  });
+
+  it('[HOV20] 4.101.0: applying a checked add copies hdsRescaledFrom only under the check against corrected; a failing key is dropped, the rest copied', () => {
+    const add = { id: 'ckcorr000002', ...ho.correctionOfProposedValue({ content: cholesterol('c1') }, { streamId: CORR, authorRole: 'physician' }) };
+    const r = ho.addProvenanceOf(add, { document: null, counts: true, now: 1773400000 });
+    assert.deepStrictEqual(r.clientData.hdsRescaledFrom, RESCALED);
+    assert.deepStrictEqual(r.clientData.hdsExtraction, add.clientData.hdsExtraction);
+    // a forged add: the content x100 misapplied, another unit, the key on a type that is not the entry's to
+    for (const forged of [
+      { ...add, content: { ...add.content, corrected: { type: 'concentration/mg-dl', content: 18500 } } },
+      { ...add, clientData: { ...add.clientData, hdsRescaledFrom: { value: 1.85, unit: 'mg/L' } } },
+      { ...add, content: { ...add.content, corrected: { type: 'concentration/mmol-l', content: 185 } } }
+    ]) {
+      const out = ho.addProvenanceOf(forged, { document: null, counts: true, now: 1773400000 });
+      assert.strictEqual(out.clientData.hdsRescaledFrom, undefined, JSON.stringify(forged.content.corrected));
+      assert.ok(out.clientData.hdsExtraction && out.clientData.hdsCuration, 'the rest copied as before');
+    }
+    // no contact extraction: a plain add, no key either
+    const plain = ho.addProvenanceOf({ ...add, clientData: { ...add.clientData, hdsExtraction: { ...extraction, confirmedBy: 'person' } } }, { document: null, counts: true });
+    assert.deepStrictEqual(plain.clientData, { related: { ckcorr000002: true } });
+  });
+
+  it('[HOV21] 4.101.0: handOverProposedValues puts the key on the add sent as proposed only; a misapplied proposal is refused rescaled-from', async () => {
+    const { pro, rel, streams, her, contact } = await setup([cholesterol('c1'), cholesterol('c2')]);
+    // a contact that wrote a misapplied one anyway (an older hds-lib)
+    await pro.apiOne('events.create', { streamIds: [streams.received], type: 'message/hds-conversation-v1', content: cholesterol('c3', 18500), clientData: { related: { [DOC]: true } } }, 'event');
+    await ho.setReaderCheckConsent(her, CORR, true);
+    const to = { connection: contact, streamId: CORR, authorRole: 'physician' };
+    const decisions = [
+      { candidateId: 'c1', action: 'confirm' },
+      { candidateId: 'c2', action: 'correct', correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190 } },
+      { candidateId: 'c3', action: 'confirm' }
+    ];
+    const out = await ho.handOverProposedValues(pro, rel, { about: DOC, decisions, shownAt: pro.clock, engines: ENGINES, to });
+    assert.deepStrictEqual(out.refused, [{ candidateId: 'c3', reason: 'rescaled-from' }]);
+    const adds = [...her.events.values()].filter(e => e.type === 'correction/entry-v1');
+    assert.deepStrictEqual(adds.map(e => [e.content.corrected.content, e.clientData.hdsRescaledFrom]), [[185, RESCALED], [190, undefined]]);
+  });
+
   it('[HOV2] her consent: on her corr- child, her own session only, read fresh by the contact; withdrawn by removing it', async () => {
     const { her, contact } = await setup([]);
     await assert.rejects(ho.checkReaderCheckConsent(contact), (err) => err.innerObject?.reason === 'person-consent-required');

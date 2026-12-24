@@ -7,6 +7,7 @@
 import { pryv } from '../patchedPryv.ts';
 import { HDSLibError } from '../errors.ts';
 import { PROFESSIONAL_ROLES } from '../HDSModel/corrections.ts';
+import { RESCALED_FROM_KEY } from '../HDSModel/rescale.ts';
 import type { ProfessionalRole } from '../HDSModel/corrections.ts';
 
 export const CURATION_KEY = 'hdsCuration';
@@ -57,6 +58,8 @@ export interface CurationChange {
 export type CurationBadge = 'corrected' | 'confirmed' | 'changed' | 'checked';
 
 const VALUE_FIELDS = ['type', 'content', 'time', 'duration', 'streamIds'] as const;
+/** The fields whose change makes `hdsRescaledFrom` stale (data-model 4.101.0): the value and its item. */
+const RESCALE_FIELDS = ['type', 'content', 'streamIds'] as const;
 
 /**
  * The curation of a value event, read tolerantly (readers never validate the key on read): null when there is none, or
@@ -168,9 +171,22 @@ export interface CurateParams {
 }
 
 /**
+ * The stale-key rule of `hdsRescaledFrom` (data-model 4.101.0, PROVENANCE.md § clientData.hdsRescaledFrom): `{
+ * hdsRescaledFrom: null }` to merge into the `clientData` of an `events.update` that changes the event's `type`,
+ * `content` or `streamIds` while it carries the key (a curation, an applied correction, an edit in a form; `events.update`
+ * merges `clientData` by key, so the key would otherwise survive), else `{}` (an index write, a change of `time`). Never
+ * counted in `hdsCuration.changed`. Her `correct` typed in the printed unit rewrites the key instead (`cmcConversation`).
+ */
+export function staleRescaledFromOf (event: { clientData?: Record<string, any> | null } & Record<string, any>, update: Record<string, any>): Record<string, null> {
+  if (event?.clientData?.[RESCALED_FROM_KEY] == null) return {};
+  return RESCALE_FIELDS.some(f => Object.hasOwn(update ?? {}, f) && !same(event[f], update[f])) ? { [RESCALED_FROM_KEY]: null } : {};
+}
+
+/**
  * The `events.update` of a curator's correction (`appliedBy: curator`): the changed fields and `hdsCuration`, with
  * `replacesModified` = the event's `modified`. Refuses a trashed event, a field or clientData key a curation does not
- * change, and a change that changes nothing.
+ * change, and a change that changes nothing. 2.145.0 (data-model 4.101.0): a change of `type`, `content` or `streamIds`
+ * also writes `hdsRescaledFrom: null` when the event carries it (`staleRescaledFromOf`), not listed in `changed`.
  */
 export function curationUpdateOf (event: Record<string, any>, change: CurationChange, params: CurateParams & { accessId: string }): { update: Record<string, any>; curation: Curation } {
   if (event.trashed === true) throw new HDSLibError('curateValue: the event is trashed', { reason: 'trashed' });
@@ -194,16 +210,20 @@ export function curationUpdateOf (event: Record<string, any>, change: CurationCh
   };
   const update: Record<string, any> = {};
   for (const f of VALUE_FIELDS) if (changed.includes(f)) update[f] = (change as any)[f];
-  update.clientData = { ...(changed.includes('clientData') ? change.clientData : {}), [CURATION_KEY]: curation };
+  update.clientData = { ...(changed.includes('clientData') ? change.clientData : {}), ...staleRescaledFromOf(event, update), [CURATION_KEY]: curation };
   return { update, curation };
 }
 
-/** The update that writes the replaced version's fields back (a refused curation's rollback, or her "Restore my value"). */
+/**
+ * The update that writes the replaced version's fields back (a refused curation's rollback). 4.101.0: with its
+ * `hdsRescaledFrom` when the value or its item is written back (the key it carried, or null).
+ */
 function writeBackOf (version: Record<string, any>, changed: string[], curationValue: unknown): Record<string, any> {
   const update: Record<string, any> = {};
   for (const f of VALUE_FIELDS) if (changed.includes(f)) update[f] = version[f] ?? null;
   update.clientData = { [CURATION_KEY]: curationValue ?? null };
   if (changed.includes('clientData')) for (const k of CURATION_CLIENT_DATA_KEYS) update.clientData[k] = version.clientData?.[k] ?? null;
+  if (RESCALE_FIELDS.some(f => changed.includes(f))) update.clientData[RESCALED_FROM_KEY] = version.clientData?.[RESCALED_FROM_KEY] ?? null;
   return update;
 }
 
@@ -229,11 +249,14 @@ export async function curateValue (connection: pryv.Connection, eventId: string,
 
 /**
  * The clientData to add to a plain edit of a value (PROVENANCE.md § It describes the current version): `hdsCuration: null`
- * when the edit changes a value field of a curated event, else nothing (an index write leaves the key).
+ * when the edit changes a value field of a curated event, else nothing (an index write leaves the key). 2.145.0
+ * (data-model 4.101.0): also `hdsRescaledFrom: null` when the edit changes `type`, `content` or `streamIds` of an event
+ * that carries it (`staleRescaledFromOf`).
  */
 export function plainEditClientData (event: { clientData?: Record<string, any> } & Record<string, any>, update: Record<string, any>): Record<string, null> {
-  if (event.clientData?.[CURATION_KEY] == null) return {};
-  return VALUE_FIELDS.some(f => Object.hasOwn(update, f) && !same(event[f], update[f])) ? { [CURATION_KEY]: null } : {};
+  const out: Record<string, null> = { ...staleRescaledFromOf(event, update) };
+  if (event.clientData?.[CURATION_KEY] != null && VALUE_FIELDS.some(f => Object.hasOwn(update, f) && !same(event[f], update[f]))) out[CURATION_KEY] = null;
+  return out;
 }
 
 /**
@@ -249,13 +272,14 @@ export async function curationHistoryOf (connection: pryv.Connection, eventId: s
 /**
  * The `events.update` of her "Restore my value" (PROVENANCE.md § Restore my value): the value fields and the clientData
  * keys a curation may change, back as in `original`, and `hdsCuration: null`. Only what differs is written; the other
- * clientData keys are left as they are (an index written meanwhile stays).
+ * clientData keys are left as they are (an index written meanwhile stays). 2.145.0 (data-model 4.101.0): with that
+ * version's `hdsRescaledFrom` (the key it carried, or null when it carried none), when it differs.
  */
 export function restoreUpdateOf (event: Record<string, any>, original: Record<string, any>): Record<string, any> {
   const update: Record<string, any> = {};
   for (const f of VALUE_FIELDS) if (!same(event[f], original[f])) update[f] = original[f] ?? null;
   update.clientData = { [CURATION_KEY]: null };
-  for (const k of CURATION_CLIENT_DATA_KEYS) if (!same(event.clientData?.[k], original.clientData?.[k])) update.clientData[k] = original.clientData?.[k] ?? null;
+  for (const k of [...CURATION_CLIENT_DATA_KEYS, RESCALED_FROM_KEY]) if (!same(event.clientData?.[k], original.clientData?.[k])) update.clientData[k] = original.clientData?.[k] ?? null;
   return update;
 }
 
