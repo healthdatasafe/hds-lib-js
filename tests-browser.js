@@ -19618,6 +19618,19 @@ class HDSItemDef {
             return [];
         return this.eventTypes.filter((type) => this.isPlausible(value, type) === true);
     }
+    /**
+     * The item's `number.rescale` list (data-model 4.100.0, D28; BLOOD-CHEMISTRY.md § Units, "Store as printed"), in
+     * declared order; `[]` when it has none (every item of a pack before 4.101.0) or for an entry that is malformed.
+     * Match a printed unit with `findRescale` (by UCUM reading, never by the string).
+     */
+    get rescaleEntries() {
+        const list = this.#data.number?.rescale;
+        if (!Array.isArray(list))
+            return [];
+        return list
+            .filter((e) => typeof e?.from === 'string' && typeof e.to === 'string' && typeof e.factor === 'number')
+            .map(({ from, to, factor }) => ({ from, to, factor }));
+    }
     /** label Localized */
     get label() {
         return (0, localizeText_ts_1.localizeText)(this.#data.label);
@@ -24979,6 +24992,200 @@ function computeReminders(itemDefs, events, overrides, now, timeZone) {
         return (IMPORTANCE_ORDER[b.importance] || 0) - (IMPORTANCE_ORDER[a.importance] || 0);
     });
     return results;
+}
+
+
+/***/ },
+
+/***/ "./ts/HDSModel/rescale.ts"
+/*!********************************!*\
+  !*** ./ts/HDSModel/rescale.ts ***!
+  \********************************/
+(__unused_webpack_module, exports, __webpack_require__) {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.ucumUnitKey = ucumUnitKey;
+exports.sameUcumReading = sameUcumReading;
+exports.shiftDecimal = shiftDecimal;
+exports.rescaleExponent = rescaleExponent;
+exports.findRescale = findRescale;
+exports.rescalePrinted = rescalePrinted;
+exports.checkRescaledFrom = checkRescaledFrom;
+exports.checkedRescaledFrom = checkedRescaledFrom;
+exports.rescaledFromText = rescaledFromText;
+const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
+const labResults_ts_1 = __webpack_require__(/*! ./labResults.js */ "./ts/HDSModel/labResults.ts");
+// ---- the UCUM reading (data-model src/fhir.js ucumUnitKey, the importer's reading: keep both identical) ---- //
+const UCUM_PREFIX = { k: 3, '': 0, d: -1, c: -2, m: -3, u: -6, n: -9, p: -12, f: -15 };
+const UCUM_TEN = /^10[*^]([+-]?\d{1,2})?$/;
+const UCUM_UNIT = /^(k|d|c|m|u|n|p|f)?(g|L|l|mol|eq|U|\[IU\]|\[iU\])$/;
+/**
+ * The unit a UCUM code stands for, as the importer compares it (data-model `fhir.ucumUnitKey`, hds-fhir-js
+ * `sameUcum`): annotations dropped, and one unit written with other powers of ten is one unit (`ug/L` and `ng/mL`
+ * both read `10^-6 g/L`, `g/l` reads as `g/L`). Only products and quotients of a power of ten and of
+ * `g L mol eq U [IU]` with a prefix are read so: anything else reads `as written: <code>` (`mcg/dL` is not UCUM).
+ * Units are never cancelled and nothing is converted.
+ */
+function ucumUnitKey(unit) {
+    const bare = unit.replace(/\{[^}]*\}/g, '') || '1';
+    let exponent = 0;
+    const over = [];
+    const under = [];
+    for (const [, sign, term] of (bare.startsWith('/') ? bare : `.${bare}`).matchAll(/([/.])([^/.]*)/g)) {
+        const s = sign === '/' ? -1 : 1;
+        const ten = UCUM_TEN.exec(term);
+        if (ten != null) {
+            exponent += s * Number(ten[1] ?? 1);
+            continue;
+        }
+        const m = UCUM_UNIT.exec(term);
+        if (m == null)
+            return `as written: ${bare}`;
+        exponent += s * UCUM_PREFIX[m[1] ?? ''];
+        (s === 1 ? over : under).push(m[2] === 'l' ? 'L' : m[2] === '[iU]' ? '[IU]' : m[2]);
+    }
+    return `10^${exponent} ${over.sort().join('.')}/${under.sort().join('.')}`;
+}
+/** Whether two UCUM codes read as one unit (`ucumUnitKey`): `ng/mL` and `ug/L` do, `mg/dL` and `mg/L` do not. */
+function sameUcumReading(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string')
+        return false;
+    return ucumUnitKey(a) === ucumUnitKey(b);
+}
+// ---- the decimal shift ---- //
+const DECIMAL = /^(-)?(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
+/**
+ * `value` (a decimal string, dot decimal, optional exponent `e`/`E` as `String(number)` gives it) with its decimal
+ * point moved `k` places (k > 0 to the right), on the digits, never by a float product (4.35 × 0.1 is
+ * 0.43499999999999994). The result has no exponent, no leading zero but the one before the point, no trailing zero
+ * after it and no point when integral; a leading `-` is kept (zero is `0`). Throws an `HDSLibError` on a value that is
+ * not such a decimal, or a `k` that is not an integer.
+ */
+function shiftDecimal(value, k) {
+    const m = typeof value === 'string' ? DECIMAL.exec(value) : null;
+    if (m == null || (m[2] + (m[3] ?? '')) === '') {
+        throw new errors_ts_1.HDSLibError(`shiftDecimal: "${value}" is not a decimal number`, { code: 'rescale-not-a-decimal', value });
+    }
+    if (!Number.isInteger(k))
+        throw new errors_ts_1.HDSLibError(`shiftDecimal: k must be an integer, got ${k}`, { code: 'rescale-bad-k', k });
+    let digits = m[2] + (m[3] ?? '');
+    let point = m[2].length + Number(m[4] ?? 0) + k;
+    const lead = digits.match(/^0*/)[0].length;
+    digits = digits.slice(lead);
+    point -= lead;
+    digits = digits.replace(/0+$/, '');
+    if (digits === '')
+        return '0';
+    let text;
+    if (point <= 0)
+        text = '0.' + '0'.repeat(-point) + digits;
+    else if (point >= digits.length)
+        text = digits + '0'.repeat(point - digits.length);
+    else
+        text = digits.slice(0, point) + '.' + digits.slice(point);
+    return (m[1] ?? '') + text;
+}
+/** The k of a factor 10^k (100 → 2, 0.1 → -1), or null when the factor is not an exact power of ten. */
+function rescaleExponent(factor) {
+    if (typeof factor !== 'number' || !(factor > 0) || !Number.isFinite(factor))
+        return null;
+    const k = Math.round(Math.log10(factor));
+    return Number('1e' + k) === factor ? k : null;
+}
+// ---- the item's list ---- //
+/**
+ * The entry of the item's `number.rescale` whose `from` reads as `printedUnit` (`sameUcumReading`), or null: a unit
+ * the item offers, or one neither offered nor listed (`unit-not-offered`), has none. The list is the item's, never a
+ * unit's.
+ */
+function findRescale(itemDef, printedUnit) {
+    if (itemDef == null || typeof printedUnit !== 'string')
+        return null;
+    return itemDef.rescaleEntries.find((e) => sameUcumReading(e.from, printedUnit) && rescaleExponent(e.factor) != null) ?? null;
+}
+/**
+ * The value a writer stores for a figure printed in `printedUnit` on this item, when its `number.rescale` lists that
+ * unit; null otherwise (store it as printed, or not at all). `content` is the figure shifted on its digits;
+ * `hdsRescaledFrom` keeps the figure and `printedUnit` as given (`ng/L` stays `ng/L` on an entry written `pg/mL`).
+ * `opts.refRange`: printed limits shifted the same way, `text` kept as printed (a range printed in a third unit: pass
+ * its `text` only). With a comparator, pass the printed limit as `value`: the comparator and the description are the
+ * writer's to keep. Plausibility against `number.plausible` stays the writer's check (`isPlausible`). Throws an
+ * `HDSLibError` on a figure that is not a dot-decimal number.
+ */
+function rescalePrinted(itemDef, value, printedUnit, opts = {}) {
+    const entry = findRescale(itemDef, printedUnit);
+    if (entry == null)
+        return null;
+    const k = rescaleExponent(entry.factor);
+    const printed = decimalText(value);
+    const result = {
+        eventType: entry.to,
+        content: Number(shiftDecimal(printed, k)),
+        hdsRescaledFrom: { value: Number(printed), unit: printedUnit },
+        entry
+    };
+    if (opts.refRange != null) {
+        const range = {};
+        const { lowerLimit, upperLimit, text } = opts.refRange;
+        if (lowerLimit != null)
+            range.lowerLimit = Number(shiftDecimal(decimalText(lowerLimit), k));
+        if (upperLimit != null)
+            range.upperLimit = Number(shiftDecimal(decimalText(upperLimit), k));
+        if (text != null)
+            range.text = text;
+        result.hdsRefRange = range;
+    }
+    return result;
+}
+function decimalText(value) {
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value))
+            throw new errors_ts_1.HDSLibError(`rescale: ${value} is not a finite number`, { code: 'rescale-not-a-decimal', value });
+        return String(value);
+    }
+    return typeof value === 'string' ? value.trim() : value;
+}
+// ---- the reader's check ---- //
+/**
+ * The reader's check of `clientData.hdsRescaledFrom` (PROVENANCE.md, CONVERSATION.md R9): true when an entry of the
+ * item's list has a `from` that reads as `hdsRescaledFrom.unit` and a `to` equal to `eventType`, and `content` is
+ * `hdsRescaledFrom.value` with its decimal point moved by that entry's k
+ * (`Number(shiftDecimal(String(value), k)) === content`). False otherwise: a reader then ignores the key (`content`
+ * wins), and a proposal carrying it is not confirmable. Never throws.
+ */
+function checkRescaledFrom(itemDef, eventType, content, hdsRescaledFrom) {
+    if (itemDef == null || typeof eventType !== 'string' || typeof content !== 'number' || !Number.isFinite(content))
+        return false;
+    const key = hdsRescaledFrom;
+    if (key == null || typeof key !== 'object' || typeof key.value !== 'number' || !Number.isFinite(key.value) || typeof key.unit !== 'string')
+        return false;
+    const entry = findRescale(itemDef, key.unit);
+    if (entry == null || entry.to !== eventType)
+        return false;
+    return Number(shiftDecimal(String(key.value), rescaleExponent(entry.factor))) === content;
+}
+/** `event.clientData.hdsRescaledFrom` when it passes `checkRescaledFrom` on `itemDef`, else null (ignore the key). */
+function checkedRescaledFrom(itemDef, event) {
+    const key = event?.clientData?.hdsRescaledFrom;
+    if (event == null || !checkRescaledFrom(itemDef, event.type, event.content, key))
+        return null;
+    return { value: key.value, unit: key.unit };
+}
+/**
+ * The printed figure and unit of a rescaled value, for display beside the stored value ("printed 1.85 g/L"), or null
+ * when the event carries no key or the key fails the reader's check. It comes from `hdsRescaledFrom`, not from the
+ * item's options (its unit is not one of them): the figure without exponent (dot decimal), the UCUM code made readable
+ * (`ug/L` → `µg/L`, `labUnitText`).
+ */
+function rescaledFromText(itemDef, event) {
+    const key = checkedRescaledFrom(itemDef, event);
+    if (key == null)
+        return null;
+    const unit = (0, labResults_ts_1.labUnitText)({ unit: key.unit });
+    const figure = shiftDecimal(String(key.value), 0);
+    return unit ? `${figure} ${unit}` : figure;
 }
 
 
@@ -39336,8 +39543,8 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.labResultThemeOf = exports.labResultThemesOf = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.getPryvDefaultTimeouts = exports.setPryvDefaultTimeouts = exports.PRYV_DEFAULT_TIMEOUTS = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
-exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.nutritionRegimenText = exports.nutritionRegimenState = exports.checkNutritionRegimen = exports.NUTRITION_REGIMEN = exports.codedStreamForTheme = exports.codedStreamFor = void 0;
-exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcReach = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = void 0;
+exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.nutritionRegimenText = exports.nutritionRegimenState = exports.checkNutritionRegimen = exports.NUTRITION_REGIMEN = exports.rescaledFromText = exports.checkedRescaledFrom = exports.checkRescaledFrom = exports.rescalePrinted = exports.findRescale = exports.rescaleExponent = exports.shiftDecimal = exports.sameUcumReading = exports.ucumUnitKey = exports.codedStreamForTheme = exports.codedStreamFor = void 0;
+exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcReach = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -39404,6 +39611,16 @@ Object.defineProperty(exports, "labResultThemesOf", ({ enumerable: true, get: fu
 Object.defineProperty(exports, "labResultThemeOf", ({ enumerable: true, get: function () { return labResults_ts_1.labResultThemeOf; } }));
 Object.defineProperty(exports, "codedStreamFor", ({ enumerable: true, get: function () { return labResults_ts_1.codedStreamFor; } }));
 Object.defineProperty(exports, "codedStreamForTheme", ({ enumerable: true, get: function () { return labResults_ts_1.codedStreamForTheme; } }));
+const rescale_ts_1 = __webpack_require__(/*! ./HDSModel/rescale.js */ "./ts/HDSModel/rescale.ts");
+Object.defineProperty(exports, "ucumUnitKey", ({ enumerable: true, get: function () { return rescale_ts_1.ucumUnitKey; } }));
+Object.defineProperty(exports, "sameUcumReading", ({ enumerable: true, get: function () { return rescale_ts_1.sameUcumReading; } }));
+Object.defineProperty(exports, "shiftDecimal", ({ enumerable: true, get: function () { return rescale_ts_1.shiftDecimal; } }));
+Object.defineProperty(exports, "rescaleExponent", ({ enumerable: true, get: function () { return rescale_ts_1.rescaleExponent; } }));
+Object.defineProperty(exports, "findRescale", ({ enumerable: true, get: function () { return rescale_ts_1.findRescale; } }));
+Object.defineProperty(exports, "rescalePrinted", ({ enumerable: true, get: function () { return rescale_ts_1.rescalePrinted; } }));
+Object.defineProperty(exports, "checkRescaledFrom", ({ enumerable: true, get: function () { return rescale_ts_1.checkRescaledFrom; } }));
+Object.defineProperty(exports, "checkedRescaledFrom", ({ enumerable: true, get: function () { return rescale_ts_1.checkedRescaledFrom; } }));
+Object.defineProperty(exports, "rescaledFromText", ({ enumerable: true, get: function () { return rescale_ts_1.rescaledFromText; } }));
 const nutrition_ts_1 = __webpack_require__(/*! ./HDSModel/nutrition.js */ "./ts/HDSModel/nutrition.ts");
 Object.defineProperty(exports, "NUTRITION_REGIMEN", ({ enumerable: true, get: function () { return nutrition_ts_1.NUTRITION_REGIMEN; } }));
 Object.defineProperty(exports, "checkNutritionRegimen", ({ enumerable: true, get: function () { return nutrition_ts_1.checkNutritionRegimen; } }));
@@ -39560,6 +39777,15 @@ const HDSLib = {
     labResultThemeOf: labResults_ts_1.labResultThemeOf,
     codedStreamFor: labResults_ts_1.codedStreamFor,
     codedStreamForTheme: labResults_ts_1.codedStreamForTheme,
+    ucumUnitKey: rescale_ts_1.ucumUnitKey,
+    sameUcumReading: rescale_ts_1.sameUcumReading,
+    shiftDecimal: rescale_ts_1.shiftDecimal,
+    rescaleExponent: rescale_ts_1.rescaleExponent,
+    findRescale: rescale_ts_1.findRescale,
+    rescalePrinted: rescale_ts_1.rescalePrinted,
+    checkRescaledFrom: rescale_ts_1.checkRescaledFrom,
+    checkedRescaledFrom: rescale_ts_1.checkedRescaledFrom,
+    rescaledFromText: rescale_ts_1.rescaledFromText,
     NUTRITION_REGIMEN: nutrition_ts_1.NUTRITION_REGIMEN,
     checkNutritionRegimen: nutrition_ts_1.checkNutritionRegimen,
     nutritionRegimenState: nutrition_ts_1.nutritionRegimenState,
@@ -77658,6 +77884,199 @@ describe('[RQPF] requester profile (plan 147)', function () {
 
 /***/ },
 
+/***/ "./tests/rescale.test.js"
+/*!*******************************!*\
+  !*** ./tests/rescale.test.js ***!
+  \*******************************/
+(__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony import */ var _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./test-utils/deps-node.js */ "./tests/test-utils/deps-browser.js");
+/* harmony import */ var _ts_HDSModel_HDSModel_ts__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ts/HDSModel/HDSModel.ts */ "./ts/HDSModel/HDSModel.ts");
+/* harmony import */ var _ts_HDSModel_HDSItemDef_ts__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../ts/HDSModel/HDSItemDef.ts */ "./ts/HDSModel/HDSItemDef.ts");
+/* harmony import */ var _ts_index_ts__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ../ts/index.ts */ "./ts/index.ts");
+
+
+
+
+
+/**
+ * A value rescaled by its item (data-model 4.100.0 `number.rescale`, 4.101.0 `clientData.hdsRescaledFrom`):
+ * the shared test vectors published with the pack, run against the live pack, and direct unit tests.
+ */
+
+const MODEL_BASE = 'https://model.datasafe.dev';
+
+function cholesterol () {
+  return new _ts_HDSModel_HDSItemDef_ts__WEBPACK_IMPORTED_MODULE_2__.HDSItemDef('body-blood-serum-cholesterol-total', {
+    streamId: 'body-blood-serum-cholesterol-total',
+    type: 'number',
+    variations: { eventType: { options: [{ value: 'concentration/mg-dl', label: 'mg/dL' }, { value: 'concentration/mmol-l', label: 'mmol/L' }] } },
+    number: { rescale: [{ from: 'g/L', to: 'concentration/mg-dl', factor: 100 }, { from: 'bad' }] },
+    fhir: { value: { kind: 'quantity', units: { 'concentration/mg-dl': 'mg/dL', 'concentration/mmol-l': 'mmol/L' } } }
+  });
+}
+
+describe('[RSC] rescaled values (number.rescale, hdsRescaledFrom)', function () {
+  describe('[RSC-V] the shared test vectors (test-vectors/rescale.json) on the live pack', function () {
+    this.timeout(30000);
+    let vectors;
+    let model;
+    before(async () => {
+      vectors = await (await fetch(`${MODEL_BASE}/test-vectors/rescale.json`, { headers: { accept: 'application/json' } })).json();
+      model = new _ts_HDSModel_HDSModel_ts__WEBPACK_IMPORTED_MODULE_1__.HDSModel(`${MODEL_BASE}/pack.json`);
+      await model.load();
+    });
+
+    it('[RSC-V0] the pack carries the lists (4.101.0 or later)', () => {
+      const [major, minor] = model.modelData.version.split('.').map(Number);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(major > 4 || (major === 4 && minor >= 101), `pack ${model.modelData.version}`);
+      for (const key of ['shiftDecimal', 'ucumReading', 'readerCheck', 'write']) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(vectors[key].length > 0, key);
+    });
+
+    it('[RSC-V1] shiftDecimal: every vector', () => {
+      for (const { value, k, result } of vectors.shiftDecimal) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)(value, k), result, `${value} k=${k}`);
+    });
+
+    it('[RSC-V2] ucumReading: every vector', () => {
+      for (const { a, b, same } of vectors.ucumReading) {
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)(a, b), same, `${a} ~ ${b}`);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)(b, a), same, `${b} ~ ${a}`);
+      }
+    });
+
+    it('[RSC-V3] readerCheck: every vector', () => {
+      for (const v of vectors.readerCheck) {
+        const itemDef = model.itemsDefs.forKey(v.itemKey);
+        const msg = `${v.itemKey} ${v.type} ${v.content} ${JSON.stringify(v.hdsRescaledFrom)}${v.why ? ` (${v.why})` : ''}`;
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.checkRescaledFrom)(itemDef, v.type, v.content, v.hdsRescaledFrom), v.valid, msg);
+        const event = { streamIds: [itemDef.data.streamId], type: v.type, content: v.content, clientData: { hdsRescaledFrom: v.hdsRescaledFrom } };
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.checkedRescaledFrom)(itemDef, event) != null, v.valid, msg);
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaledFromText)(itemDef, event) != null, v.valid, msg);
+      }
+    });
+
+    it('[RSC-V4] write: every vector', () => {
+      for (const v of vectors.write) {
+        const itemDef = model.itemsDefs.forKey(v.itemKey);
+        const { value, unit, refRange, comparator } = v.printed;
+        const r = (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescalePrinted)(itemDef, value, unit, refRange ? { refRange } : {});
+        let event;
+        if (r == null) {
+          // a unit the item offers: stored as printed, no key
+          const [type] = Object.entries(itemDef.data.fhir.value.units).find(([, u]) => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)(u, unit));
+          const clientData = {};
+          if (refRange) clientData.hdsRefRange = { lowerLimit: Number(refRange.lowerLimit), upperLimit: Number(refRange.upperLimit), text: refRange.text };
+          event = { type, content: Number(value), clientData };
+        } else {
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(r.hdsRescaledFrom.unit, unit, 'the unit as printed');
+          const clientData = {};
+          if (r.hdsRefRange) clientData.hdsRefRange = r.hdsRefRange;
+          if (comparator) clientData.hdsComparator = comparator;
+          clientData.hdsRescaledFrom = r.hdsRescaledFrom;
+          event = { type: r.eventType, content: r.content, ...(comparator ? { description: `${comparator} ${value} ${unit}` } : {}), clientData };
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.checkRescaledFrom)(itemDef, event.type, event.content, event.clientData.hdsRescaledFrom), 'what is written passes the reader check');
+        }
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(event, v.event, `${v.itemKey} ${value} ${unit}`);
+      }
+    });
+
+    it('[RSC-V5] every entry of the pack: findRescale by reading, a factor 10^k, a to of the item', () => {
+      let n = 0;
+      for (const itemDef of model.itemsDefs.getAll()) {
+        for (const entry of itemDef.rescaleEntries) {
+          n++;
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.notEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaleExponent)(entry.factor), null, `${itemDef.key} ${entry.from}`);
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(itemDef.eventTypes.includes(entry.to), `${itemDef.key} ${entry.to}`);
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.findRescale)(itemDef, entry.from), entry, `${itemDef.key} ${entry.from}`);
+          _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.findRescale)(itemDef, (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)(entry.from)), null, 'a reading is not a UCUM code');
+        }
+      }
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.ok(n >= 27, `${n} entries`);
+    });
+  });
+
+  describe('[RSC-U] unit tests', function () {
+    it('[RSC-1] ucumUnitKey mirrors the importer\'s reading', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('ug/L'), '10^-6 g/L');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('ng/mL'), '10^-6 g/L');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('g/l'), '10^0 g/L');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('10*3/uL'), '10^9 /L');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('10*6/mL'), '10^9 /L');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('{beats}/min'), 'as written: /min');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('mcg/dL'), 'as written: mcg/dL');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('mg/g'), '10^-3 g/g');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('m[iU]/L'), '10^-3 [IU]/L');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)('mcg/dL', 'mcg/dL'), true);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)(null, 'g/L'), false);
+    });
+
+    it('[RSC-2] shiftDecimal works on the digits, never a float product', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(1.15 * 100, 114.99999999999999);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(0.07 * 0.1, 0.007000000000000001);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)('0.07', -1), '0.007');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)('4.35', -1), '0.435');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)('1.15', 2), '115');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)('-0', 2), '0');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)('.5', 1), '5');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)('5.', -1), '0.5');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)('007.500', 0), '7.5');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)(String(1e-9), 2), '0.0000001');
+      for (const bad of ['', '.', '1,85', '1.2.3', 'e5', '+1', ' 1', 'NaN', '1e']) {
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)(bad, 1), (e) => e instanceof _ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.HDSLibError && e.innerObject.code === 'rescale-not-a-decimal', bad);
+      }
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.shiftDecimal)('1', 0.5), (e) => e.innerObject.code === 'rescale-bad-k');
+    });
+
+    it('[RSC-3] rescaleExponent: exact powers of ten only', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaleExponent)(100), 2);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaleExponent)(0.1), -1);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaleExponent)(0.01), -2);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaleExponent)(1e9), 9);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaleExponent)(1e-9), -9);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaleExponent)(1), 0);
+      for (const bad of [60, 0, -10, NaN, Infinity, '100']) _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaleExponent)(bad), null, String(bad));
+    });
+
+    it('[RSC-4] rescaleEntries, findRescale and rescalePrinted', () => {
+      const item = cholesterol();
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(item.rescaleEntries, [{ from: 'g/L', to: 'concentration/mg-dl', factor: 100 }]);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(new _ts_HDSModel_HDSItemDef_ts__WEBPACK_IMPORTED_MODULE_2__.HDSItemDef('x', { type: 'number', eventType: 'mass/kg' }).rescaleEntries, []);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.findRescale)(item, 'g/l'), { from: 'g/L', to: 'concentration/mg-dl', factor: 100 });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.findRescale)(item, 'mg/dL'), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.findRescale)(null, 'g/L'), null);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescalePrinted)(item, '185', 'mg/dL'), null, 'a unit the item offers is stored as printed');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescalePrinted)(item, 1.85, 'g/l'), {
+        eventType: 'concentration/mg-dl', content: 185, hdsRescaledFrom: { value: 1.85, unit: 'g/l' }, entry: { from: 'g/L', to: 'concentration/mg-dl', factor: 100 }
+      });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescalePrinted)(item, '1.15', 'g/L', { refRange: { upperLimit: '2.00', text: '< 2,00' } }).hdsRefRange, { upperLimit: 200, text: '< 2,00' });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescalePrinted)(item, '1,85', 'g/L'), _ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.HDSLibError);
+    });
+
+    it('[RSC-5] checkRescaledFrom and the display', () => {
+      const item = cholesterol();
+      const event = { type: 'concentration/mg-dl', content: 185, clientData: { hdsRescaledFrom: { value: 1.85, unit: 'g/L' } } };
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.checkRescaledFrom)(item, event.type, event.content, event.clientData.hdsRescaledFrom), true);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaledFromText)(item, event), '1.85 g/L');
+      for (const key of [null, {}, { value: '1.85', unit: 'g/L' }, { value: 1.85 }, { value: Infinity, unit: 'g/L' }]) {
+        _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.checkRescaledFrom)(item, event.type, 185, key), false, JSON.stringify(key));
+      }
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.checkRescaledFrom)(item, event.type, '185', event.clientData.hdsRescaledFrom), false);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.checkRescaledFrom)(null, event.type, 185, event.clientData.hdsRescaledFrom), false);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaledFromText)(item, { ...event, content: 186 }), null, 'content wins: the key is ignored');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaledFromText)(item, { type: 'concentration/mg-dl', content: 185 }), null);
+      const zinc = new _ts_HDSModel_HDSItemDef_ts__WEBPACK_IMPORTED_MODULE_2__.HDSItemDef('zinc', { type: 'number', number: { rescale: [{ from: 'ug/L', to: 'concentration/mcg-dl', factor: 0.1 }] } });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaledFromText)(zinc, { type: 'concentration/mcg-dl', content: 95, clientData: { hdsRescaledFrom: { value: 950, unit: 'ug/L' } } }), '950 µg/L');
+      const tiny = new _ts_HDSModel_HDSItemDef_ts__WEBPACK_IMPORTED_MODULE_2__.HDSItemDef('a', { type: 'number', number: { rescale: [{ from: 'mg/L', to: 'concentration/mcg-dl', factor: 100 }] } });
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.rescaledFromText)(tiny, { type: 'concentration/mcg-dl', content: 1e-7, clientData: { hdsRescaledFrom: { value: 1e-9, unit: 'mg/L' } } }), '0.000000001 mg/L');
+    });
+  });
+});
+
+
+/***/ },
+
 /***/ "./tests/researchEligibility.test.js"
 /*!*******************************************!*\
   !*** ./tests/researchEligibility.test.js ***!
@@ -80809,21 +81228,23 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _preferred_test_js__WEBPACK_IMPORTED_MODULE_73__ = __webpack_require__(/*! ./preferred.test.js */ "./tests/preferred.test.js");
 /* harmony import */ var _questionnaire_test_js__WEBPACK_IMPORTED_MODULE_74__ = __webpack_require__(/*! ./questionnaire.test.js */ "./tests/questionnaire.test.js");
 /* harmony import */ var _reminders_test_js__WEBPACK_IMPORTED_MODULE_75__ = __webpack_require__(/*! ./reminders.test.js */ "./tests/reminders.test.js");
-/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
-/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
-/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
-/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
-/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
-/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_81__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
-/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_82__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
-/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_83__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
-/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_84__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
+/* harmony import */ var _rescale_test_js__WEBPACK_IMPORTED_MODULE_76__ = __webpack_require__(/*! ./rescale.test.js */ "./tests/rescale.test.js");
+/* harmony import */ var _requesterProfile_test_js__WEBPACK_IMPORTED_MODULE_77__ = __webpack_require__(/*! ./requesterProfile.test.js */ "./tests/requesterProfile.test.js");
+/* harmony import */ var _researchEligibility_test_js__WEBPACK_IMPORTED_MODULE_78__ = __webpack_require__(/*! ./researchEligibility.test.js */ "./tests/researchEligibility.test.js");
+/* harmony import */ var _researchRelationship_test_js__WEBPACK_IMPORTED_MODULE_79__ = __webpack_require__(/*! ./researchRelationship.test.js */ "./tests/researchRelationship.test.js");
+/* harmony import */ var _resolveStream_test_js__WEBPACK_IMPORTED_MODULE_80__ = __webpack_require__(/*! ./resolveStream.test.js */ "./tests/resolveStream.test.js");
+/* harmony import */ var _systemItems_test_js__WEBPACK_IMPORTED_MODULE_81__ = __webpack_require__(/*! ./systemItems.test.js */ "./tests/systemItems.test.js");
+/* harmony import */ var _temperatureShift_test_js__WEBPACK_IMPORTED_MODULE_82__ = __webpack_require__(/*! ./temperatureShift.test.js */ "./tests/temperatureShift.test.js");
+/* harmony import */ var _toolkitStreamAutoCreate_test_js__WEBPACK_IMPORTED_MODULE_83__ = __webpack_require__(/*! ./toolkitStreamAutoCreate.test.js */ "./tests/toolkitStreamAutoCreate.test.js");
+/* harmony import */ var _toolkitStreamsTools_test_js__WEBPACK_IMPORTED_MODULE_84__ = __webpack_require__(/*! ./toolkitStreamsTools.test.js */ "./tests/toolkitStreamsTools.test.js");
+/* harmony import */ var _twinSatisfies_test_js__WEBPACK_IMPORTED_MODULE_85__ = __webpack_require__(/*! ./twinSatisfies.test.js */ "./tests/twinSatisfies.test.js");
 /**
  * Hook for webpack to build browser test-suite
  * Every `*.test.js` file is listed here, except the node-only ones:
  * - validatorDrift.test.js (reads the file system and runs the validator build)
  * - browserSuiteCoverage.test.js (reads this file; fails when a test file is neither listed nor excluded)
  */
+
 
 
 
