@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+## [2.145.0] - 2026-12-24
+
+### Added
+
+- **A value rescaled by its item, step 2 (data-model 4.101.0 `clientData.hdsRescaledFrom`):** the conversation,
+  hand-over, curation and correction writers carry the key.
+  - `cmcConversation.correctionInPrintedUnit(pvItem, figure)`: her `correct` typed in the printed unit ("1.9" for a
+    print in g/L): the item's entry applied on the digits, the `ValueCorrection` to pass as `Decision.correction`, with
+    `hdsRescaledFrom` rewritten to her figure and the printed unit kept; null when the proposal carries no key that
+    passes the check; throws `rescale-not-a-decimal` on a figure that is not dot decimal.
+  - `curation.staleRescaledFromOf(event, update)`: `{ hdsRescaledFrom: null }` for an `events.update` that changes
+    `type`, `content` or `streamIds` of an event carrying the key (for her app's apply of a `change` and its form edits).
+  - `corrections.buildCorrection({ ..., rescaledFrom })` on an `add` with `extraction`; `ADD_PROVENANCE_KEYS` lists
+    `hdsRescaledFrom`; the writer's `checkCorrection` refuses the key without `hdsExtraction`, beside a `corrected`
+    extraction (`field-for-kind`) or failing the invariant against `corrected` (`rescaled-from`).
+
+### Changed
+
+- **R9:** `proposalRefusal` (so `acceptProposedValues` and `handOverRefusal`) refuses a proposal whose
+  `hdsRescaledFrom` fails `checkRescaledFrom`, with the new `ProposalRefusal` `rescaled-from` (an x100 misapplied value,
+  a unit the item does not list, a type that is not the entry's `to`, a key on an item stored as printed);
+  `checkConversationItem` (the contact's writer, so `writeProposedValues`) refuses it too.
+- **Writing a value:** `valueEventOf` copies the proposal's `hdsRescaledFrom` only under the check; after a `correct`,
+  only the correction's own key from `correctionInPrintedUnit` (same item and printed unit, passing the check), never
+  the proposal's: a correction on the stored scale or of the item or type writes none. A correction carrying any other
+  key is refused `rescaled-from`.
+- **Hand-over:** `correctionOfProposedValue` puts the proposal's key on the `add` of a value sent as proposed, beside
+  `hdsExtraction`, under the check; none when sent corrected. `addProvenanceOf` copies it only with a contact's
+  `hdsExtraction` and when it passes the check against `corrected`, else drops it and copies the rest.
+  `provenanceAdded` counts it (an add sent without it is superseded).
+- **Stale key:** `curationUpdateOf` / `curateValue` write `hdsRescaledFrom: null` on a change of `type`, `content` or
+  `streamIds` (not listed in `changed`), and a refused curation's rollback writes it back; `plainEditClientData` nulls
+  it the same way; `restoreUpdateOf` / `restoreValue` write her version's key back (or null when it carried none).
+- Tests `[CNVRS1]`-`[CNVRS3]`, `[HOV19]`-`[HOV21]`, `[CURA12]`-`[CURA14]`.
+
 ## [2.144.0] - 2026-12-24
 
 ### Added

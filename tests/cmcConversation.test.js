@@ -520,6 +520,100 @@ describe('[CNV] cmcConversation', function () {
     });
   });
 
+  describe('[CNV-RS] a value rescaled by its item (data-model 4.101.0)', () => {
+    // total cholesterol printed `1,85 g/L`, stored 185 mg/dL by the item's entry g/L -> mg/dL x 100
+    const RESCALED = { value: 1.85, unit: 'g/L' };
+    const cholesterol = (candidateId, over = {}, cd = {}) => pv(candidateId, {
+      printed: { label: 'Cholestérol total', value: '1,85', unit: 'g/L', refRange: '1,50 - 2,00' },
+      proposal: {
+        itemKey: 'body-blood-serum-cholesterol-total',
+        type: 'concentration/mg-dl',
+        content: 185,
+        time: 1773316800,
+        clientData: { hdsTimePrecision: 'day', hdsRefRange: { lowerLimit: 150, upperLimit: 200, text: '1,50 - 2,00' }, hdsRescaledFrom: RESCALED, ...cd }
+      },
+      ...over
+    });
+    const misapplied = (candidateId) => cholesterol(candidateId, { proposal: { ...cholesterol(candidateId).proposal, content: 18500 } });
+    const streams = { received: 'conv-rrrrrrrrrrrr', sent: 'conv-ssssssssssss' };
+    const viewOf = (content) => {
+      const e = { id: 'p-' + content.candidateId, streamIds: [streams.received], type: 'message/hds-conversation-v1', content, time: 1, created: 1, modified: 1 };
+      return cv.conversationOf(cv.parseConversationItems([e], streams), DOC).proposedValues[0];
+    };
+
+    it('[CNVRS1] R9: a proposal with hdsRescaledFrom is confirmable only when the key passes the check (x100 misapplied, a wrong type or unit, an item stored as printed)', () => {
+      assert.strictEqual(cv.proposalRefusal(viewOf(cholesterol('c1')), ENGINES), null);
+      assert.strictEqual(cv.proposalRefusal(viewOf(misapplied('c2')), ENGINES), 'rescaled-from', 'the factor applied twice');
+      assert.strictEqual(cv.proposalRefusal(viewOf(cholesterol('c3', {}, { hdsRescaledFrom: { value: 1.85, unit: 'mg/L' } })), ENGINES), 'rescaled-from', 'a unit the item does not list');
+      assert.strictEqual(cv.proposalRefusal(viewOf(cholesterol('c4', { proposal: { ...cholesterol('c4').proposal, type: 'concentration/mmol-l', content: 185 } })), ENGINES), 'rescaled-from', 'not the entry\'s to');
+      assert.strictEqual(cv.proposalRefusal(viewOf(pv('c5', { proposal: { ...pv('c5').proposal, clientData: { hdsTimePrecision: 'day', hdsRescaledFrom: { value: 48, unit: 'ug/L' } } } })), ENGINES), 'rescaled-from', 'an item with no list: stored as printed, never a key');
+      assert.strictEqual(cv.proposalRefusal(viewOf(cholesterol('c6', {}, { hdsRescaledFrom: { value: '1.85', unit: 'g/L' } })), ENGINES), 'rescaled-from', 'not the schema\'s shape');
+      assert.strictEqual(cv.proposalRefusal(viewOf(cholesterol('c7', {}, { hdsRescaledFrom: { value: 1.85, unit: 'g/l' } })), ENGINES), null, 'the unit compared by reading');
+      // the contact's writer check (§ What a writer MUST include)
+      assert.deepStrictEqual(cv.checkConversationItem(cholesterol('c1')), []);
+      assert.match(cv.checkConversationItem(misapplied('c2')).join(), /hdsRescaledFrom fails the check/);
+    });
+
+    it('[CNVRS2] writing: the key copied under the check; her correct in the printed unit rewrites it; a correct on the stored scale drops it', () => {
+      const item = (content) => ({ id: 'p-' + content.candidateId, about: DOC, content });
+      const confirmed = cv.valueEventOf(item(cholesterol('c1')));
+      assert.deepStrictEqual([confirmed.type, confirmed.content, confirmed.clientData.hdsRescaledFrom], ['concentration/mg-dl', 185, RESCALED]);
+      assert.deepStrictEqual(confirmed.clientData.hdsRefRange, { lowerLimit: 150, upperLimit: 200, text: '1,50 - 2,00' });
+      assert.strictEqual(confirmed.clientData.hdsExtraction.corrected, undefined);
+      assert.strictEqual(cv.valueEventOf(item(misapplied('c2'))).clientData.hdsRescaledFrom, undefined, 'a key that fails is never written');
+      // her figure, typed as printed: the same entry applied, the key rewritten, the printed unit kept
+      const printed = cv.correctionInPrintedUnit(item(cholesterol('c1')), '1.9');
+      assert.deepStrictEqual(printed, {
+        itemKey: 'body-blood-serum-cholesterol-total',
+        type: 'concentration/mg-dl',
+        content: 190,
+        clientData: { hdsTimePrecision: 'day', hdsRefRange: { lowerLimit: 150, upperLimit: 200, text: '1,50 - 2,00' }, hdsRescaledFrom: { value: 1.9, unit: 'g/L' } }
+      });
+      assert.strictEqual(cv.correctionInPrintedUnit(item(cholesterol('c1')), '1.15').content, 115, 'on the digits, never 114.99999999999999');
+      const corrected = cv.valueEventOf(item(cholesterol('c1')), { correction: printed });
+      assert.deepStrictEqual([corrected.content, corrected.clientData.hdsRescaledFrom, corrected.clientData.hdsExtraction.corrected], [190, { value: 1.9, unit: 'g/L' }, true]);
+      // a correct on the stored scale: no key (none carried over from the proposal), the other keys as before
+      const stored = cv.valueEventOf(item(cholesterol('c1')), { correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190 } });
+      assert.deepStrictEqual([stored.content, stored.clientData.hdsRescaledFrom, stored.clientData.hdsRefRange?.upperLimit], [190, undefined, 200]);
+      const toMmol = cv.valueEventOf(item(cholesterol('c1')), { correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mmol-l', content: 4.9, clientData: { ...cholesterol('c1').proposal.clientData } } });
+      assert.strictEqual(toMmol.clientData.hdsRescaledFrom, undefined, 'the proposal\'s key spread onto another unit is dropped');
+      // not a rescaled proposal, or one whose key fails: nothing to type in a printed unit; a comma figure throws
+      assert.strictEqual(cv.correctionInPrintedUnit(item(pv('c3')), '50'), null);
+      assert.strictEqual(cv.correctionInPrintedUnit(item(misapplied('c2')), '1.9'), null);
+      assert.throws(() => cv.correctionInPrintedUnit(item(cholesterol('c1')), '1,9'), (e) => e.innerObject?.code === 'rescale-not-a-decimal');
+    });
+
+    it('[CNVRS3] acceptProposedValues: confirm and a printed-unit correct keep the key; a misapplied proposal and a forged correction key are refused rescaled-from', async () => {
+      const { person, rel: r, streams: s } = await setup();
+      await cv.writeProposedValues(person, s, DOC, [cholesterol('c1'), cholesterol('c2'), cholesterol('c3'), cholesterol('c4')]);
+      await assert.rejects(cv.writeProposedValues(person, s, DOC, [misapplied('c5')]), /hdsRescaledFrom fails the check/, 'the contact\'s writer refuses it');
+      // a contact that wrote it anyway (an older hds-lib, R8)
+      await person.apiOne('events.create', { streamIds: [s.received], type: 'message/hds-conversation-v1', content: misapplied('c5'), clientData: { related: { [DOC]: true } } }, 'event');
+      await cv.writeQuestion(person, s, identityQuestion);
+      await cv.autoConfirmIdentity(person, r, { about: DOC, profile: PROFILE });
+      const shown = cv.conversationOf(await cv.listConversationItems(person, s, { about: DOC }), DOC);
+      const c2 = shown.proposedValues.find(p => p.candidateId === 'c2').item;
+      const res = await cv.acceptProposedValues(person, r, {
+        about: DOC,
+        shownAt: person.clock,
+        engines: ENGINES,
+        decisions: [
+          { candidateId: 'c1', action: 'confirm' },
+          { candidateId: 'c2', action: 'correct', correction: cv.correctionInPrintedUnit(c2, '1.92') },
+          { candidateId: 'c3', action: 'correct', correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190, clientData: { hdsRescaledFrom: { value: 1.85, unit: 'g/L' } } } },
+          { candidateId: 'c4', action: 'correct', correction: { itemKey: 'body-blood-serum-cholesterol-total', type: 'concentration/mg-dl', content: 190 } },
+          { candidateId: 'c5', action: 'confirm' }
+        ]
+      });
+      assert.deepStrictEqual(res.refused, [{ candidateId: 'c3', reason: 'rescaled-from' }, { candidateId: 'c5', reason: 'rescaled-from' }]);
+      const written = Object.fromEntries(res.answers.flatMap(a => a.written).map(w => [w.candidateId, person.events.get(w.eventId)]));
+      assert.deepStrictEqual(Object.keys(written).sort(), ['c1', 'c2', 'c4']);
+      assert.deepStrictEqual([written.c1.content, written.c1.clientData.hdsRescaledFrom], [185, RESCALED]);
+      assert.deepStrictEqual([written.c2.content, written.c2.clientData.hdsRescaledFrom, written.c2.clientData.hdsExtraction.corrected], [192, { value: 1.92, unit: 'g/L' }, true]);
+      assert.deepStrictEqual([written.c4.content, written.c4.clientData.hdsRescaledFrom], [190, undefined]);
+    });
+  });
+
   describe('[CNV-T] a round trip', () => {
     it('[CNV40] the contact proposes and asks; her app reads, confirms her identity from her profile, confirms one value, corrects one, writes them; the contact reads the answers', async () => {
       const { person, contact, rel: r, streams } = await setup();

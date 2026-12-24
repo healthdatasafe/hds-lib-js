@@ -7,8 +7,8 @@ const CLIENT_DATA = { related: { doc1: true }, hdsTimePrecision: 'day', sourceKe
 const EVENT = { id: 'ev1', streamIds: ['body-vulva-bleeding'], type: 'ratio/proportion', content: 0.5, time: 1773316800, modified: 1773320000.5, modifiedBy: 'her', clientData: CLIENT_DATA };
 
 /** A fake connection: events.getOne / events.update on one event, with or without history. */
-function fakeConnection ({ keepsHistory = true, accessId = 'acc-curator' } = {}) {
-  let head = structuredClone(EVENT);
+function fakeConnection ({ keepsHistory = true, accessId = 'acc-curator', event = EVENT } = {}) {
+  let head = structuredClone(event);
   const history = [];
   const calls = [];
   return {
@@ -144,6 +144,47 @@ describe('[CURA] curation of a value (data-model 4.59.0)', () => {
     assert.equal(restored.clientData.hdsCuration, undefined);
     assert.equal(restored.clientData.sourceKey, EVENT.clientData.sourceKey);
     await assert.rejects(curation.restoreValue(conn, 'ev1'), (e) => e.innerObject?.reason === 'not-curated');
+  });
+
+  // data-model 4.101.0: a value rescaled by its item (1,85 g/L stored 185 mg/dL)
+  const RESCALED = { value: 1.85, unit: 'g/L' };
+  const RESCALED_EVENT = { ...EVENT, id: 'ev1', streamIds: ['body-blood-serum-cholesterol-total'], type: 'concentration/mg-dl', content: 185, clientData: { ...CLIENT_DATA, hdsRescaledFrom: RESCALED } };
+
+  it('[CURA12] staleRescaledFromOf / plainEditClientData: hdsRescaledFrom null when type, content or streamIds change, never on a time or index write', () => {
+    assert.deepEqual(curation.staleRescaledFromOf(RESCALED_EVENT, { content: 190 }), { hdsRescaledFrom: null });
+    assert.deepEqual(curation.staleRescaledFromOf(RESCALED_EVENT, { type: 'concentration/mmol-l', content: 4.78 }), { hdsRescaledFrom: null });
+    assert.deepEqual(curation.staleRescaledFromOf(RESCALED_EVENT, { streamIds: ['body-blood-serum-ldl'] }), { hdsRescaledFrom: null });
+    assert.deepEqual(curation.staleRescaledFromOf(RESCALED_EVENT, { content: 185, time: EVENT.time + 86400 }), {}, 'the value unchanged');
+    assert.deepEqual(curation.staleRescaledFromOf(RESCALED_EVENT, { clientData: { hdsPrintedIn: { d: true } } }), {});
+    assert.deepEqual(curation.staleRescaledFromOf(EVENT, { content: 1 }), {}, 'no key, nothing to null');
+    assert.deepEqual(curation.plainEditClientData(RESCALED_EVENT, { content: 190 }), { hdsRescaledFrom: null });
+    const curated = { ...RESCALED_EVENT, clientData: { ...RESCALED_EVENT.clientData, hdsCuration: { activity: 'correct' } } };
+    assert.deepEqual(curation.plainEditClientData(curated, { content: 190 }), { hdsRescaledFrom: null, hdsCuration: null });
+    assert.deepEqual(curation.plainEditClientData(curated, { time: EVENT.time + 86400 }), { hdsCuration: null });
+  });
+
+  it('[CURA13] a curation of the value nulls hdsRescaledFrom, not counted in changed; a change of time keeps it; the rollback writes it back', async () => {
+    const p = { role: 'physician', reason: 'misread', accessId: 'a', now: 1773400000 };
+    const { update, curation: c } = curation.curationUpdateOf(RESCALED_EVENT, { content: 190 }, p);
+    assert.deepEqual(update, { content: 190, clientData: { hdsRescaledFrom: null, hdsCuration: c } });
+    assert.deepEqual(c.changed, ['content']);
+    assert.deepEqual(curation.curationUpdateOf(RESCALED_EVENT, { time: EVENT.time + 86400 }, p).update.clientData.hdsRescaledFrom, undefined);
+    const conn = fakeConnection({ keepsHistory: false, event: RESCALED_EVENT });
+    await assert.rejects(curation.curateValue(conn, 'ev1', { content: 190 }, { role: 'other', reason: 'other' }), (e) => e.innerObject?.reason === 'no-history');
+    assert.deepEqual([conn.head.content, conn.head.clientData.hdsRescaledFrom], [185, RESCALED], 'written back with its key');
+  });
+
+  it('[CURA14] Restore my value writes that version\'s hdsRescaledFrom back (or null when it carried none)', async () => {
+    const conn = fakeConnection({ event: RESCALED_EVENT });
+    await curation.curateValue(conn, 'ev1', { content: 190 }, { role: 'physician', reason: 'misread' });
+    assert.equal(conn.head.clientData.hdsRescaledFrom, undefined, 'the curation dropped the stale key');
+    const { original } = await curation.curationHistoryOf(conn, 'ev1');
+    assert.deepEqual(curation.restoreUpdateOf(conn.head, original), { content: 185, clientData: { hdsCuration: null, hdsRescaledFrom: RESCALED } });
+    const restored = await curation.restoreValue(conn, 'ev1');
+    assert.deepEqual([restored.content, restored.clientData.hdsRescaledFrom], [185, RESCALED]);
+    // her version carried none, the curated one does (a later writer): null
+    const later = { ...RESCALED_EVENT, clientData: { ...RESCALED_EVENT.clientData, hdsCuration: { activity: 'correct' } } };
+    assert.deepEqual(curation.restoreUpdateOf(later, { ...EVENT, type: RESCALED_EVENT.type, streamIds: RESCALED_EVENT.streamIds, content: 185 }).clientData, { hdsCuration: null, hdsRescaledFrom: null });
   });
 
   it('[CURA11] restoreValue refuses when the history no longer holds her version', async () => {

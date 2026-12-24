@@ -4,6 +4,8 @@ import { HDSLibError } from '../errors.ts';
 import { getModel } from './HDSModelInitAndSingleton.ts';
 import { CORRECTIONS_ROOT_ID, isCorrectionStreamId } from '../cmc/correctionIds.ts';
 import { holdsProposedValue } from '../cmc/conversation.ts';
+import { RESCALED_FROM_KEY, checkRescaledFrom } from './rescale.ts';
+import type { RescaledFrom } from './rescale.ts';
 
 /**
  * A professional's correction of one entry (data-model 4.43.0, `documentation/CORRECTIONS.md`): `correction/entry-v1`
@@ -61,7 +63,7 @@ export interface Corrected { type?: string; content?: any; time?: number; client
 export interface CorrectionIssue {
   code: 'wrong-type' | 'not-on-correction-child' | 'unknown-kind' | 'unknown-role' | 'field-for-kind' | 'unknown-item' |
   'item-not-correctable' | 'corrected-type-not-of-item' | 'invalid-content' | 'corrected-client-data' | 'missing-related' |
-  'anchor-not-about' | 'entry-mismatch' | 'invalid-id';
+  'anchor-not-about' | 'entry-mismatch' | 'invalid-id' | 'rescaled-from';
   /** The content field concerned (`field-for-kind`, `invalid-id`, `missing-related`). */
   field?: string;
   eventId?: string;
@@ -105,6 +107,9 @@ function itemOf (itemKey: unknown, model: any): any {
  * - `writer: true`: the writer's checks; only then is an `authorRole` its pack does not know an issue (`unknown-role`).
  *   A reader reads such a role as `other`;
  * - the item checks need a loaded model; without one they are skipped.
+ * - 2.145.0 (data-model 4.101.0), `writer: true`: an `add` with `clientData.hdsRescaledFrom` carries `hdsExtraction`
+ *   not `corrected` (`field-for-kind`, a value handed over as proposed), and the key holds the invariant against
+ *   `corrected` on the item (`rescaled-from`). A reader ignores a key that fails (`addProvenanceOf`).
  */
 export function checkCorrection (
   event: CorrectionLike,
@@ -161,6 +166,11 @@ export function checkCorrection (
   if (opts.writer === true) {
     for (const k of ADD_PROVENANCE_KEYS) if (event.clientData?.[k] != null && kind !== 'add') issues.push({ code: 'field-for-kind', field: 'clientData.' + k });
     if (event.clientData?.hdsSourceGrid != null && anchor == null) issues.push({ code: 'field-for-kind', field: 'clientData.hdsSourceGrid' });
+    // 4.101.0: the printed figure of a value handed over as proposed, beside the program's reading
+    const x = event.clientData?.hdsExtraction;
+    if (kind === 'add' && event.clientData?.[RESCALED_FROM_KEY] != null && (x == null || x.corrected === true)) {
+      issues.push({ code: 'field-for-kind', field: 'clientData.' + RESCALED_FROM_KEY });
+    }
   }
 
   const model = opts.model ?? (getModel().isLoaded ? getModel() : null);
@@ -170,6 +180,8 @@ export function checkCorrection (
     const streamId: string = item.data.streamId;
     if (item.isSystem || item.isAttachments || model.streams.isExplicitGrantOnly(streamId)) issues.push({ code: 'item-not-correctable' });
     if (hasOwn(corrected, 'type') && !item.eventTypes.includes(corrected.type)) issues.push({ code: 'corrected-type-not-of-item' });
+    const key = event.clientData?.[RESCALED_FROM_KEY];
+    if (opts.writer === true && kind === 'add' && key != null && !checkRescaledFrom(item, corrected.type as string, corrected.content, key)) issues.push({ code: 'rescaled-from' });
     const entry = opts.entry;
     if (entry != null && withEntry) {
       const onItem = (entry.streamIds ?? []).some((s) => s === streamId || safeParents(model, s).includes(streamId));
@@ -227,11 +239,19 @@ export interface BuildCorrectionParams {
    * `corrected: true` when the contact changed it.
    */
   extraction?: { engine: string; engineVersion: string; kbVersion: string; backend: string; corrected?: true };
+  /**
+   * With `add` and `extraction` (not `corrected`) only (data-model 4.101.0): the proposal's printed figure and unit of a
+   * value rescaled by its item, handed over as proposed (`clientData.hdsRescaledFrom`).
+   */
+  rescaledFrom?: RescaledFrom;
   replaces?: string;
 }
 
-/** The provenance keys an `add` may carry on its event (data-model 4.64.0, CORRECTIONS.md § A value a contact checked). */
-export const ADD_PROVENANCE_KEYS = ['hdsSourceGrid', 'hdsExtraction'] as const;
+/**
+ * The provenance keys an `add` may carry on its event (data-model 4.64.0, CORRECTIONS.md § A value a contact checked;
+ * 4.101.0 `hdsRescaledFrom`).
+ */
+export const ADD_PROVENANCE_KEYS = ['hdsSourceGrid', 'hdsExtraction', RESCALED_FROM_KEY] as const;
 
 /**
  * The event to create for a correction: `time` from the entry (or `time` for `add`), `entryModified` from the entry,
@@ -276,6 +296,7 @@ export function buildCorrection (p: BuildCorrectionParams, opts: { model?: any; 
     const { engine, engineVersion, kbVersion, backend } = p.extraction;
     clientData.hdsExtraction = { engine, engineVersion, kbVersion, backend, confirmedBy: 'contact', ...(p.extraction.corrected === true ? { corrected: true } : {}) };
   }
+  if (p.rescaledFrom != null) clientData[RESCALED_FROM_KEY] = { value: p.rescaledFrom.value, unit: p.rescaledFrom.unit };
   if (p.markdown === true) clientData[TEXT_FORMAT_KEY] = TEXT_FORMAT_MARKDOWN;
   const event = { streamIds: [p.streamId], type: ENTRY_CORRECTION, time, content, clientData };
   const issues = checkCorrection(event, { entry: p.entry, model: opts.model, validateContent: opts.validateContent, writer: true });

@@ -31,6 +31,8 @@ import { pryv } from '../patchedPryv.ts';
 import { HDSLibError } from '../errors.ts';
 import { getModel } from '../HDSModel/HDSModelInitAndSingleton.ts';
 import { schemaIssues } from '../utils/schemaCheck.ts';
+import { RESCALED_FROM_KEY, checkRescaledFrom, rescalePrinted } from '../HDSModel/rescale.ts';
+import type { RescaledFrom } from '../HDSModel/rescale.ts';
 import { pryvErrorCode } from './appScope.ts';
 import { cmcText } from './cmcText.ts';
 import { ET_ALERT } from './dataExport.ts';
@@ -1234,6 +1236,8 @@ export function checkConversationItem (content: Record<string, any>): string[] {
     const p = c.proposal;
     if (p?.time != null && p.clientData?.hdsTimePrecision == null) issues.push('proposed-value: proposal with time needs clientData.hdsTimePrecision');
     if (p?.clientData?.hdsTimePrecision === 'unknown' && c.replaces == null) issues.push('proposed-value: hdsTimePrecision unknown only on a re-proposal (replaces)');
+    // 4.101.0: a rescaled value names an entry of its item's list, type its `to`, content the printed figure shifted
+    if (p?.clientData?.[RESCALED_FROM_KEY] != null && !rescaledFromHolds(p)) issues.push('proposed-value: proposal.clientData.hdsRescaledFrom fails the check (an entry of the item\'s number.rescale whose from reads as its unit, type its to, content its value shifted)');
   } else if (c.kind === 'proposed-document') {
     const p = c.proposal ?? {};
     if (p.documentKind != null) {
@@ -1333,11 +1337,65 @@ export function checkAnswerFor (content: Record<string, any>, target: Conversati
 
 // ---- R9: the proposal, before it is shown and before it is written ---- //
 
+/** 2.145.0: `rescaled-from`, a `clientData.hdsRescaledFrom` that fails the reader's check (data-model 4.101.0, R9). */
 export type ProposalRefusal =
   | 'answered' | 'replaced' | 'status' | 'no-proposal' | 'unknown-item' | 'item-not-allowed' | 'type-not-of-item'
-  | 'unknown-type' | 'invalid-content' | 'comparator' | 'engine-not-vouched';
+  | 'unknown-type' | 'invalid-content' | 'comparator' | 'rescaled-from' | 'engine-not-vouched';
 
 const COMPARATORS = new Set(['<', '<=', '>', '>=']);
+
+/** The loaded pack's item, or null (model not loaded, unknown key). */
+function itemDefOf (itemKey: unknown): any {
+  if (typeof itemKey !== 'string') return null;
+  try {
+    return getModel().itemsDefs.forKey(itemKey, false) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * R9, a rescaled value (data-model 4.101.0, § A value rescaled by its item): true when the value carries no
+ * `clientData.hdsRescaledFrom`, or one that passes the reader's check on its item (`checkRescaledFrom`: an entry of the
+ * item's `number.rescale` whose `from` reads as its `unit`, `to` the type, the content its `value` shifted by k).
+ */
+function rescaledFromHolds (p: { itemKey?: string; type?: string; content?: unknown; clientData?: Record<string, any> } | null | undefined): boolean {
+  const key = p?.clientData?.[RESCALED_FROM_KEY];
+  if (key == null) return true;
+  return checkRescaledFrom(itemDefOf(p!.itemKey), p!.type as string, p!.content, key);
+}
+
+/**
+ * Her `correct` typed in the printed unit (4.101.0): the correction's key passes the check on the proposal's item, and
+ * keeps the proposal's printed unit as given (only her figure is rewritten). Any other key on a correction fails.
+ */
+function printedUnitCorrectionHolds (proposal: Record<string, any>, correction: ValueCorrection): boolean {
+  const mine = correction.clientData?.[RESCALED_FROM_KEY] as RescaledFrom | undefined;
+  const theirs = proposal?.clientData?.[RESCALED_FROM_KEY] as RescaledFrom | undefined;
+  if (mine == null || theirs == null || correction.itemKey !== proposal.itemKey || mine.unit !== theirs.unit) return false;
+  return rescaledFromHolds(proposal) && rescaledFromHolds(correction);
+}
+
+/**
+ * Her `correct` of a rescaled proposed value, typed in the printed unit (data-model 4.101.0, CONVERSATION.md § A value
+ * rescaled by its item): `value` is her figure as on her document (dot decimal, "1.85" for a print of `1,85 g/L`); the
+ * item's entry for the printed unit is applied to it on its digits (`rescalePrinted`). Returns the `ValueCorrection` to
+ * pass as `Decision.correction` (`action: 'correct'`): the proposal's item and type, her figure shifted as `content`,
+ * the proposal's other clientData keys, and `hdsRescaledFrom` rewritten to her figure with the printed unit kept as
+ * given. Her app writes it with `hdsExtraction.corrected: true` (`acceptProposedValues`). Null when the proposal is not
+ * a rescaled value whose key passes the check (a correction on the stored scale is a plain `ValueCorrection`, written
+ * with no key). Throws an `HDSLibError` (`rescale-not-a-decimal`) on a figure that is not a dot-decimal number. Pure; the
+ * pack must be loaded.
+ */
+export function correctionInPrintedUnit (pv: ConversationItem, value: string | number): ValueCorrection | null {
+  const p = pv?.content?.proposal;
+  const key = p?.clientData?.[RESCALED_FROM_KEY] as RescaledFrom | undefined;
+  if (p == null || key == null || !rescaledFromHolds(p)) return null;
+  const r = rescalePrinted(itemDefOf(p.itemKey), value, key.unit);
+  if (r == null || r.eventType !== p.type) return null;
+  const { [RESCALED_FROM_KEY]: _proposed, ...rest } = p.clientData ?? {};
+  return { itemKey: p.itemKey, type: r.eventType, content: r.content, clientData: { ...rest, [RESCALED_FROM_KEY]: r.hdsRescaledFrom } };
+}
 
 /**
  * R9, the value alone: `itemKey` an item of the loaded pack on `type`, whose own `type` is neither `system` nor
@@ -1375,6 +1433,9 @@ export function checkValueProposal (p: { itemKey?: string; type?: string; conten
  * A box's stamp (2.122.0, 4.78.0) proposed `clear` is `status`. A stamp that passes is still confirmed only from an act
  * that showed it (`stampsShown` of `acceptProposedValues`). 2.123.0 (4.79.0): a `yellow` or `yellow-baby` stamp passes as
  * any other.
+ *
+ * 2.145.0 (data-model 4.101.0): a proposal carrying `clientData.hdsRescaledFrom` that fails the reader's check
+ * (`checkRescaledFrom` on its item, type and content) is `rescaled-from`.
  */
 export function proposalRefusal (pv: ProposedValueView, engines: readonly string[], opts: { ask?: boolean } = {}): ProposalRefusal | null {
   if (pv.state === 'replaced') return 'replaced';
@@ -1390,6 +1451,8 @@ export function proposalRefusal (pv: ProposedValueView, engines: readonly string
   if (issue != null) return issue;
   const comparator = c.proposal.clientData?.hdsComparator;
   if (comparator != null && !COMPARATORS.has(comparator)) return 'comparator';
+  // 4.101.0: a rescaled value is confirmable only when its key passes the reader's check
+  if (!rescaledFromHolds(c.proposal)) return 'rescaled-from';
   if (!(engines ?? []).includes(c.extraction?.engine)) return 'engine-not-vouched';
   return null;
 }
@@ -1684,6 +1747,10 @@ export function sourceKeyOf (engine: string, about: string, candidateId: string)
   return `${engine}:document:${about}:${candidateId}`;
 }
 
+/**
+ * The proposal's clientData keys her app copies onto the value. 4.101.0: `hdsRescaledFrom` too, but apart (in
+ * `valueEventOf`): only under the reader's check, and after her `correct` only her figure in the printed unit.
+ */
 const PROPOSAL_CLIENT_DATA_KEYS = ['hdsRefRange', 'hdsFlag', 'hdsInterpretation', 'hdsComparator', 'hdsTimePrecision'];
 const INTERPRETATIONS = new Set(['H', 'L', 'N', 'A', 'HH', 'LL']);
 
@@ -1699,7 +1766,11 @@ export interface ValueCorrection {
   itemKey: string;
   type: string;
   content: unknown;
-  /** Replaces the proposal's clientData keys (hdsRefRange, hdsFlag, ...) when given. */
+  /**
+   * Replaces the proposal's clientData keys (hdsRefRange, hdsFlag, ...) when given. 4.101.0: `hdsRescaledFrom` only
+   * from `correctionInPrintedUnit` (her figure in the printed unit); the proposal's key is never carried over a
+   * correction.
+   */
   clientData?: Record<string, unknown>;
 }
 
@@ -1707,7 +1778,10 @@ export interface ValueCorrection {
  * The value event her app writes for a proposed value (§ Writing a value): the item's stream, the proposal's (or her
  * correction's) type and content, the time from the proposal or from `date` (her `which-date` answer; `unknown`:
  * no time), the proposal's clientData keys, `related`, `sourceKey`, `hdsSourceAnchor` (with `hdsSourceGrid`, the box of
- * a dated grid, data-model 4.51.0) and `hdsExtraction`.
+ * a dated grid, data-model 4.51.0) and `hdsExtraction`. 2.145.0 (data-model 4.101.0): `hdsRescaledFrom`, the proposal's
+ * when it passes the reader's check; after her `correct`, only the correction's own key (`correctionInPrintedUnit`: her
+ * figure in the printed unit, same item and unit) when it passes the check, else none (a correction on the stored scale,
+ * or of the item or type, drops it).
  */
 export function valueEventOf (pv: ConversationItem, opts: { correction?: ValueCorrection; date?: AnsweredDate | null; actingAs?: ActingAs; now?: number } = {}): Record<string, any> {
   const c = pv.content;
@@ -1718,6 +1792,12 @@ export function valueEventOf (pv: ConversationItem, opts: { correction?: ValueCo
   const carried = opts.correction?.clientData ?? p.clientData ?? {};
   // R8: a value this version does not know is read as absent, never written on
   for (const k of PROPOSAL_CLIENT_DATA_KEYS) if (carried[k] != null && knownClientDataValue(k, carried[k])) clientData[k] = carried[k];
+  // 4.101.0: the printed figure and unit, only under the reader's check (R9); after her correct, only her figure typed
+  // in the printed unit, never the proposal's key
+  const rescaled = opts.correction != null
+    ? (printedUnitCorrectionHolds(p, opts.correction) ? opts.correction.clientData![RESCALED_FROM_KEY] as RescaledFrom : null)
+    : (p.clientData?.[RESCALED_FROM_KEY] != null && rescaledFromHolds(p) ? p.clientData[RESCALED_FROM_KEY] as RescaledFrom : null);
+  if (rescaled != null) clientData[RESCALED_FROM_KEY] = { value: rescaled.value, unit: rescaled.unit };
   const event: Record<string, any> = { streamIds: [itemDef!.data.streamId], type: source.type, content: source.content };
   if (p.time != null) {
     event.time = p.time;
@@ -2363,6 +2443,8 @@ function acceptRefusal (
     if (issue != null) return issue;
     const comparator = decision.correction.clientData?.hdsComparator;
     if (comparator != null && !COMPARATORS.has(comparator as string)) return 'comparator';
+    // 4.101.0: a key on her correction is her figure in the printed unit, and passes the check
+    if (decision.correction.clientData?.[RESCALED_FROM_KEY] != null && !printedUnitCorrectionHolds(pv.item.content.proposal, decision.correction)) return 'rescaled-from';
   }
   const date = answeredDateOf(conv, pv.candidateId);
   if (pv.item.content.proposal.time == null && date == null) return 'no-date';

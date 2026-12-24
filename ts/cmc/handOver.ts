@@ -25,6 +25,7 @@ import { pryv } from '../patchedPryv.ts';
 import { HDSLibError } from '../errors.ts';
 import { getModel } from '../HDSModel/HDSModelInitAndSingleton.ts';
 import { ENTRY_CORRECTION, PROFESSIONAL_ROLES, buildCorrection, currentCorrections } from '../HDSModel/corrections.ts';
+import { RESCALED_FROM_KEY, checkRescaledFrom } from '../HDSModel/rescale.ts';
 import type { CorrectionLike, ProfessionalRole } from '../HDSModel/corrections.ts';
 import { isCorrectionStreamId } from './correctionIds.ts';
 import {
@@ -205,6 +206,9 @@ export interface HandOverSource {
  * document as `about`, the anchor on her attachment and the grid beside it (CORRECTIONS.md § A value a contact checked).
  * Without `source`, no `about`, no anchor, no grid. Never a `sourceKey` or a candidate id. Throws an `HDSLibError` with
  * `reason: 'no-date'` when the value has no day, and `buildCorrection`'s issues when it does not pass the writer's checks.
+ * 2.145.0 (data-model 4.101.0): a rescaled value sent as proposed carries the proposal's `hdsRescaledFrom` beside
+ * `hdsExtraction`, when it passes the reader's check; one sent corrected carries none (CORRECTIONS.md § A value a
+ * contact checked).
  */
 export function correctionOfProposedValue (
   pv: ConversationItem,
@@ -241,6 +245,11 @@ export function correctionOfProposedValue (
       if (grid != null) provenance.grid = grid;
     }
   }
+  // 4.101.0: as proposed only, beside hdsExtraction, under the reader's check
+  const key = proposal.clientData?.[RESCALED_FROM_KEY];
+  if (p.correction == null && extraction != null && key != null && checkRescaledFrom(itemOf(proposal.itemKey, opts.model), proposal.type, proposal.content, key)) {
+    provenance.rescaledFrom = { value: key.value, unit: key.unit };
+  }
   return buildCorrection({
     ...provenance,
     ...(extraction != null ? { extraction } : {}),
@@ -268,6 +277,16 @@ export function sameAddCorrection (event: { streamIds: string[]; time: number; c
   if ((b.corrected?.clientData?.hdsComparator ?? null) !== (a.corrected?.clientData?.hdsComparator ?? null)) return false;
   const proposal = { itemKey: a.itemKey, type: a.corrected?.type, content: a.corrected?.content, clientData: a.corrected?.clientData ?? {} };
   return holdsProposedValue({ type: b.corrected?.type, content: b.corrected?.content, clientData: b.corrected?.clientData ?? {} }, { content: { proposal } } as any);
+}
+
+/** The item of `model` (else the loaded pack), or null. */
+function itemOf (itemKey: unknown, model?: any): any {
+  if (typeof itemKey !== 'string') return null;
+  try {
+    return (model ?? getModel()).itemsDefs.forKey(itemKey, false) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** A dated grid's box (data-model 4.51.0 bounds, 1 to 99), or null. */
@@ -427,7 +446,9 @@ export function provenanceAdded (existing: CorrectionLike, event: { content?: Re
   const has = event?.clientData ?? {};
   // 2.103.2 (B-2026-12-02-19): her document too, else an add sent without `source` was kept without `about`
   const aboutAdded = typeof event?.content?.about === 'string' && typeof (existing as any)?.content?.about !== 'string';
-  return aboutAdded || (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null);
+  return aboutAdded || (has.hdsExtraction != null && had.hdsExtraction == null) || (has.hdsSourceAnchor != null && had.hdsSourceAnchor == null) ||
+    // 2.145.0 (data-model 4.101.0): the printed figure and unit of a rescaled value
+    (has[RESCALED_FROM_KEY] != null && had[RESCALED_FROM_KEY] == null);
 }
 
 const EXTRACTION_STRING_FIELDS =['engine', 'engineVersion', 'kbVersion', 'backend'] as const;
@@ -445,6 +466,9 @@ const isPercent = (n: unknown): boolean => typeof n === 'number' && n >= 0 && n 
  * - `hdsExtraction`, copied as it is, only with `confirmedBy: 'contact'`; then `hdsCuration` `confirm`, `appliedBy:
  *   person`, `basedOn` the correction, `role` its `authorRole` when it `counts`, else `other`. One that is not
  *   `contact` or fails its shape is ignored whole: a plain add, no anchor, no grid (never `person` from a correction).
+ * - 2.145.0 (data-model 4.101.0): `hdsRescaledFrom`, copied only with that `hdsExtraction` and when it passes the
+ *   reader's check against `corrected`'s `type` and `content` on the add's item (the loaded pack); otherwise dropped,
+ *   the rest copied as before.
  * Her app calls it only when she writes the entry exactly as the add says, and never in a managed session.
  * `document` names the document to index (`hdsDocumentValues`) once the entry is written, null when none. Throws on
  * anything but an `add` with an id.
@@ -468,6 +492,9 @@ export function addProvenanceOf (
   const role = p.counts && (PROFESSIONAL_ROLES as readonly string[]).includes(c.authorRole) ? c.authorRole : 'other';
   const curation: Curation = { activity: 'confirm', role, appliedBy: 'person', basedOn: correction.id, recorded: p.now ?? Math.round(Date.now() / 1000), changed: [] };
   clientData[CURATION_KEY] = curation;
+  // 4.101.0: the printed figure and unit, under the reader's check against what is written
+  const key = cd[RESCALED_FROM_KEY];
+  if (key != null && checkRescaledFrom(itemOf(c.itemKey), c.corrected?.type, c.corrected?.content, key)) clientData[RESCALED_FROM_KEY] = { value: key.value, unit: key.unit };
   const about = typeof c.about === 'string' ? c.about : null;
   if (about == null || p.document?.id !== about) return { clientData, document: null };
   clientData.related[about] = true;
