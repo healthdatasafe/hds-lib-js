@@ -35,6 +35,28 @@ const OFFER = {
   features: { chat: false, reach: true }
 };
 
+/** The offer's request as the capability serves it (what `cmc.acceptInvite` reads itself) */
+const REQUEST = { accessType: 'app', permissions: [], features: { chat: false, reach: true } };
+
+/** A pryv module stand-in for `cmc.readOffer`: the capability serves `request`, in `state`; `unreadable` fails the read */
+function fakePryv (request, { state = 'open', unreadable = false } = {}) {
+  return {
+    Connection: class {
+      constructor () { this.service = { info: async () => ({ api: 'https://{username}.demo.datasafe.dev/' }) }; }
+      async apiOne (method) {
+        if (unreadable) throw new Error('unreachable');
+        if (method === 'events.get') return [{ content: { request, requesterMeta: { displayName: 'Dr' } } }];
+        throw new Error(method);
+      }
+
+      async accessInfo () { return { user: { username: 'dr' }, clientData: { cmc: { capability: { state } } } }; }
+    },
+    utils: { decomposeAPIEndpoint: () => ({ username: 'dr', host: 'demo.datasafe.dev' }) }
+  };
+}
+
+const SID = ':_cmc:apps:hds-collector:collectors:dr--demo-datasafe-dev';
+
 describe('[CRCH] cmcReach: relationship reach (plan 133 E2)', function () {
   it('[CRCH1] data-set option: on, off, and the invite options it gives', () => {
     assert.equal(cmcReach.dataSetOffersReach(spec()), false);
@@ -67,9 +89,9 @@ describe('[CRCH] cmcReach: relationship reach (plan 133 E2)', function () {
     );
   });
 
-  it('[CRCH4] accept with reach writes the trigger with features.reach true and returns the grant', async () => {
+  it('[CRCH4] accept with reach: cmc.acceptInvite writes the trigger with features.reach true and returns the grant', async () => {
     const conn = fakeConn({ status: 'completed', dataGrantAccessId: 'acc1' });
-    const res = await cmcReach.acceptInvite(conn, 'https://cap@x.invalid/', { scopeStreamId: ':_cmc:apps:hds-patient', accessName: 'n', reach: true, offer: OFFER, completionPollIntervalMs: 1 });
+    const res = await cmcReach.acceptInvite(conn, 'https://cap@x.invalid/', { scopeStreamId: ':_cmc:apps:hds-patient', accessName: 'n', reach: true, offer: OFFER, pryv: fakePryv(REQUEST), completionPollIntervalMs: 1 });
     assert.equal(conn.writes.length, 1);
     assert.equal(conn.writes[0].type, 'consent/accept-cmc');
     assert.deepEqual(conn.writes[0].streamIds, [':_cmc:apps:hds-patient']);
@@ -77,45 +99,64 @@ describe('[CRCH] cmcReach: relationship reach (plan 133 E2)', function () {
     assert.equal(res.dataGrantAccessId, 'acc1');
     assert.equal(res.reach, true);
     assert.equal(res.counterparty.username, 'dr');
+    // the offer read here when not given
+    const read = fakeConn({ status: 'completed', dataGrantAccessId: 'acc3' });
+    const r2 = await cmcReach.acceptInvite(read, 'https://cap@x.invalid/', { scopeStreamId: 's', reach: true, pryv: fakePryv(REQUEST), completionPollIntervalMs: 1 });
+    assert.deepEqual([r2.reach, read.writes[0].content.features.reach], [true, true]);
   });
 
-  it('[CRCH5] accept with reach: a failed trigger throws its reason, a used link writes nothing', async () => {
+  it('[CRCH5] accept with reach: a failed trigger throws its reason, a used link or unconfirmed reach writes nothing', async () => {
     const failed = fakeConn({ status: 'failed', failure: { reason: 'cmc-stamp-required' } });
-    await assert.rejects(cmcReach.acceptInvite(failed, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, completionPollIntervalMs: 1 }),
+    await assert.rejects(cmcReach.acceptInvite(failed, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, pryv: fakePryv(REQUEST), completionPollIntervalMs: 1 }),
       (e) => e instanceof cmc.CmcError && e.id === 'cmc-stamp-required');
     const used = fakeConn({});
-    await assert.rejects(cmcReach.acceptInvite(used, 'u', { scopeStreamId: 's', reach: true, offer: { ...OFFER, capabilityState: 'consumed' } }),
+    await assert.rejects(cmcReach.acceptInvite(used, 'u', { scopeStreamId: 's', reach: true, offer: { ...OFFER, capabilityState: 'consumed' }, pryv: fakePryv(REQUEST, { state: 'consumed' }) }),
       (e) => e.id === cmc.errorIds.CAPABILITY_CONSUMED);
+    // the offer given asks reach, cmc's own read of it does not: cmc refuses before writing
+    await assert.rejects(cmcReach.acceptInvite(used, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, pryv: fakePryv({ ...REQUEST, features: { chat: false } }) }),
+      (e) => e.id === cmc.errorIds.REACH_NOT_OFFERED);
     assert.equal(used.writes.length, 0);
     await assert.rejects(cmcReach.acceptInvite(used, 'u', { reach: true, offer: OFFER }), /scopeStreamId/);
   });
 
-  it('[CRCH6] reach off: the scope update on the collectors stream, its failure thrown', async () => {
+  it('[CRCH6] reach off through cmc.turnReachOff: the scope update on the collectors stream, its outcome', async () => {
     const sid = cmcReach.reachOffStreamId('hds-collector', 'dr--demo-datasafe-dev');
-    assert.equal(sid, ':_cmc:apps:hds-collector:collectors:dr--demo-datasafe-dev');
-    const conn = fakeConn({ status: 'completed' });
+    assert.equal(sid, SID);
+    const conn = fakeConn({ status: 'completed', applied: true, accessId: 'acc1' });
     const res = await cmcReach.turnReachOff(conn, sid, { completionPollIntervalMs: 1 });
     assert.deepEqual(conn.writes[0], { streamIds: [sid], type: 'consent/scope-update-cmc', content: { features: { reach: false } } });
-    assert.equal(res.status, 'completed');
+    assert.deepEqual([res.status, res.reachOff, res.dataGrantAccessId, res.peerNotified], ['completed', true, 'acc1', true]);
     const failed = fakeConn({ status: 'failed', failure: { reason: 'cmc-scope-update-feature-refused' } });
     await assert.rejects(cmcReach.turnReachOff(failed, sid, { completionPollIntervalMs: 1 }), (e) => e.id === 'cmc-scope-update-feature-refused');
+    // reach off on the grant, some reach accesses not deleted yet: a state, not a throw
+    const left = fakeConn({ status: 'failed', failure: { reason: 'cmc-scope-update-reach-children-left', detail: { accessId: 'acc1', accessIds: ['r1'] } } });
+    const r2 = await cmcReach.turnReachOff(left, sid, { completionPollIntervalMs: 1 });
+    assert.deepEqual([r2.reachOff, r2.childrenLeft, r2.retrying], [true, ['r1'], true]);
+    await assert.rejects(cmcReach.turnReachOff(fakeConn({}), 'c'), /collectorStreamId/);
   });
 
-  it('[CRCH8] no wait, a trigger that never completes, and an accept without reach through cmc.acceptInvite', async () => {
+  it('[CRCH8] no wait, a trigger that never completes, and an accept without reach', async () => {
     const nowait = fakeConn({});
-    const r1 = await cmcReach.acceptInvite(nowait, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, waitForCompletion: false });
+    const r1 = await cmcReach.acceptInvite(nowait, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, pryv: fakePryv(REQUEST), waitForCompletion: false });
     assert.deepEqual([r1.status, r1.reach, r1.acceptEventId], ['pending', true, 'ev1']);
-    const off = await cmcReach.turnReachOff(fakeConn({}), 'c', { waitForCompletion: false });
+    const off = await cmcReach.turnReachOff(fakeConn({}), SID, { waitForCompletion: false });
     assert.deepEqual(off, { updateEventId: 'ev1', status: 'pending' });
     const stuck = fakeConn({ status: 'pending' });
-    await assert.rejects(cmcReach.acceptInvite(stuck, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, completionTimeoutMs: 5, completionPollIntervalMs: 1 }),
+    await assert.rejects(cmcReach.acceptInvite(stuck, 'u', { scopeStreamId: 's', reach: true, offer: OFFER, pryv: fakePryv(REQUEST), completionTimeoutMs: 5, completionPollIntervalMs: 1 }),
       (e) => e.id === cmc.errorIds.CAPABILITY_TIMEOUT);
-    // reach asked but the offer cannot be read (or does not ask it): the plain accept, no reach in the trigger
-    const plain = fakeConn({ status: 'completed', dataGrantAccessId: 'acc2' });
-    const r2 = await cmcReach.acceptInvite(plain, 'https://cap@x.invalid/', { scopeStreamId: 's', reach: true, completionPollIntervalMs: 1 });
-    assert.equal(r2.reach, false);
-    assert.equal(r2.dataGrantAccessId, 'acc2');
-    assert.equal(plain.writes[0].content.features.reach, undefined);
+    // reach asked but the offer cannot be read, does not ask it, or is a membership: the plain accept, no reach in the trigger
+    const cases = [
+      { pryv: fakePryv(REQUEST, { unreadable: true }) },
+      { offer: { ...OFFER, accessType: 'shared' }, pryv: fakePryv(REQUEST) },
+      { offer: { ...OFFER, membership: true }, pryv: fakePryv(REQUEST) }
+    ];
+    for (const extra of cases) {
+      const plain = fakeConn({ status: 'completed', dataGrantAccessId: 'acc2' });
+      const r2 = await cmcReach.acceptInvite(plain, 'https://cap@x.invalid/', { scopeStreamId: 's', reach: true, completionPollIntervalMs: 1, ...extra });
+      assert.equal(r2.reach, false);
+      assert.equal(r2.dataGrantAccessId, 'acc2');
+      assert.equal(plain.writes[0].content.features.reach, undefined);
+    }
   });
 
   it('[CRCH7] texts: every key in every language, the name filled in', () => {
@@ -127,7 +168,7 @@ describe('[CRCH] cmcReach: relationship reach (plan 133 E2)', function () {
     assert.equal(cmcReach.reachText('updatePending', { locale: 'fr' }), 'Mise à jour en attente');
   });
 
-  describe('[CRCL] on demo (open-pryv.io rc.111+ with reach on)', function () {
+  describe('[CRCL] on demo (open-pryv.io rc.112+ with reach on)', function () {
     this.timeout(60000);
     let practice, patient;
     before(async () => {
