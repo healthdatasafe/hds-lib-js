@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [2.144.0] - 2026-12-24
+
+### Added
+
+- **A value rescaled by its item (data-model 4.101.0, `number.rescale` / `clientData.hdsRescaledFrom`):**
+  `ucumUnitKey(unit)` (data-model `fhir.ucumUnitKey`, the importer's UCUM reading) and `sameUcumReading(a, b)`;
+  `shiftDecimal(value, k)` (the decimal point moved on the digits, exponent forms accepted, never a float product)
+  and `rescaleExponent(factor)`; `HDSItemDef.rescaleEntries`, `findRescale(itemDef, printedUnit)` (by reading) and
+  `rescalePrinted(itemDef, value, printedUnit, { refRange })` (`{ eventType, content, hdsRescaledFrom, hdsRefRange? }`,
+  the unit kept as printed); the reader's check `checkRescaledFrom(itemDef, eventType, content, hdsRescaledFrom)`
+  (PROVENANCE.md, CONVERSATION.md R9) and `checkedRescaledFrom(itemDef, event)`; `rescaledFromText(itemDef, event)`,
+  the "printed 1.85 g/L" display form from the key, only after the check (`ug/L` reads `µg/L`). Tests `[RSC-*]` run
+  every case of `https://model.datasafe.dev/test-vectors/rescale.json` against the live pack.
+- Not yet: the conversation writer (`hdsRescaledFrom` in the proposal clientData it copies, the R9 confirmability
+  check, the `add` apply copy, stale-key nulling, a correction typed in the printed unit). No engine may write the key
+  before that lands (data-model 4.101.0 release order).
+
 ## [2.143.0] - 2026-12-24
 
 ### Changed
