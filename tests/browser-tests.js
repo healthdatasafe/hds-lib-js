@@ -80,6 +80,7 @@ import './plausibleRange.test.js';
 import './preferred.test.js';
 import './questionnaire.test.js';
 import './reminders.test.js';
+import './rescale.test.js';
 import './requesterProfile.test.js';
 import './researchEligibility.test.js';
 import './researchRelationship.test.js';

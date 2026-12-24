@@ -20,6 +20,17 @@ export interface PlausibleRange {
   max: number;
 }
 
+/**
+ * One entry of a number item's `number.rescale` (data-model 4.100.0, D28; values from 4.101.0): a value printed in
+ * `from` (a UCUM code the item does not offer) is stored on `to` (one of the item's eventTypes) with its decimal point
+ * moved by k, `factor` being 10^k. See `rescale.ts`.
+ */
+export interface RescaleEntry {
+  from: string;
+  to: string;
+  factor: number;
+}
+
 /** Item types a form renders (data-model `entryType` + the structured types). Anything else is never offered. */
 export const ENTERABLE_ITEM_TYPES: readonly string[] = [
   'number', 'text', 'select', 'checkbox', 'date', 'picture',
@@ -150,6 +161,19 @@ export class HDSItemDef {
   plausibleEventTypes (value: number): string[] {
     if (!Number.isFinite(value)) return [];
     return this.eventTypes.filter((type) => this.isPlausible(value, type) === true);
+  }
+
+  /**
+   * The item's `number.rescale` list (data-model 4.100.0, D28; BLOOD-CHEMISTRY.md § Units, "Store as printed"), in
+   * declared order; `[]` when it has none (every item of a pack before 4.101.0) or for an entry that is malformed.
+   * Match a printed unit with `findRescale` (by UCUM reading, never by the string).
+   */
+  get rescaleEntries (): RescaleEntry[] {
+    const list = this.#data.number?.rescale;
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((e: any) => typeof e?.from === 'string' && typeof e.to === 'string' && typeof e.factor === 'number')
+      .map(({ from, to, factor }: RescaleEntry) => ({ from, to, factor }));
   }
 
   /** label Localized */
