@@ -1,5 +1,6 @@
 /**
- * Relationship reach (plan 133 Part E2, open-pryv.io 2.0.0-rc.111+, CMC README § "Relationship reach").
+ * Relationship reach (plan 133 Part E2, open-pryv.io 2.0.0-rc.112+, `@pryv/cmc` 3.30.0+, CMC README § "Relationship
+ * reach").
  *
  * A practice's data set can be **delegable with reach**: the invite asks `accessType: 'app'` (the grant is delegable)
  * and `features.reach: true`. When the patient accepts with `features.reach: true` too, the practice's connected
@@ -11,6 +12,7 @@
  * accept with reach, the patient's reach off, and the texts both sides show.
  */
 
+import type { CmcTurnReachOffResult } from '@pryv/cmc';
 import { cmc } from '../patchedPryv.ts';
 import { localizeText, type localizableText } from '../localizeText.ts';
 import type { FormSpec } from './formSpec.ts';
@@ -20,10 +22,6 @@ export const REACH_FEATURE = 'reach';
 
 /** The access type a reach invite asks: a delegable grant. */
 export const REACH_ACCESS_TYPE = 'app';
-
-/** Event type of the accept trigger and of the patient's scope update. */
-const ET_ACCEPT = 'consent/accept-cmc';
-const ET_SCOPE_UPDATE = 'consent/scope-update-cmc';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Data set (practice side)
@@ -108,7 +106,7 @@ export interface AcceptWithReachOptions {
    * ({@link offerAsksReach}); `false` or absent sends nothing (reach off).
    */
   reach?: boolean;
-  /** The offer already read (`cmc.readOffer`), to spare a second read. */
+  /** The offer already read (`cmc.readOffer`), for the reach decision (`cmc.acceptInvite` still reads it again). */
   offer?: Awaited<ReturnType<typeof cmc.readOffer>> | null;
   /** Explicit pryv module for the offer read. */
   pryv?: any;
@@ -124,34 +122,16 @@ export interface AcceptWithReachResult {
   reach: boolean;
 }
 
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-
-/** Poll a trigger until the core marks it `completed` or `failed`; the last content read on timeout. */
-async function pollTrigger (conn: any, eventId: string, timeoutMs: number, intervalMs: number): Promise<any> {
-  const deadline = Date.now() + timeoutMs;
-  let content: any = null;
-  for (;;) {
-    try {
-      const ev = await conn.apiOne('events.getOne', { id: eventId }, 'event');
-      content = ev?.content ?? content;
-    } catch {
-      // keep the last read; the core may not have stored it yet
-    }
-    if (content?.status === 'completed' || content?.status === 'failed') return content;
-    if (Date.now() >= deadline) return content;
-    await sleep(intervalMs);
-  }
-}
-
 /**
  * Accept an invite, with reach when the offer asks it and the patient left it on. Same options and result as
  * `cmc.acceptInvite`, plus `reach`.
  *
- * `@pryv/cmc` 3.29.0's `acceptInvite` writes only `chat` / `systemMessaging` in the accept trigger, so with reach this
- * writes the trigger itself, the way `acceptInvite` does (offer read first, consumed or withdrawn link refused before
- * anything is written, `features` resolved from the offer, completion polled, a failed trigger thrown as `CmcError`).
- * Swap to `cmc.acceptInvite(conn, url, { ...opts, features: { reach: true } })` once `@pryv/cmc` 3.30.0 ships its
- * `opts.features.reach`: this function is the only place to change.
+ * Goes through `cmc.acceptInvite` (`@pryv/cmc` 3.30.0+), with `features: { reach: true }` only when the patient chose
+ * reach and the offer asks it ({@link offerAsksReach}, not a membership). Reach asked on an offer that does not carry
+ * it, or that could not be read, accepts without reach (`reach: false` in the result) rather than refusing:
+ * `cmc.acceptInvite` would throw `cmc-reach-not-offered` there. `cmc.acceptInvite` reads the offer again (with
+ * `opts.pryv` when given) and stays the authority: it refuses a consumed or withdrawn link before writing anything, and
+ * `cmc-reach-not-offered` when its own read does not confirm reach.
  */
 export async function acceptInvite (conn: any, capabilityUrl: string, opts: AcceptWithReachOptions): Promise<AcceptWithReachResult> {
   const { reach: wanted, offer: givenOffer, pryv: pryvMod, ...cmcOpts } = opts;
@@ -164,58 +144,13 @@ export async function acceptInvite (conn: any, capabilityUrl: string, opts: Acce
       offer = null;
     }
   }
-  if (wanted !== true || !offerAsksReach(offer)) {
-    const res: any = await cmc.acceptInvite(conn, capabilityUrl, cmcOpts as any);
-    return { ...res, reach: false };
-  }
-  // offer is set and asks reach from here
-  const o = offer as NonNullable<typeof offer>;
-  if (o.capabilityState === 'consumed') {
-    throw new cmc.CmcError('CMC accept refused: the capability was already accepted', cmc.errorIds.CAPABILITY_CONSUMED);
-  }
-  if (o.capabilityState === 'invalidated') {
-    throw new cmc.CmcError('CMC accept refused: the capability was withdrawn by the requester', cmc.errorIds.CAPABILITY_INVALIDATED);
-  }
-  const offerFeatures = (o.features ?? {}) as { chat?: boolean; systemMessaging?: boolean };
-  const features = {
-    chat: offerFeatures.chat !== false,
-    systemMessaging: offerFeatures.systemMessaging !== false,
-    reach: true
-  };
-  const content: Record<string, unknown> = { capabilityUrl, features };
-  if (cmcOpts.accessName) content.accessName = cmcOpts.accessName;
-  if (cmcOpts.grantedPermissions != null) content.grantedPermissions = cmcOpts.grantedPermissions;
-  const event = await conn.apiOne('events.create', { streamIds: [cmcOpts.scopeStreamId], type: ET_ACCEPT, content }, 'event');
-  const counterparty = {
-    username: o.requester?.username ?? null,
-    host: o.requester?.host ?? null,
-    displayName: o.requester?.displayName
-  };
-  if (cmcOpts.waitForCompletion === false) {
-    return {
-      acceptEventId: event.id,
-      dataGrantAccessId: event?.content?.dataGrantAccessId ?? null,
-      counterparty,
-      features: o.features ?? {},
-      status: event?.content?.status ?? 'pending',
-      reach: true
-    };
-  }
-  const fc = await pollTrigger(conn, event.id, cmcOpts.completionTimeoutMs ?? 10000, cmcOpts.completionPollIntervalMs ?? 200) ?? {};
-  if (fc.status === 'failed') {
-    const reason = fc.failure?.reason ?? 'cmc-handler-threw';
-    throw new cmc.CmcError('CMC accept failed: ' + reason, reason, fc.failure);
-  }
-  if (fc.status !== 'completed') {
-    throw new cmc.CmcError('CMC accept did not complete in time', cmc.errorIds.CAPABILITY_TIMEOUT, fc);
-  }
-  return {
-    acceptEventId: event.id,
-    dataGrantAccessId: fc.dataGrantAccessId ?? null,
-    counterparty,
-    features: (o.features ?? fc.features ?? {}) as Record<string, unknown>,
-    reach: true
-  };
+  const withReach = wanted === true && offerAsksReach(offer) && (offer as { membership?: unknown }).membership !== true;
+  const res: any = await cmc.acceptInvite(conn, capabilityUrl, {
+    ...cmcOpts,
+    ...(pryvMod ? { pryv: pryvMod } : {}),
+    ...(withReach ? { features: { reach: true } } : {})
+  } as Parameters<typeof cmc.acceptInvite>[2]);
+  return { ...res, reach: withReach };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -230,34 +165,22 @@ export function reachOffStreamId (requesterAppCode: string, counterpartySlug: st
   return cmc.collectorStreamUnder(cmc.appScope(requesterAppCode), counterpartySlug);
 }
 
-export interface TurnReachOffResult {
-  updateEventId: string;
-  status: string;
-}
+/** `cmc.turnReachOff`'s result: `updateEventId` and `status`, plus the outcome once waited for. */
+export type TurnReachOffResult = CmcTurnReachOffResult;
 
 /**
- * Turn reach off on a relationship, keeping the relationship: a `consent/scope-update-cmc` carrying
- * `features: { reach: false }` on its collectors stream ({@link reachOffStreamId}); her core deletes the reach accesses
- * of the grant first. Needs her personal token. Only a new invitation turns it on again. Throws `CmcError` when the
- * core marks the update failed (`err.id` its reason).
+ * Turn reach off on a relationship, keeping the relationship: `cmc.turnReachOff` (`@pryv/cmc` 3.30.0+), a
+ * `consent/scope-update-cmc` carrying `features: { reach: false }` on its collectors stream ({@link reachOffStreamId});
+ * her core deletes the reach accesses of the grant first. Needs her personal token. Only a new invitation turns it on
+ * again. Throws `CmcError` when the core marks the update failed (`err.id` its reason) or did not apply it; reach
+ * accesses not deleted yet are returned as a state (`childrenLeft`, `retrying: true`), not thrown.
  */
 export async function turnReachOff (
   conn: any,
   collectorStreamId: string,
   opts: { waitForCompletion?: boolean; completionTimeoutMs?: number; completionPollIntervalMs?: number } = {}
 ): Promise<TurnReachOffResult> {
-  const event = await conn.apiOne('events.create', {
-    streamIds: [collectorStreamId],
-    type: ET_SCOPE_UPDATE,
-    content: { features: { reach: false } }
-  }, 'event');
-  if (opts.waitForCompletion === false) return { updateEventId: event.id, status: event?.content?.status ?? 'pending' };
-  const fc = await pollTrigger(conn, event.id, opts.completionTimeoutMs ?? 20000, opts.completionPollIntervalMs ?? 200) ?? {};
-  if (fc.status === 'failed') {
-    const reason = fc.failure?.reason ?? 'cmc-handler-threw';
-    throw new cmc.CmcError('CMC reach off failed: ' + reason, reason, fc.failure);
-  }
-  return { updateEventId: event.id, status: fc.status ?? 'pending' };
+  return await cmc.turnReachOff(conn, { ...opts, collectorStreamId });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

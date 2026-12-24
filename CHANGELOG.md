@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.143.0] - 2026-12-24
+
+### Changed
+
+- **`@pryv/cmc` 3.30.0** (from 3.29.0, open-pryv.io rc.112+): `cmcReach.acceptInvite` now accepts through
+  `cmc.acceptInvite(..., { features: { reach: true } })` instead of writing the accept trigger itself, and
+  `cmcReach.turnReachOff` through `cmc.turnReachOff`. Same signatures. Reach is still sent only when the patient chose it
+  and the offer asks it (not on a membership); otherwise the plain accept, `reach: false`. `cmc.acceptInvite` reads the
+  offer again (`opts.pryv` is now passed to it) and throws `cmc-reach-not-offered`, writing nothing, when its read does
+  not confirm reach. `turnReachOff` returns cmc's result (`reachOff`, `dataGrantAccessId`, `peerNotified`, ...), returns
+  reach accesses not deleted yet as `childrenLeft` + `retrying` instead of throwing, throws
+  `cmc-scope-update-not-applied` / `cmc-scope-update-outcome-unknown` instead of returning a non-final status, and
+  refuses a stream that is not a collectors stream.
+
 ## [2.142.0] - 2026-12-23
 
 ### Added
