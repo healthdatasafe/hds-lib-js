@@ -1,5 +1,5 @@
 import { assert } from './test-utils/deps-node.js';
-import { labResultThemesOf, labResultThemeOf, codedStreamFor, codedStreamForTheme, checkLabResultCoded } from '../ts/index.ts';
+import { labResultThemesOf, labResultThemeOf, codedStreamFor, codedStreamForTheme, checkLabResultCoded, optInItemOfLoinc } from '../ts/index.ts';
 import { HDSLibError } from '../ts/errors.ts';
 import { getModel, resetModel } from '../ts/HDSModel/HDSModelInitAndSingleton.ts';
 
@@ -42,6 +42,9 @@ function makeModel (withThemes = true) {
   ];
   items['body-blood-serum-zinc'] = { version: 'v1', label: { en: 'Zinc' }, description: { en: 'Zinc.' }, streamId: 'body-blood-serum-zinc', eventType: 'concentration/ug-dl', type: 'number', references: { loinc: ['2601-3'] } };
   streams.push({ id: 'body-blood-serum-zinc', name: 'Zinc', parentId: 'body-blood' });
+  // an opt-in item (data-model 4.104.0): serum hCG owns 21198-7 and 19080-1, guards intact hCG 30243-0
+  items['body-blood-serum-hcg'] = { version: 'v1', label: { en: 'hCG' }, description: { en: 'hCG.' }, streamId: 'body-blood-serum-hcg', eventType: 'concentration/iu-l', type: 'number', references: { loinc: ['21198-7'], loincMethod: ['19080-1'], loincGuard: ['30243-0'] } };
+  streams.push({ id: 'body-blood-serum-hcg', name: 'hCG', parentId: 'body-blood', consentOptIn: true });
   for (const id of STREAMS) {
     items[id] = { version: 'v1', label: { en: id }, description: { en: id }, streamId: id, eventType: 'lab-result/coded-v1', type: 'imported', repeatable: 'unlimited' };
     streams.push({ id, name: id, parentId: id.startsWith('body-csf') ? 'body-csf' : 'body-blood' });
@@ -155,6 +158,23 @@ describe('[LABT] lab result themes (data-model 4.91.0)', () => {
       { code: 'owned-by-item', itemKey: 'body-blood-serum-zinc', loinc: '2601-3' },
       { code: 'owned-on-theme-stream', loinc: '2601-3', itemKey: 'body-blood-serum-zinc', streamId: 'body-blood-drugs-coded', expectedStreamId: 'body-blood-coded', streamTheme: 'drugs' }
     ]);
+  });
+
+  it('[LABT-8c] an opt-in analyte is never on a coded stream: owned, guarded or item-coded (data-model 4.104.0)', () => {
+    const ITEM = 'https://hds.ngo/fhir/CodeSystem/item';
+    assert.equal(model.streams.isConsentOptIn('body-blood-serum-hcg'), true);
+    assert.equal(model.streams.isConsentOptIn('body-blood-serum-zinc'), false);
+    assert.equal(model.itemsDefs.forLoincGuard('30243-0').key, 'body-blood-serum-hcg');
+    assert.equal(model.itemsDefs.forLoinc('30243-0'), null, 'a guarded code is owned by no item');
+    assert.equal(optInItemOfLoinc('19080-1', model).key, 'body-blood-serum-hcg');
+    assert.equal(optInItemOfLoinc('2601-3', model), null, 'zinc is not opt-in');
+    assert.deepEqual(checkLabResultCoded(result('body-blood-coded', '30243-0'), model), [{ code: 'opt-in-on-coded-stream', itemKey: 'body-blood-serum-hcg', loinc: '30243-0' }]);
+    assert.deepEqual(checkLabResultCoded(result('body-blood-coded', '19080-1'), model), [{ code: 'opt-in-on-coded-stream', itemKey: 'body-blood-serum-hcg', loinc: '19080-1' }], 'figure-less owned');
+    const itemCoded = { ...result('body-blood-coded', '30243-0'), content: { analyte: { label: { en: 'hCG' }, codes: [{ system: ITEM, code: 'body-blood-serum-hcg' }] }, valueText: '< 2' } };
+    assert.deepEqual(checkLabResultCoded(itemCoded, model).map((i) => i.code), ['no-loinc', 'opt-in-on-coded-stream'], 'item coding of an opt-in item');
+    assert.throws(() => codedStreamFor('body-blood-coded', '30243-0', {}, model), (e) => e.innerObject?.code === 'lab-result-opt-in-kept-aside' || /follows the opt-in of "body-blood-serum-hcg"/.test(e.message));
+    assert.throws(() => codedStreamFor('body-blood-coded', ['20447-9', '19080-1'], {}, model), /keep the result aside/);
+    assert.equal(codedStreamFor('body-blood-coded', '2601-3', {}, model), 'body-blood-coded', 'a non-opt-in owner is unchanged');
   });
 
   it('[LABT-8b] a result with no figure of an owned analyte stays coded, on the residual stream (data-model 4.103.0)', () => {

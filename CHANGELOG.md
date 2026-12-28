@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.147.0] - 2026-12-28
+
+### Added
+
+- **Opt-in analytes kept aside (data-model 4.104.0, B-2026-12-28-4):** `optInItemOfLoinc(code)` gives the opt-in item
+  a LOINC code follows (the active item that owns it or guards it in `references.loincGuard`, when its stream or an
+  ancestor is `consentOptIn`); `HDSModelItemsDefs.forLoincGuard(code)`; `HDSModelStreams.isConsentOptIn(streamId)`.
+  `checkLabResultCoded` warns `opt-in-on-coded-stream` on a coded result whose analyte follows an opt-in item (owned,
+  guarded or item-coded): it belongs on the item or is kept aside. `codedStreamFor` throws
+  `lab-result-opt-in-kept-aside` for such a code instead of returning the residual stream (a writer that relied on it
+  for an opt-in analyte now has to keep the result aside).
+
 ## [2.146.0] - 2026-12-28
 
 ### Changed
