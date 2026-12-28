@@ -20692,6 +20692,21 @@ class HDSModelItemsDefs {
         return null;
     }
     /**
+     * The active item that guards `code` in its `references.loincGuard` (data-model 4.104.0: a code of the same analyte
+     * the item does not store, on an opt-in item), or null. A guarded code is owned by no item: `forLoinc` never returns
+     * its guard.
+     */
+    forLoincGuard(code) {
+        for (const itemDef of this.getAll()) {
+            if (itemDef.isDeprecated)
+                continue;
+            const guard = itemDef.data.references?.loincGuard;
+            if (Array.isArray(guard) && guard.includes(code))
+                return itemDef;
+        }
+        return null;
+    }
+    /**
      * Every itemDef whose `streamId` is `streamId`, deprecated ones included.
      *
      * A stream can carry more than one item because the same concept is recorded
@@ -21459,6 +21474,15 @@ class HDSModelStreams {
         if (marked.length === 0 || this.#modelStreamsById[streamId] == null)
             return false;
         return [streamId, ...this.getParentsIds(streamId, false)].some((id) => marked.includes(id));
+    }
+    /**
+     * Whether `streamId` or one of its ancestors is `consentOptIn` (offered unticked by a consent: serum hCG, the urine
+     * hormones). False for a stream the model does not know.
+     */
+    isConsentOptIn(streamId) {
+        if (this.#modelStreamsById[streamId] == null)
+            return false;
+        return [streamId, ...this.getParentsIds(streamId, false)].some((id) => this.#modelStreamsById[id]?.consentOptIn === true);
     }
     /**
      * The item streams under `streamId`, parents first, when `streamId` is itself an item's stream; else `[]`.
@@ -23963,6 +23987,7 @@ exports.labResultThemesOf = labResultThemesOf;
 exports.labResultThemeOf = labResultThemeOf;
 exports.codedStreamFor = codedStreamFor;
 exports.codedStreamForTheme = codedStreamForTheme;
+exports.optInItemOfLoinc = optInItemOfLoinc;
 exports.checkLabResultCoded = checkLabResultCoded;
 const localizeText_ts_1 = __webpack_require__(/*! ../localizeText.js */ "./ts/localizeText.ts");
 const HDSModelInitAndSingleton_ts_1 = __webpack_require__(/*! ./HDSModelInitAndSingleton.js */ "./ts/HDSModel/HDSModelInitAndSingleton.ts");
@@ -24302,6 +24327,8 @@ function listedThemes(loincs, table) {
  * The stream a coded result goes to, at write time. `codedStream` is the residual coded stream of the result's
  * specimen (`body-blood-coded`, `body-urine-coded`, …), as a writer picked it before the themes existed. In order:
  * - a code the table lists: the stream of its theme beside `codedStream` (several codings: see `labResultThemeOf`);
+ * - a code of an opt-in item (owned or guarded, data-model 4.104.0, `optInItemOfLoinc`): throws
+ *   `lab-result-opt-in-kept-aside`, the result is kept aside;
  * - a code an item owns (the interim while the item lacks the printed unit, or a result with no figure, data-model
  *   4.103.0): `codedStream`, never a theme stream;
  * - else `options.classTheme`, the writer's class rule (a closed theme throws);
@@ -24312,6 +24339,12 @@ function listedThemes(loincs, table) {
  * stream, an unknown theme, a closed class theme.
  */
 function codedStreamFor(codedStream, loinc, options = {}, model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
+    for (const c of asCodes(loinc)) {
+        const optIn = optInItemOfLoinc(c, model);
+        if (optIn != null) {
+            throw new errors_ts_1.HDSLibError(`Lab result: LOINC ${c} follows the opt-in of "${optIn.key}": keep the result aside and report it, never write it to a coded stream`, { code: 'lab-result-opt-in-kept-aside', loinc: c, itemKey: optIn.key });
+        }
+    }
     const table = labResultThemesOf(model);
     if (table == null)
         return codedStream;
@@ -24365,13 +24398,32 @@ function placeOf(streamId, table) {
     return null;
 }
 /**
+ * The opt-in item a LOINC code follows (data-model 4.104.0): the active item that owns it or guards it
+ * (`references.loincGuard`), when that item's stream, or an ancestor, is `consentOptIn`; else null. A result under such
+ * a code that cannot go on the item (a unit it lacks, no figure, a guarded code) is kept aside, never written to a
+ * coded stream (BLOOD-CHEMISTRY.md § Results with no item of their own).
+ */
+function optInItemOfLoinc(code, model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
+    const item = model.itemsDefs.forLoinc(code) ?? model.itemsDefs.forLoincGuard(code);
+    return item != null && model.streams.isConsentOptIn(item.data.streamId) ? item : null;
+}
+/** An active item whose unit options state two or more distinct LOINC codes (mass and substance, say) */
+function hasSeveralPropertyCodes(itemDef) {
+    if (itemDef == null || itemDef.isDeprecated)
+        return false;
+    const options = itemDef.data?.variations?.eventType?.options ?? [];
+    return new Set(options.map((o) => o?.loinc).filter((c) => typeof c === 'string')).size >= 2;
+}
+/**
  * Model checks of a `lab-result/coded-v1` event the schema cannot make. All are warnings for the writer:
  * `owned-by-item` (an item asserts this LOINC: the result belongs there, except the interim while the item lacks
  * the printed unit, BLOOD-CHEMISTRY.md), `no-loinc` (no `http://loinc.org` code), `invalid-loinc` (bad check digit).
  * A result with no `value` (`valueText` alone, `< LOQ`) stays coded even when an item owns its analyte (data-model
  * 4.103.0): no `owned-by-item`, and the HDS item coding of an active item whose unit options state two or more LOINC
  * codes (several properties, no unit printed) stands in for the LOINC (no `no-loinc`); it still belongs on the
- * residual stream (`owned-on-theme-stream`). Not checked here: the `consentOptIn` keep-aside rule of the same section.
+ * residual stream (`owned-on-theme-stream`). `opt-in-on-coded-stream` (data-model 4.104.0): the analyte follows an
+ * opt-in item (a LOINC code it owns or guards, or its HDS item coding; `optInItemOfLoinc`), so the result belongs on
+ * that item or is kept aside, never on a coded stream.
  *
  * With a pack that has `labResultThemes` (data-model 4.91.0), for each coded stream of the table the event is on:
  * `wrong-theme-stream` (a listed code on another stream than the one the table gives it: a themed code on the residual
@@ -24385,13 +24437,6 @@ function placeOf(streamId, table) {
  * added later changes the answer: a stored event the table now sends elsewhere is not an error to report on read, nor
  * on an update that leaves its stream alone.
  */
-/** An active item whose unit options state two or more distinct LOINC codes (mass and substance, say) */
-function hasSeveralPropertyCodes(itemDef) {
-    if (itemDef == null || itemDef.isDeprecated)
-        return false;
-    const options = itemDef.data?.variations?.eventType?.options ?? [];
-    return new Set(options.map((o) => o?.loinc).filter((c) => typeof c === 'string')).size >= 2;
-}
 function checkLabResultCoded(event, model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
     if (event?.type !== exports.LAB_RESULT_CODED)
         return [];
@@ -24417,6 +24462,14 @@ function checkLabResultCoded(event, model = (0, HDSModelInitAndSingleton_ts_1.ge
                 issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
             owned.push({ loinc, itemKey: owner.key });
         }
+    }
+    // data-model 4.104.0: an opt-in analyte never sits on a coded stream (its item, or kept aside)
+    const optIn = loincs.filter(isValidLoincCode).map((loinc) => ({ loinc, item: optInItemOfLoinc(loinc, model) })).find((o) => o.item != null) ??
+        codes.filter((c) => c?.system === HDS_ITEM_SYSTEM && typeof c.code === 'string')
+            .map((c) => ({ loinc: undefined, item: model.itemsDefs.forKey(c.code, false) }))
+            .find((o) => o.item != null && !o.item.isDeprecated && model.streams.isConsentOptIn(o.item.data.streamId));
+    if (optIn?.item != null) {
+        issues.push({ code: 'opt-in-on-coded-stream', itemKey: optIn.item.key, ...(optIn.loinc != null ? { loinc: optIn.loinc } : {}) });
     }
     const table = labResultThemesOf(model);
     if (table != null) {
@@ -39720,9 +39773,9 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.labResultThemeOf = exports.labResultThemesOf = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.getPryvDefaultTimeouts = exports.setPryvDefaultTimeouts = exports.PRYV_DEFAULT_TIMEOUTS = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
-exports.getPreferredDisplay = exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.nutritionRegimenText = exports.nutritionRegimenState = exports.checkNutritionRegimen = exports.NUTRITION_REGIMEN = exports.rescaledFromText = exports.checkedRescaledFrom = exports.checkRescaledFrom = exports.rescalePrinted = exports.findRescale = exports.rescaleExponent = exports.shiftDecimal = exports.sameUcumReading = exports.ucumUnitKey = exports.codedStreamForTheme = exports.codedStreamFor = void 0;
-exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcReach = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = void 0;
+exports.labResultThemesOf = exports.optInItemOfLoinc = exports.checkLabResultCoded = exports.isValidLoincCode = exports.labSeriesKey = exports.labLoincOf = exports.labValueToFhir = exports.labResultCodedText = exports.labUnitText = exports.labNumberOf = exports.isExactLabValue = exports.labComparatorOf = exports.LAB_COMPARATORS = exports.LAB_RESULT_CODED = exports.compositeParts = exports.formatEventDate = exports.eventToShortTextWithOrigin = exports.eventToShortText = exports.computeReminders = exports.TEMPERATURE_RULES = exports.isManualTemperatureRule = exports.temperatureRuleOf = exports.coverlinesOf = exports.shiftInCycle = exports.shiftOf = exports.cyclePhaseAt = exports.eventDayNumber = exports.cycleDayAt = exports.formatDuration = exports.durationToLabel = exports.durationToSeconds = exports.logger = exports.toolkit = exports.l = exports.localizeText = exports.appTemplates = exports.HDSModel = exports.HDSService = exports.settings = exports.delegation = exports.encryption = exports.cmc = exports.pryv = exports.corrections = exports.getPryvDefaultTimeouts = exports.setPryvDefaultTimeouts = exports.PRYV_DEFAULT_TIMEOUTS = exports.curation = exports.initHDSModel = exports.getHDSModel = void 0;
+exports.getPreferredInput = exports.HDSModelPreferred = exports.HDSModelConverters = exports.HDSModelConversions = exports.saveLanguage = exports.hasAccountPreference = exports.resolveAccountPreference = exports.PROFILE_FIELDS = exports.HDSProfile = exports.SETTING_TYPES = exports.HDSSettings = exports.MonitorScope = exports.ENTERABLE_ITEM_TYPES = exports.isCodedDrug = exports.isSkipped = exports.medicationIntakeKind = exports.MEDICATION_PRESCRIPTION_TYPES = exports.MEDICATION_INTAKE_TYPES = exports.immunizationText = exports.IMMUNIZATION_CODED = exports.geneticVariantText = exports.GENETIC_VARIANT_CODED = exports.documentUniqueIdKey = exports.normalizeDocumentUniqueId = exports.checkRelatedMirror = exports.withRelatedMirror = exports.contentEventIds = exports.DOCUMENT_UNIQUE_ID_KEY = exports.IDENTIFIER_SYSTEM_URI = exports.IDENTIFIER_SYSTEM_ZSR = exports.IDENTIFIER_SYSTEM_GLN = exports.PROVIDER_ORGANIZATION = exports.PROVIDER_PRACTITIONER = exports.ENCOUNTER_VISIT = exports.nutritionRegimenText = exports.nutritionRegimenState = exports.checkNutritionRegimen = exports.NUTRITION_REGIMEN = exports.rescaledFromText = exports.checkedRescaledFrom = exports.checkRescaledFrom = exports.rescalePrinted = exports.findRescale = exports.rescaleExponent = exports.shiftDecimal = exports.sameUcumReading = exports.ucumUnitKey = exports.codedStreamForTheme = exports.codedStreamFor = exports.labResultThemeOf = void 0;
+exports.readerSession = exports.readerQuota = exports.researchRelationship = exports.researchEligibility = exports.appDescription = exports.cmcText = exports.cmcReach = exports.cmcHandOver = exports.cmcConversation = exports.cmcItemReminders = exports.cmcDocuments = exports.cmcScope = exports.cmcDataExport = exports.cmcConstants = exports.cmcAppScope = exports.cmcFormSpec = exports.extractOverloadAsDefinitions = exports.HDSLibError = exports.EuclidianDistanceEngine = exports.HDSModelAppStreams = exports.CERVICAL_FLUID_METHOD_LEGACY_KEY = exports.CERVICAL_FLUID_METHOD_KEY = exports.getPreferredDisplay = void 0;
 const localizeText_ts_1 = __webpack_require__(/*! ./localizeText.js */ "./ts/localizeText.ts");
 Object.defineProperty(exports, "localizeText", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
 Object.defineProperty(exports, "l", ({ enumerable: true, get: function () { return localizeText_ts_1.localizeText; } }));
@@ -39785,6 +39838,7 @@ Object.defineProperty(exports, "labLoincOf", ({ enumerable: true, get: function 
 Object.defineProperty(exports, "labSeriesKey", ({ enumerable: true, get: function () { return labResults_ts_1.labSeriesKey; } }));
 Object.defineProperty(exports, "isValidLoincCode", ({ enumerable: true, get: function () { return labResults_ts_1.isValidLoincCode; } }));
 Object.defineProperty(exports, "checkLabResultCoded", ({ enumerable: true, get: function () { return labResults_ts_1.checkLabResultCoded; } }));
+Object.defineProperty(exports, "optInItemOfLoinc", ({ enumerable: true, get: function () { return labResults_ts_1.optInItemOfLoinc; } }));
 Object.defineProperty(exports, "labResultThemesOf", ({ enumerable: true, get: function () { return labResults_ts_1.labResultThemesOf; } }));
 Object.defineProperty(exports, "labResultThemeOf", ({ enumerable: true, get: function () { return labResults_ts_1.labResultThemeOf; } }));
 Object.defineProperty(exports, "codedStreamFor", ({ enumerable: true, get: function () { return labResults_ts_1.codedStreamFor; } }));
@@ -39951,6 +40005,7 @@ const HDSLib = {
     labSeriesKey: labResults_ts_1.labSeriesKey,
     isValidLoincCode: labResults_ts_1.isValidLoincCode,
     checkLabResultCoded: labResults_ts_1.checkLabResultCoded,
+    optInItemOfLoinc: labResults_ts_1.optInItemOfLoinc,
     labResultThemesOf: labResults_ts_1.labResultThemesOf,
     labResultThemeOf: labResults_ts_1.labResultThemeOf,
     codedStreamFor: labResults_ts_1.codedStreamFor,
@@ -74271,6 +74326,9 @@ function makeModel (withThemes = true) {
   ];
   items['body-blood-serum-zinc'] = { version: 'v1', label: { en: 'Zinc' }, description: { en: 'Zinc.' }, streamId: 'body-blood-serum-zinc', eventType: 'concentration/ug-dl', type: 'number', references: { loinc: ['2601-3'] } };
   streams.push({ id: 'body-blood-serum-zinc', name: 'Zinc', parentId: 'body-blood' });
+  // an opt-in item (data-model 4.104.0): serum hCG owns 21198-7 and 19080-1, guards intact hCG 30243-0
+  items['body-blood-serum-hcg'] = { version: 'v1', label: { en: 'hCG' }, description: { en: 'hCG.' }, streamId: 'body-blood-serum-hcg', eventType: 'concentration/iu-l', type: 'number', references: { loinc: ['21198-7'], loincMethod: ['19080-1'], loincGuard: ['30243-0'] } };
+  streams.push({ id: 'body-blood-serum-hcg', name: 'hCG', parentId: 'body-blood', consentOptIn: true });
   for (const id of STREAMS) {
     items[id] = { version: 'v1', label: { en: id }, description: { en: id }, streamId: id, eventType: 'lab-result/coded-v1', type: 'imported', repeatable: 'unlimited' };
     streams.push({ id, name: id, parentId: id.startsWith('body-csf') ? 'body-csf' : 'body-blood' });
@@ -74384,6 +74442,23 @@ describe('[LABT] lab result themes (data-model 4.91.0)', () => {
       { code: 'owned-by-item', itemKey: 'body-blood-serum-zinc', loinc: '2601-3' },
       { code: 'owned-on-theme-stream', loinc: '2601-3', itemKey: 'body-blood-serum-zinc', streamId: 'body-blood-drugs-coded', expectedStreamId: 'body-blood-coded', streamTheme: 'drugs' }
     ]);
+  });
+
+  it('[LABT-8c] an opt-in analyte is never on a coded stream: owned, guarded or item-coded (data-model 4.104.0)', () => {
+    const ITEM = 'https://hds.ngo/fhir/CodeSystem/item';
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.streams.isConsentOptIn('body-blood-serum-hcg'), true);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.streams.isConsentOptIn('body-blood-serum-zinc'), false);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forLoincGuard('30243-0').key, 'body-blood-serum-hcg');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forLoinc('30243-0'), null, 'a guarded code is owned by no item');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.optInItemOfLoinc)('19080-1', model).key, 'body-blood-serum-hcg');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.optInItemOfLoinc)('2601-3', model), null, 'zinc is not opt-in');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '30243-0'), model), [{ code: 'opt-in-on-coded-stream', itemKey: 'body-blood-serum-hcg', loinc: '30243-0' }]);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '19080-1'), model), [{ code: 'opt-in-on-coded-stream', itemKey: 'body-blood-serum-hcg', loinc: '19080-1' }], 'figure-less owned');
+    const itemCoded = { ...result('body-blood-coded', '30243-0'), content: { analyte: { label: { en: 'hCG' }, codes: [{ system: ITEM, code: 'body-blood-serum-hcg' }] }, valueText: '< 2' } };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(itemCoded, model).map((i) => i.code), ['no-loinc', 'opt-in-on-coded-stream'], 'item coding of an opt-in item');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '30243-0', {}, model), (e) => e.innerObject?.code === 'lab-result-opt-in-kept-aside' || /follows the opt-in of "body-blood-serum-hcg"/.test(e.message));
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.throws(() => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', ['20447-9', '19080-1'], {}, model), /keep the result aside/);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.codedStreamFor)('body-blood-coded', '2601-3', {}, model), 'body-blood-coded', 'a non-opt-in owner is unchanged');
   });
 
   it('[LABT-8b] a result with no figure of an owned analyte stays coded, on the residual stream (data-model 4.103.0)', () => {
