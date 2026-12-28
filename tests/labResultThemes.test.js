@@ -148,10 +148,18 @@ describe('[LABT] lab result themes (data-model 4.91.0)', () => {
   });
 
   it('[LABT-8] a code an item owns: its interim place is the residual stream, never a theme stream', () => {
-    assert.deepEqual(checkLabResultCoded(result('body-blood-coded', '2601-3'), model),
+    const measured = (streamId, code) => { const e = result(streamId, code); e.content = { analyte: e.content.analyte, value: 80, unit: 'ug/dL' }; return e; };
+    assert.deepEqual(checkLabResultCoded(measured('body-blood-coded', '2601-3'), model),
       [{ code: 'owned-by-item', itemKey: 'body-blood-serum-zinc', loinc: '2601-3' }]);
-    assert.deepEqual(checkLabResultCoded(result('body-blood-drugs-coded', '2601-3'), model), [
+    assert.deepEqual(checkLabResultCoded(measured('body-blood-drugs-coded', '2601-3'), model), [
       { code: 'owned-by-item', itemKey: 'body-blood-serum-zinc', loinc: '2601-3' },
+      { code: 'owned-on-theme-stream', loinc: '2601-3', itemKey: 'body-blood-serum-zinc', streamId: 'body-blood-drugs-coded', expectedStreamId: 'body-blood-coded', streamTheme: 'drugs' }
+    ]);
+  });
+
+  it('[LABT-8b] a result with no figure of an owned analyte stays coded, on the residual stream (data-model 4.103.0)', () => {
+    assert.deepEqual(checkLabResultCoded(result('body-blood-coded', '2601-3'), model), []);
+    assert.deepEqual(checkLabResultCoded(result('body-blood-drugs-coded', '2601-3'), model), [
       { code: 'owned-on-theme-stream', loinc: '2601-3', itemKey: 'body-blood-serum-zinc', streamId: 'body-blood-drugs-coded', expectedStreamId: 'body-blood-coded', streamTheme: 'drugs' }
     ]);
   });

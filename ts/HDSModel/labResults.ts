@@ -14,6 +14,8 @@ export const LAB_RESULT_CODED = 'lab-result/coded-v1';
 export type LabComparator = '<' | '<=' | '>' | '>=';
 export const LAB_COMPARATORS: readonly LabComparator[] = ['<', '<=', '>', '>='];
 const LOINC_SYSTEM = 'http://loinc.org';
+/** The HDS item coding: a figure-less result of an item with several property codes and no printed unit (data-model 4.103.0) */
+const HDS_ITEM_SYSTEM = 'https://hds.ngo/fhir/CodeSystem/item';
 const UCUM_SYSTEM = 'http://unitsofmeasure.org';
 const RATIO_GENERIC = 'ratio/generic';
 /** UCUM code of a number `ratio/generic` item, by its LOINC code (FHIR lab examples code INR as `{INR}`). */
@@ -351,7 +353,8 @@ export interface CodedStreamForOptions {
  * The stream a coded result goes to, at write time. `codedStream` is the residual coded stream of the result's
  * specimen (`body-blood-coded`, `body-urine-coded`, …), as a writer picked it before the themes existed. In order:
  * - a code the table lists: the stream of its theme beside `codedStream` (several codings: see `labResultThemeOf`);
- * - a code an item owns (the interim while the item lacks the printed unit): `codedStream`, never a theme stream;
+ * - a code an item owns (the interim while the item lacks the printed unit, or a result with no figure, data-model
+ *   4.103.0): `codedStream`, never a theme stream;
  * - else `options.classTheme`, the writer's class rule (a closed theme throws);
  * - else `codedStream`.
  * A theme with no stream for that specimen (a drug level in cerebrospinal fluid) gives `codedStream`. For a listed
@@ -429,6 +432,10 @@ export interface LabResultCodedIssue {
  * Model checks of a `lab-result/coded-v1` event the schema cannot make. All are warnings for the writer:
  * `owned-by-item` (an item asserts this LOINC: the result belongs there, except the interim while the item lacks
  * the printed unit, BLOOD-CHEMISTRY.md), `no-loinc` (no `http://loinc.org` code), `invalid-loinc` (bad check digit).
+ * A result with no `value` (`valueText` alone, `< LOQ`) stays coded even when an item owns its analyte (data-model
+ * 4.103.0): no `owned-by-item`, and the HDS item coding of an active item whose unit options state two or more LOINC
+ * codes (several properties, no unit printed) stands in for the LOINC (no `no-loinc`); it still belongs on the
+ * residual stream (`owned-on-theme-stream`). Not checked here: the `consentOptIn` keep-aside rule of the same section.
  *
  * With a pack that has `labResultThemes` (data-model 4.91.0), for each coded stream of the table the event is on:
  * `wrong-theme-stream` (a listed code on another stream than the one the table gives it: a themed code on the residual
@@ -442,13 +449,25 @@ export interface LabResultCodedIssue {
  * added later changes the answer: a stored event the table now sends elsewhere is not an error to report on read, nor
  * on an update that leaves its stream alone.
  */
+/** An active item whose unit options state two or more distinct LOINC codes (mass and substance, say) */
+function hasSeveralPropertyCodes (itemDef: any): boolean {
+  if (itemDef == null || itemDef.isDeprecated) return false;
+  const options: any[] = itemDef.data?.variations?.eventType?.options ?? [];
+  return new Set(options.map((o) => o?.loinc).filter((c) => typeof c === 'string')).size >= 2;
+}
+
 export function checkLabResultCoded (event: LabEventLike, model: any = getModel()): LabResultCodedIssue[] {
   if (event?.type !== LAB_RESULT_CODED) return [];
   const codes = Array.isArray(event.content?.analyte?.codes) ? event.content.analyte.codes : [];
   const loincs: string[] = codes.filter((c: any) => c?.system === LOINC_SYSTEM && typeof c.code === 'string').map((c: any) => c.code);
+  // A result with no figure (`valueText` alone) of an owned analyte stays coded for good (data-model 4.103.0)
+  const figureless = event.content?.value == null;
+  const itemKeys: string[] = figureless
+    ? codes.filter((c: any) => c?.system === HDS_ITEM_SYSTEM && typeof c.code === 'string' && hasSeveralPropertyCodes(model.itemsDefs.forKey(c.code, false))).map((c: any) => c.code)
+    : [];
   const issues: LabResultCodedIssue[] = [];
-  if (loincs.length === 0) issues.push({ code: 'no-loinc' });
-  const owned: { loinc: string, itemKey: string }[] = [];
+  if (loincs.length === 0 && itemKeys.length === 0) issues.push({ code: 'no-loinc' });
+  const owned: { loinc?: string, itemKey: string }[] = itemKeys.map((itemKey) => ({ itemKey }));
   for (const loinc of loincs) {
     if (!isValidLoincCode(loinc)) {
       issues.push({ code: 'invalid-loinc', loinc });
@@ -456,7 +475,7 @@ export function checkLabResultCoded (event: LabEventLike, model: any = getModel(
     }
     const owner = model.itemsDefs.forLoinc(loinc);
     if (owner) {
-      issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
+      if (!figureless) issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
       owned.push({ loinc, itemKey: owner.key });
     }
   }
@@ -467,7 +486,7 @@ export function checkLabResultCoded (event: LabEventLike, model: any = getModel(
   return issues;
 }
 
-function themeIssues (streamId: string, loincs: string[], owned: { loinc: string, itemKey: string }[], table: LabResultThemes): LabResultCodedIssue[] {
+function themeIssues (streamId: string, loincs: string[], owned: { loinc?: string, itemKey: string }[], table: LabResultThemes): LabResultCodedIssue[] {
   const place = placeOf(streamId, table);
   if (place == null) return [];
   const themes = listedThemes(loincs, table);
