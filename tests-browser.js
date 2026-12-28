@@ -23977,6 +23977,8 @@ const errors_ts_1 = __webpack_require__(/*! ../errors.js */ "./ts/errors.ts");
 exports.LAB_RESULT_CODED = 'lab-result/coded-v1';
 exports.LAB_COMPARATORS = ['<', '<=', '>', '>='];
 const LOINC_SYSTEM = 'http://loinc.org';
+/** The HDS item coding: a figure-less result of an item with several property codes and no printed unit (data-model 4.103.0) */
+const HDS_ITEM_SYSTEM = 'https://hds.ngo/fhir/CodeSystem/item';
 const UCUM_SYSTEM = 'http://unitsofmeasure.org';
 const RATIO_GENERIC = 'ratio/generic';
 /** UCUM code of a number `ratio/generic` item, by its LOINC code (FHIR lab examples code INR as `{INR}`). */
@@ -24300,7 +24302,8 @@ function listedThemes(loincs, table) {
  * The stream a coded result goes to, at write time. `codedStream` is the residual coded stream of the result's
  * specimen (`body-blood-coded`, `body-urine-coded`, …), as a writer picked it before the themes existed. In order:
  * - a code the table lists: the stream of its theme beside `codedStream` (several codings: see `labResultThemeOf`);
- * - a code an item owns (the interim while the item lacks the printed unit): `codedStream`, never a theme stream;
+ * - a code an item owns (the interim while the item lacks the printed unit, or a result with no figure, data-model
+ *   4.103.0): `codedStream`, never a theme stream;
  * - else `options.classTheme`, the writer's class rule (a closed theme throws);
  * - else `codedStream`.
  * A theme with no stream for that specimen (a drug level in cerebrospinal fluid) gives `codedStream`. For a listed
@@ -24365,6 +24368,10 @@ function placeOf(streamId, table) {
  * Model checks of a `lab-result/coded-v1` event the schema cannot make. All are warnings for the writer:
  * `owned-by-item` (an item asserts this LOINC: the result belongs there, except the interim while the item lacks
  * the printed unit, BLOOD-CHEMISTRY.md), `no-loinc` (no `http://loinc.org` code), `invalid-loinc` (bad check digit).
+ * A result with no `value` (`valueText` alone, `< LOQ`) stays coded even when an item owns its analyte (data-model
+ * 4.103.0): no `owned-by-item`, and the HDS item coding of an active item whose unit options state two or more LOINC
+ * codes (several properties, no unit printed) stands in for the LOINC (no `no-loinc`); it still belongs on the
+ * residual stream (`owned-on-theme-stream`). Not checked here: the `consentOptIn` keep-aside rule of the same section.
  *
  * With a pack that has `labResultThemes` (data-model 4.91.0), for each coded stream of the table the event is on:
  * `wrong-theme-stream` (a listed code on another stream than the one the table gives it: a themed code on the residual
@@ -24378,15 +24385,27 @@ function placeOf(streamId, table) {
  * added later changes the answer: a stored event the table now sends elsewhere is not an error to report on read, nor
  * on an update that leaves its stream alone.
  */
+/** An active item whose unit options state two or more distinct LOINC codes (mass and substance, say) */
+function hasSeveralPropertyCodes(itemDef) {
+    if (itemDef == null || itemDef.isDeprecated)
+        return false;
+    const options = itemDef.data?.variations?.eventType?.options ?? [];
+    return new Set(options.map((o) => o?.loinc).filter((c) => typeof c === 'string')).size >= 2;
+}
 function checkLabResultCoded(event, model = (0, HDSModelInitAndSingleton_ts_1.getModel)()) {
     if (event?.type !== exports.LAB_RESULT_CODED)
         return [];
     const codes = Array.isArray(event.content?.analyte?.codes) ? event.content.analyte.codes : [];
     const loincs = codes.filter((c) => c?.system === LOINC_SYSTEM && typeof c.code === 'string').map((c) => c.code);
+    // A result with no figure (`valueText` alone) of an owned analyte stays coded for good (data-model 4.103.0)
+    const figureless = event.content?.value == null;
+    const itemKeys = figureless
+        ? codes.filter((c) => c?.system === HDS_ITEM_SYSTEM && typeof c.code === 'string' && hasSeveralPropertyCodes(model.itemsDefs.forKey(c.code, false))).map((c) => c.code)
+        : [];
     const issues = [];
-    if (loincs.length === 0)
+    if (loincs.length === 0 && itemKeys.length === 0)
         issues.push({ code: 'no-loinc' });
-    const owned = [];
+    const owned = itemKeys.map((itemKey) => ({ itemKey }));
     for (const loinc of loincs) {
         if (!isValidLoincCode(loinc)) {
             issues.push({ code: 'invalid-loinc', loinc });
@@ -24394,7 +24413,8 @@ function checkLabResultCoded(event, model = (0, HDSModelInitAndSingleton_ts_1.ge
         }
         const owner = model.itemsDefs.forLoinc(loinc);
         if (owner) {
-            issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
+            if (!figureless)
+                issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
             owned.push({ loinc, itemKey: owner.key });
         }
     }
@@ -74357,10 +74377,18 @@ describe('[LABT] lab result themes (data-model 4.91.0)', () => {
   });
 
   it('[LABT-8] a code an item owns: its interim place is the residual stream, never a theme stream', () => {
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '2601-3'), model),
+    const measured = (streamId, code) => { const e = result(streamId, code); e.content = { analyte: e.content.analyte, value: 80, unit: 'ug/dL' }; return e; };
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(measured('body-blood-coded', '2601-3'), model),
       [{ code: 'owned-by-item', itemKey: 'body-blood-serum-zinc', loinc: '2601-3' }]);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-drugs-coded', '2601-3'), model), [
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(measured('body-blood-drugs-coded', '2601-3'), model), [
       { code: 'owned-by-item', itemKey: 'body-blood-serum-zinc', loinc: '2601-3' },
+      { code: 'owned-on-theme-stream', loinc: '2601-3', itemKey: 'body-blood-serum-zinc', streamId: 'body-blood-drugs-coded', expectedStreamId: 'body-blood-coded', streamTheme: 'drugs' }
+    ]);
+  });
+
+  it('[LABT-8b] a result with no figure of an owned analyte stays coded, on the residual stream (data-model 4.103.0)', () => {
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-coded', '2601-3'), model), []);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(result('body-blood-drugs-coded', '2601-3'), model), [
       { code: 'owned-on-theme-stream', loinc: '2601-3', itemKey: 'body-blood-serum-zinc', streamId: 'body-blood-drugs-coded', expectedStreamId: 'body-blood-coded', streamTheme: 'drugs' }
     ]);
   });
@@ -74444,6 +74472,15 @@ function makeModel () {
         type: 'number',
         variations: { eventType: { options: [{ value: 'concentration/ug-l', label: { en: 'ng/mL' } }, { value: 'concentration/pmol-l', label: { en: 'pmol/L' } }] } },
         references: { loinc: ['2276-4', '24373-3'] }
+      },
+      'body-blood-cbc-hemoglobin': {
+        version: 'v1',
+        label: { en: 'Hemoglobin' },
+        description: { en: 'Hemoglobin in blood.' },
+        streamId: 'body-blood-cbc-hemoglobin',
+        type: 'number',
+        variations: { eventType: { options: [{ value: 'concentration/g-dl', label: { en: 'g/dL' }, loinc: '718-7' }, { value: 'concentration/g-l', label: { en: 'g/L' }, loinc: '718-7' }, { value: 'concentration/mmol-l', label: { en: 'mmol/L' }, loinc: '59260-0' }] } },
+        references: { loinc: ['718-7', '59260-0'] }
       },
       'body-blood-hba1c': {
         version: 'v1',
@@ -74801,6 +74838,21 @@ describe('[LABR] lab results', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(ferritin(30)), []);
   });
 
+  it('[LABR-5d] a result with no figure of an owned analyte stays coded: no owned-by-item; the item coding stands in for the LOINC (data-model 4.103.0)', () => {
+    const ITEM = 'https://hds.ngo/fhir/CodeSystem/item';
+    const loq = (codes, extra = {}) => coded({ analyte: { label: { en: 'Hb' }, codes }, valueText: '< LOQ', ...extra });
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(loq([{ system: 'http://loinc.org', code: '2276-4' }])), [], 'owned LOINC, no figure');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(loq([{ system: ITEM, code: 'body-blood-cbc-hemoglobin' }])), [], 'the item coding: two property codes, no unit printed');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(loq([{ system: ITEM, code: 'body-blood-serum-ferritin' }])), [{ code: 'no-loinc' }], 'an item with no two property codes: its LOINC, not the item coding');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(loq([{ system: ITEM, code: 'body-blood-hba1c' }])), [{ code: 'no-loinc' }], 'a one-code item');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(loq([{ system: ITEM, code: 'no-such-item' }])), [{ code: 'no-loinc' }], 'an unknown item key');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(loq([{ system: ITEM, code: 'old-ferritin' }])), [{ code: 'no-loinc' }], 'a deprecated item');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(coded({ analyte: { label: { en: 'Hb' }, codes: [{ system: ITEM, code: 'body-blood-cbc-hemoglobin' }] }, value: 8, unit: 'mmol/L' })),
+      [{ code: 'no-loinc' }], 'with a figure the item coding is no stand-in');
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.checkLabResultCoded)(coded({ analyte: { label: { en: 'Ferritin' }, codes: [{ system: 'http://loinc.org', code: '2276-4' }] }, value: 30, unit: 'ug/L', valueText: '30' })),
+      [{ code: 'owned-by-item', itemKey: 'body-blood-serum-ferritin', loinc: '2276-4' }], 'a figure with its printed text still moves');
+  });
+
   it('[LABR-5c] forLoinc reads method codes; labLoincOf gives the code an event stores (data-model 3.32.0)', () => {
     const glucose = (type) => ({ streamIds: ['body-blood-serum-glucose-random'], type, content: 5 });
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forLoinc('41653-7').key, 'body-blood-serum-glucose-random', 'a method code owns');
@@ -74827,7 +74879,7 @@ describe('[LABR] lab results', () => {
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(coded.isImported, true);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(coded.isEnterable, false);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forKey('body-blood-serum-ferritin').isImported, false);
-    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'test-glucose-suffixed-lc', 'test-glucose-suffixed-none', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
+    _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-cbc-hemoglobin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'test-glucose-suffixed-lc', 'test-glucose-suffixed-none', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood-coded'], type: 'lab-result/coded-v1' }).key, 'body-blood-coded');
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood'], type: 'lab-result/coded-v1' }, false), null);
     _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.deepEqual(_ts_index_ts__WEBPACK_IMPORTED_MODULE_1__.cmcFormSpec.validateFormSpecItemKeys({ sections: [{ key: 's', itemKeys: ['body-blood-coded'] }] }, model), []);
