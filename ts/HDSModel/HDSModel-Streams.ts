@@ -114,6 +114,15 @@ export class HDSModelStreams {
   }
 
   /**
+   * Whether `streamId` or one of its ancestors is `consentOptIn` (offered unticked by a consent: serum hCG, the urine
+   * hormones). False for a stream the model does not know.
+   */
+  isConsentOptIn (streamId: string): boolean {
+    if (this.#modelStreamsById[streamId] == null) return false;
+    return [streamId, ...this.getParentsIds(streamId, false)].some((id) => this.#modelStreamsById[id]?.consentOptIn === true);
+  }
+
+  /**
    * The item streams under `streamId`, parents first, when `streamId` is itself an item's stream; else `[]`.
    * These are the streams `authorizations.forItemKeys` folds into `streamId` (a child item's permission is dropped when
    * its parent is requested at the same or a higher level), so a consent that creates only the granted streams would

@@ -1,6 +1,7 @@
 import { localizeText } from '../localizeText.ts';
 import { getModel } from './HDSModelInitAndSingleton.ts';
 import { HDSLibError } from '../errors.ts';
+import type { HDSItemDef } from './HDSItemDef.ts';
 
 /**
  * Lab results read the same way everywhere (data-model BLOOD-CHEMISTRY.md, site-agents#22 #28):
@@ -353,6 +354,8 @@ export interface CodedStreamForOptions {
  * The stream a coded result goes to, at write time. `codedStream` is the residual coded stream of the result's
  * specimen (`body-blood-coded`, `body-urine-coded`, …), as a writer picked it before the themes existed. In order:
  * - a code the table lists: the stream of its theme beside `codedStream` (several codings: see `labResultThemeOf`);
+ * - a code of an opt-in item (owned or guarded, data-model 4.104.0, `optInItemOfLoinc`): throws
+ *   `lab-result-opt-in-kept-aside`, the result is kept aside;
  * - a code an item owns (the interim while the item lacks the printed unit, or a result with no figure, data-model
  *   4.103.0): `codedStream`, never a theme stream;
  * - else `options.classTheme`, the writer's class rule (a closed theme throws);
@@ -363,6 +366,12 @@ export interface CodedStreamForOptions {
  * stream, an unknown theme, a closed class theme.
  */
 export function codedStreamFor (codedStream: string, loinc: string | readonly string[] | null | undefined, options: CodedStreamForOptions = {}, model: any = getModel()): string {
+  for (const c of asCodes(loinc)) {
+    const optIn = optInItemOfLoinc(c, model);
+    if (optIn != null) {
+      throw new HDSLibError(`Lab result: LOINC ${c} follows the opt-in of "${optIn.key}": keep the result aside and report it, never write it to a coded stream`, { code: 'lab-result-opt-in-kept-aside', loinc: c, itemKey: optIn.key });
+    }
+  }
   const table = labResultThemesOf(model);
   if (table == null) return codedStream;
   assertResidual(codedStream, table);
@@ -413,7 +422,7 @@ function placeOf (streamId: string, table: LabResultThemes): { residual: string,
 }
 
 export interface LabResultCodedIssue {
-  code: 'owned-by-item' | 'no-loinc' | 'invalid-loinc' | 'wrong-theme-stream' | 'owned-on-theme-stream' | 'themes-conflict' | 'closed-theme-unlisted';
+  code: 'owned-by-item' | 'no-loinc' | 'invalid-loinc' | 'wrong-theme-stream' | 'owned-on-theme-stream' | 'themes-conflict' | 'closed-theme-unlisted' | 'opt-in-on-coded-stream';
   itemKey?: string;
   loinc?: string;
   /** The theme checks: the coded stream of the event they are about. */
@@ -429,13 +438,33 @@ export interface LabResultCodedIssue {
 }
 
 /**
+ * The opt-in item a LOINC code follows (data-model 4.104.0): the active item that owns it or guards it
+ * (`references.loincGuard`), when that item's stream, or an ancestor, is `consentOptIn`; else null. A result under such
+ * a code that cannot go on the item (a unit it lacks, no figure, a guarded code) is kept aside, never written to a
+ * coded stream (BLOOD-CHEMISTRY.md § Results with no item of their own).
+ */
+export function optInItemOfLoinc (code: string, model: any = getModel()): HDSItemDef | null {
+  const item = model.itemsDefs.forLoinc(code) ?? model.itemsDefs.forLoincGuard(code);
+  return item != null && model.streams.isConsentOptIn(item.data.streamId) ? item : null;
+}
+
+/** An active item whose unit options state two or more distinct LOINC codes (mass and substance, say) */
+function hasSeveralPropertyCodes (itemDef: any): boolean {
+  if (itemDef == null || itemDef.isDeprecated) return false;
+  const options: any[] = itemDef.data?.variations?.eventType?.options ?? [];
+  return new Set(options.map((o) => o?.loinc).filter((c) => typeof c === 'string')).size >= 2;
+}
+
+/**
  * Model checks of a `lab-result/coded-v1` event the schema cannot make. All are warnings for the writer:
  * `owned-by-item` (an item asserts this LOINC: the result belongs there, except the interim while the item lacks
  * the printed unit, BLOOD-CHEMISTRY.md), `no-loinc` (no `http://loinc.org` code), `invalid-loinc` (bad check digit).
  * A result with no `value` (`valueText` alone, `< LOQ`) stays coded even when an item owns its analyte (data-model
  * 4.103.0): no `owned-by-item`, and the HDS item coding of an active item whose unit options state two or more LOINC
  * codes (several properties, no unit printed) stands in for the LOINC (no `no-loinc`); it still belongs on the
- * residual stream (`owned-on-theme-stream`). Not checked here: the `consentOptIn` keep-aside rule of the same section.
+ * residual stream (`owned-on-theme-stream`). `opt-in-on-coded-stream` (data-model 4.104.0): the analyte follows an
+ * opt-in item (a LOINC code it owns or guards, or its HDS item coding; `optInItemOfLoinc`), so the result belongs on
+ * that item or is kept aside, never on a coded stream.
  *
  * With a pack that has `labResultThemes` (data-model 4.91.0), for each coded stream of the table the event is on:
  * `wrong-theme-stream` (a listed code on another stream than the one the table gives it: a themed code on the residual
@@ -449,13 +478,6 @@ export interface LabResultCodedIssue {
  * added later changes the answer: a stored event the table now sends elsewhere is not an error to report on read, nor
  * on an update that leaves its stream alone.
  */
-/** An active item whose unit options state two or more distinct LOINC codes (mass and substance, say) */
-function hasSeveralPropertyCodes (itemDef: any): boolean {
-  if (itemDef == null || itemDef.isDeprecated) return false;
-  const options: any[] = itemDef.data?.variations?.eventType?.options ?? [];
-  return new Set(options.map((o) => o?.loinc).filter((c) => typeof c === 'string')).size >= 2;
-}
-
 export function checkLabResultCoded (event: LabEventLike, model: any = getModel()): LabResultCodedIssue[] {
   if (event?.type !== LAB_RESULT_CODED) return [];
   const codes = Array.isArray(event.content?.analyte?.codes) ? event.content.analyte.codes : [];
@@ -478,6 +500,14 @@ export function checkLabResultCoded (event: LabEventLike, model: any = getModel(
       if (!figureless) issues.push({ code: 'owned-by-item', itemKey: owner.key, loinc });
       owned.push({ loinc, itemKey: owner.key });
     }
+  }
+  // data-model 4.104.0: an opt-in analyte never sits on a coded stream (its item, or kept aside)
+  const optIn = loincs.filter(isValidLoincCode).map((loinc) => ({ loinc, item: optInItemOfLoinc(loinc, model) })).find((o) => o.item != null) ??
+    codes.filter((c: any) => c?.system === HDS_ITEM_SYSTEM && typeof c.code === 'string')
+      .map((c: any) => ({ loinc: undefined, item: model.itemsDefs.forKey(c.code, false) }))
+      .find((o: any) => o.item != null && !o.item.isDeprecated && model.streams.isConsentOptIn(o.item.data.streamId));
+  if (optIn?.item != null) {
+    issues.push({ code: 'opt-in-on-coded-stream', itemKey: optIn.item.key, ...(optIn.loinc != null ? { loinc: optIn.loinc } : {}) });
   }
   const table = labResultThemesOf(model);
   if (table != null) {

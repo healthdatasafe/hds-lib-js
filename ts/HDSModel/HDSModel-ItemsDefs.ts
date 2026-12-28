@@ -69,6 +69,20 @@ export class HDSModelItemsDefs {
   }
 
   /**
+   * The active item that guards `code` in its `references.loincGuard` (data-model 4.104.0: a code of the same analyte
+   * the item does not store, on an opt-in item), or null. A guarded code is owned by no item: `forLoinc` never returns
+   * its guard.
+   */
+  forLoincGuard (code: string): HDSItemDef | null {
+    for (const itemDef of this.getAll()) {
+      if (itemDef.isDeprecated) continue;
+      const guard = itemDef.data.references?.loincGuard;
+      if (Array.isArray(guard) && guard.includes(code)) return itemDef;
+    }
+    return null;
+  }
+
+  /**
    * Every itemDef whose `streamId` is `streamId`, deprecated ones included.
    *
    * A stream can carry more than one item because the same concept is recorded
