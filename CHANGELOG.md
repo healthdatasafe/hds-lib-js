@@ -1,6 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [2.146.0] - 2026-12-28
+
+### Changed
+
+- **`checkLabResultCoded`, a result with no figure (data-model 4.103.0, B-2026-12-26-1):** a `lab-result/coded-v1`
+  event with no `value` (`valueText` alone, `< LOQ`) of an analyte an item owns stays coded for good: no
+  `owned-by-item` any more. The HDS item coding (`https://hds.ngo/fhir/CodeSystem/item`) of an active item whose unit
+  options state two or more LOINC codes counts as its code (no `no-loinc`); any other item coding does not. It still
+  gets `owned-on-theme-stream` on a theme stream (its place is the residual stream). A result with a `value` warns
+  `owned-by-item` as before, with or without `valueText` (it moves to the item). The `consentOptIn` keep-aside rule
+  is not checked here.
 
 ## [2.145.0] - 2026-12-24
 

@@ -22,6 +22,15 @@ function makeModel () {
         variations: { eventType: { options: [{ value: 'concentration/ug-l', label: { en: 'ng/mL' } }, { value: 'concentration/pmol-l', label: { en: 'pmol/L' } }] } },
         references: { loinc: ['2276-4', '24373-3'] }
       },
+      'body-blood-cbc-hemoglobin': {
+        version: 'v1',
+        label: { en: 'Hemoglobin' },
+        description: { en: 'Hemoglobin in blood.' },
+        streamId: 'body-blood-cbc-hemoglobin',
+        type: 'number',
+        variations: { eventType: { options: [{ value: 'concentration/g-dl', label: { en: 'g/dL' }, loinc: '718-7' }, { value: 'concentration/g-l', label: { en: 'g/L' }, loinc: '718-7' }, { value: 'concentration/mmol-l', label: { en: 'mmol/L' }, loinc: '59260-0' }] } },
+        references: { loinc: ['718-7', '59260-0'] }
+      },
       'body-blood-hba1c': {
         version: 'v1',
         label: { en: 'HbA1c' },
@@ -378,6 +387,21 @@ describe('[LABR] lab results', () => {
     assert.deepEqual(checkLabResultCoded(ferritin(30)), []);
   });
 
+  it('[LABR-5d] a result with no figure of an owned analyte stays coded: no owned-by-item; the item coding stands in for the LOINC (data-model 4.103.0)', () => {
+    const ITEM = 'https://hds.ngo/fhir/CodeSystem/item';
+    const loq = (codes, extra = {}) => coded({ analyte: { label: { en: 'Hb' }, codes }, valueText: '< LOQ', ...extra });
+    assert.deepEqual(checkLabResultCoded(loq([{ system: 'http://loinc.org', code: '2276-4' }])), [], 'owned LOINC, no figure');
+    assert.deepEqual(checkLabResultCoded(loq([{ system: ITEM, code: 'body-blood-cbc-hemoglobin' }])), [], 'the item coding: two property codes, no unit printed');
+    assert.deepEqual(checkLabResultCoded(loq([{ system: ITEM, code: 'body-blood-serum-ferritin' }])), [{ code: 'no-loinc' }], 'an item with no two property codes: its LOINC, not the item coding');
+    assert.deepEqual(checkLabResultCoded(loq([{ system: ITEM, code: 'body-blood-hba1c' }])), [{ code: 'no-loinc' }], 'a one-code item');
+    assert.deepEqual(checkLabResultCoded(loq([{ system: ITEM, code: 'no-such-item' }])), [{ code: 'no-loinc' }], 'an unknown item key');
+    assert.deepEqual(checkLabResultCoded(loq([{ system: ITEM, code: 'old-ferritin' }])), [{ code: 'no-loinc' }], 'a deprecated item');
+    assert.deepEqual(checkLabResultCoded(coded({ analyte: { label: { en: 'Hb' }, codes: [{ system: ITEM, code: 'body-blood-cbc-hemoglobin' }] }, value: 8, unit: 'mmol/L' })),
+      [{ code: 'no-loinc' }], 'with a figure the item coding is no stand-in');
+    assert.deepEqual(checkLabResultCoded(coded({ analyte: { label: { en: 'Ferritin' }, codes: [{ system: 'http://loinc.org', code: '2276-4' }] }, value: 30, unit: 'ug/L', valueText: '30' })),
+      [{ code: 'owned-by-item', itemKey: 'body-blood-serum-ferritin', loinc: '2276-4' }], 'a figure with its printed text still moves');
+  });
+
   it('[LABR-5c] forLoinc reads method codes; labLoincOf gives the code an event stores (data-model 3.32.0)', () => {
     const glucose = (type) => ({ streamIds: ['body-blood-serum-glucose-random'], type, content: 5 });
     assert.equal(model.itemsDefs.forLoinc('41653-7').key, 'body-blood-serum-glucose-random', 'a method code owns');
@@ -404,7 +428,7 @@ describe('[LABR] lab results', () => {
     assert.equal(coded.isImported, true);
     assert.equal(coded.isEnterable, false);
     assert.equal(model.itemsDefs.forKey('body-blood-serum-ferritin').isImported, false);
-    assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'test-glucose-suffixed-lc', 'test-glucose-suffixed-none', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
+    assert.deepEqual(model.itemsDefs.getAllActive().map((i) => i.key), ['body-blood-serum-ferritin', 'body-blood-cbc-hemoglobin', 'body-blood-hba1c', 'body-blood-serum-glucose-random', 'test-glucose-suffixed', 'test-glucose-suffixed-lc', 'test-glucose-suffixed-none', 'body-blood-coagulation-inr', 'body-ratio-other', 'fertility-ratio-scale']);
     assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood-coded'], type: 'lab-result/coded-v1' }).key, 'body-blood-coded');
     assert.equal(model.itemsDefs.forEvent({ streamIds: ['body-blood'], type: 'lab-result/coded-v1' }, false), null);
     assert.deepEqual(cmcFormSpec.validateFormSpecItemKeys({ sections: [{ key: 's', itemKeys: ['body-blood-coded'] }] }, model), []);
