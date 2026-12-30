@@ -67,8 +67,15 @@ describe('[RSC] rescaled values (number.rescale, hdsRescaledFrom)', function () 
         let event;
         if (r == null) {
           // a unit the item offers: stored as printed, no key
-          // a units value is a UCUM code, or a scaled quantity { unit, factor }
-          const [type] = Object.entries(itemDef.data.fhir.value.units).find(([, u]) => sameUcumReading(typeof u === 'object' && u != null ? u.unit : u, unit));
+          // a units value is a UCUM code, or a scaled quantity { unit, factor }: match the unit the option stores
+          // (stored × factor = rendered, so a factor 10^k shifts the rendered reading by +k; data-model 4.106.0)
+          const storedReading = (u) => {
+            if (typeof u !== 'object' || u == null) return ucumUnitKey(u);
+            const k = Math.log10(u.factor);
+            const m = /^10\^(-?\d+) (.*)$/.exec(ucumUnitKey(u.unit));
+            return Number.isInteger(k) && m != null ? `10^${Number(m[1]) + k} ${m[2]}` : null;
+          };
+          const [type] = Object.entries(itemDef.data.fhir.value.units).find(([, u]) => storedReading(u) === ucumUnitKey(unit));
           const clientData = {};
           if (refRange) clientData.hdsRefRange = { lowerLimit: Number(refRange.lowerLimit), upperLimit: Number(refRange.upperLimit), text: refRange.text };
           event = { type, content: Number(value), clientData };
