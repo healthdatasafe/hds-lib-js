@@ -45,14 +45,15 @@ export interface PrintedRefRange {
 
 const UCUM_PREFIX: Record<string, number> = { k: 3, '': 0, d: -1, c: -2, m: -3, u: -6, n: -9, p: -12, f: -15 };
 const UCUM_TEN = /^10[*^]([+-]?\d{1,2})?$/;
-const UCUM_UNIT = /^(k|d|c|m|u|n|p|f)?(g|L|l|mol|eq|U|\[IU\]|\[iU\])$/;
+const UCUM_UNIT = /^(k|d|c|m|u|n|p|f)?(g|L|l|mol|eq|U|\[IU\]|\[iU\]|m)$/;
 
 /**
  * The unit a UCUM code stands for, as the importer compares it (data-model `fhir.ucumUnitKey`, hds-fhir-js
  * `sameUcum`): annotations dropped, and one unit written with other powers of ten is one unit (`ug/L` and `ng/mL`
- * both read `10^-6 g/L`, `g/l` reads as `g/L`). Only products and quotients of a power of ten and of
- * `g L mol eq U [IU]` with a prefix are read so: anything else reads `as written: <code>` (`mcg/dL` is not UCUM).
- * Units are never cancelled and nothing is converted.
+ * both read `10^-6 g/L`, `g/l` reads as `g/L`, `cm` reads `10^-2 m/`). Only products and quotients of a power of ten
+ * and of `g L mol eq U [IU] m` (the metre, data-model 4.106.0) with a prefix are read so: anything else reads
+ * `as written: <code>` (`mcg/dL` is not UCUM; `min`, `mm[Hg]`, `m2`, `[mi_i]` stay as written). A bare `m` is the
+ * metre, `mm` the millimetre. Units are never cancelled and nothing is converted.
  */
 export function ucumUnitKey (unit: string): string {
   const bare = unit.replace(/\{[^}]*\}/g, '') || '1';
