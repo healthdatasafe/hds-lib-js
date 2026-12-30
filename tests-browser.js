@@ -25113,13 +25113,14 @@ exports.RESCALED_FROM_KEY = 'hdsRescaledFrom';
 // ---- the UCUM reading (data-model src/fhir.js ucumUnitKey, the importer's reading: keep both identical) ---- //
 const UCUM_PREFIX = { k: 3, '': 0, d: -1, c: -2, m: -3, u: -6, n: -9, p: -12, f: -15 };
 const UCUM_TEN = /^10[*^]([+-]?\d{1,2})?$/;
-const UCUM_UNIT = /^(k|d|c|m|u|n|p|f)?(g|L|l|mol|eq|U|\[IU\]|\[iU\])$/;
+const UCUM_UNIT = /^(k|d|c|m|u|n|p|f)?(g|L|l|mol|eq|U|\[IU\]|\[iU\]|m)$/;
 /**
  * The unit a UCUM code stands for, as the importer compares it (data-model `fhir.ucumUnitKey`, hds-fhir-js
  * `sameUcum`): annotations dropped, and one unit written with other powers of ten is one unit (`ug/L` and `ng/mL`
- * both read `10^-6 g/L`, `g/l` reads as `g/L`). Only products and quotients of a power of ten and of
- * `g L mol eq U [IU]` with a prefix are read so: anything else reads `as written: <code>` (`mcg/dL` is not UCUM).
- * Units are never cancelled and nothing is converted.
+ * both read `10^-6 g/L`, `g/l` reads as `g/L`, `cm` reads `10^-2 m/`). Only products and quotients of a power of ten
+ * and of `g L mol eq U [IU] m` (the metre, data-model 4.106.0) with a prefix are read so: anything else reads
+ * `as written: <code>` (`mcg/dL` is not UCUM; `min`, `mm[Hg]`, `m2`, `[mi_i]` stay as written). A bare `m` is the
+ * metre, `mm` the millimetre. Units are never cancelled and nothing is converted.
  */
 function ucumUnitKey(unit) {
     const bare = unit.replace(/\{[^}]*\}/g, '') || '1';
@@ -78453,7 +78454,8 @@ describe('[RSC] rescaled values (number.rescale, hdsRescaledFrom)', function () 
         let event;
         if (r == null) {
           // a unit the item offers: stored as printed, no key
-          const [type] = Object.entries(itemDef.data.fhir.value.units).find(([, u]) => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)(u, unit));
+          // a units value is a UCUM code, or a scaled quantity { unit, factor }
+          const [type] = Object.entries(itemDef.data.fhir.value.units).find(([, u]) => (0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)(typeof u === 'object' && u != null ? u.unit : u, unit));
           const clientData = {};
           if (refRange) clientData.hdsRefRange = { lowerLimit: Number(refRange.lowerLimit), upperLimit: Number(refRange.upperLimit), text: refRange.text };
           event = { type, content: Number(value), clientData };
@@ -78498,6 +78500,23 @@ describe('[RSC] rescaled values (number.rescale, hdsRescaledFrom)', function () 
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('m[iU]/L'), '10^-3 [IU]/L');
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)('mcg/dL', 'mcg/dL'), true);
       _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)(null, 'g/L'), false);
+    });
+
+    it('[RSC-1b] ucumUnitKey reads the metre (data-model 4.106.0)', () => {
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('cm'), '10^-2 m/');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('m'), '10^0 m/');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('mm'), '10^-3 m/');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('km'), '10^3 m/');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('um'), '10^-6 m/');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)('cm', '10*-2.m'), true);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)('cm', 'mm'), false);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.sameUcumReading)('m', 'min'), false);
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('min'), 'as written: min');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('mmol/L'), '10^-3 mol/L');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('mg/dL'), '10^-2 g/L');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('kg/m2'), 'as written: kg/m2');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('mm[Hg]'), 'as written: mm[Hg]');
+      _test_utils_deps_node_js__WEBPACK_IMPORTED_MODULE_0__.assert.equal((0,_ts_index_ts__WEBPACK_IMPORTED_MODULE_3__.ucumUnitKey)('[mi_i]'), 'as written: [mi_i]');
     });
 
     it('[RSC-2] shiftDecimal works on the digits, never a float product', () => {
