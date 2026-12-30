@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+## [2.148.0] - 2026-12-30
+
+### Changed
+
+- **`ucumUnitKey` reads the metre (data-model 4.106.0, body-height cm → m rescale):** `m` joins the atoms read with a
+  prefix (`cm` reads `10^-2 m/`, `cm` and `10*-2.m` read as one unit, a bare `m` is the metre, `mm` the millimetre);
+  `min`, `mm[Hg]`, `m2`, `[mi_i]` still read as written. The rescale test tolerates scaled-quantity units
+  (`fhir.value.units` values `{ unit, factor }`).
+
 ## [2.147.0] - 2026-12-28
 
 ### Added

@@ -67,7 +67,8 @@ describe('[RSC] rescaled values (number.rescale, hdsRescaledFrom)', function () 
         let event;
         if (r == null) {
           // a unit the item offers: stored as printed, no key
-          const [type] = Object.entries(itemDef.data.fhir.value.units).find(([, u]) => sameUcumReading(u, unit));
+          // a units value is a UCUM code, or a scaled quantity { unit, factor }
+          const [type] = Object.entries(itemDef.data.fhir.value.units).find(([, u]) => sameUcumReading(typeof u === 'object' && u != null ? u.unit : u, unit));
           const clientData = {};
           if (refRange) clientData.hdsRefRange = { lowerLimit: Number(refRange.lowerLimit), upperLimit: Number(refRange.upperLimit), text: refRange.text };
           event = { type, content: Number(value), clientData };
@@ -112,6 +113,23 @@ describe('[RSC] rescaled values (number.rescale, hdsRescaledFrom)', function () 
       assert.equal(ucumUnitKey('m[iU]/L'), '10^-3 [IU]/L');
       assert.equal(sameUcumReading('mcg/dL', 'mcg/dL'), true);
       assert.equal(sameUcumReading(null, 'g/L'), false);
+    });
+
+    it('[RSC-1b] ucumUnitKey reads the metre (data-model 4.106.0)', () => {
+      assert.equal(ucumUnitKey('cm'), '10^-2 m/');
+      assert.equal(ucumUnitKey('m'), '10^0 m/');
+      assert.equal(ucumUnitKey('mm'), '10^-3 m/');
+      assert.equal(ucumUnitKey('km'), '10^3 m/');
+      assert.equal(ucumUnitKey('um'), '10^-6 m/');
+      assert.equal(sameUcumReading('cm', '10*-2.m'), true);
+      assert.equal(sameUcumReading('cm', 'mm'), false);
+      assert.equal(sameUcumReading('m', 'min'), false);
+      assert.equal(ucumUnitKey('min'), 'as written: min');
+      assert.equal(ucumUnitKey('mmol/L'), '10^-3 mol/L');
+      assert.equal(ucumUnitKey('mg/dL'), '10^-2 g/L');
+      assert.equal(ucumUnitKey('kg/m2'), 'as written: kg/m2');
+      assert.equal(ucumUnitKey('mm[Hg]'), 'as written: mm[Hg]');
+      assert.equal(ucumUnitKey('[mi_i]'), 'as written: [mi_i]');
     });
 
     it('[RSC-2] shiftDecimal works on the digits, never a float product', () => {
