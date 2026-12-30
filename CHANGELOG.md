@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [2.148.1] - 2026-12-30
+
+### Changed
+
+- `[RSC-V4]` matches a printed unit against the unit each option stores (a scaled-quantity `{unit, factor}` with factor 10^k shifts the rendered reading by +k), so the data-model 4.106.0 body-height vectors (`175 cm` rescaled, `1.75 m` stored as printed) pass. Test only.
+
 ## [2.148.0] - 2026-12-30
 
 ### Changed
